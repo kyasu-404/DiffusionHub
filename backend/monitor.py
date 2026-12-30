@@ -113,6 +113,87 @@ def metric(fn):
         return None
 
 
+def memory_psi(proc: Path = Path("/proc")) -> dict:
+    """Read Linux Memory PSI (/proc/pressure/memory) when available."""
+    out = dict.fromkeys(
+        (
+            "psiSomeAvg10",
+            "psiSomeAvg60",
+            "psiSomeTotalUs",
+            "psiFullAvg10",
+            "psiFullAvg60",
+            "psiFullTotalUs",
+        )
+    )
+    raw = text(proc / "pressure" / "memory")
+    if not raw:
+        return out
+    for line in raw.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        prefix = "psiSome" if parts[0] == "some" else "psiFull"
+        kv = dict(item.split("=", 1) for item in parts[1:] if "=" in item)
+        try:
+            if "avg10" in kv:
+                out[prefix + "Avg10"] = float(kv["avg10"])
+            if "avg60" in kv:
+                out[prefix + "Avg60"] = float(kv["avg60"])
+            if "total" in kv:
+                out[prefix + "TotalUs"] = int(kv["total"])
+        except ValueError:
+            continue
+    return out
+
+
+def process_diagnostics(pid: int | None, proc: Path = Path("/proc")) -> dict:
+    """Read per-process RSS/PSS/Swap (smaps_rollup), page faults (stat), and disk I/O."""
+    out = dict.fromkeys(
+        (
+            "procRss",
+            "procPss",
+            "procSwap",
+            "procMinFlt",
+            "procMajFlt",
+            "procReadBytes",
+            "procWriteBytes",
+        )
+    )
+    if not pid or pid <= 0:
+        return out
+    base = proc / str(pid)
+    smaps = text(base / "smaps_rollup")
+    if smaps:
+        for field, key in (
+            ("Rss", "procRss"),
+            ("Pss", "procPss"),
+            ("Swap", "procSwap"),
+        ):
+            m = re.search(rf"(?m)^{field}:\s+(\d+)\s+kB$", smaps)
+            if m:
+                out[key] = int(m.group(1)) * 1024
+    stat_txt = text(base / "stat")
+    if stat_txt and ")" in stat_txt:
+        # Fields after comm ')': index 7 is minflt (field 10), index 9 is majflt (field 12)
+        after = stat_txt.rsplit(")", 1)[1].split()
+        if len(after) > 9:
+            try:
+                out["procMinFlt"] = int(after[7])
+                out["procMajFlt"] = int(after[9])
+            except ValueError:
+                pass
+    io_txt = text(base / "io")
+    if io_txt:
+        for field, key in (
+            ("read_bytes", "procReadBytes"),
+            ("write_bytes", "procWriteBytes"),
+        ):
+            m = re.search(rf"(?m)^{field}:\s+(\d+)$", io_txt)
+            if m:
+                out[key] = int(m.group(1))
+    return out
+
+
 class Sampler:
     def __init__(self, directory, sys=Path("/sys"), proc=Path("/proc")):
         self.directory = directory
@@ -137,7 +218,28 @@ class Sampler:
                 self.previous[name] = (now, n)
         return rates
 
-    def sample(self):
+    def page_fault_rate(self, now):
+        counts = dict(
+            re.findall(r"(?m)^(pgmajfault) (\d+)$", text(self.proc / "vmstat"))
+        )
+        old = self.previous.pop("pgmajfault", None)
+        rate = None
+        if "pgmajfault" in counts:
+            n = int(counts["pgmajfault"])
+            if old and n >= old[1] and now > old[0]:
+                rate = (n - old[1]) / (now - old[0])
+            self.previous["pgmajfault"] = (now, n)
+        return {"majFltRate": rate}
+
+    def vmstat_counters(self):
+        counts = dict(
+            re.findall(
+                r"(?m)^(pswpin|pswpout|pgmajfault) (\d+)$", text(self.proc / "vmstat")
+            )
+        )
+        return {k: int(v) for k, v in counts.items()}
+
+    def sample(self, pid: int | None = None):
         ram = metric(psutil.virtual_memory)
         swap = metric(psutil.swap_memory)
         cpu = metric(psutil.cpu_percent)
@@ -159,7 +261,17 @@ class Sampler:
             "disk": metric(lambda: psutil.disk_usage(self.directory).free),
         }
         self.cpu_ready = cpu is not None
-        return data | self.swap_rates(time.monotonic()) | gpu(self.sys)
+        now = time.monotonic()
+        out = (
+            data
+            | self.swap_rates(now)
+            | self.page_fault_rate(now)
+            | gpu(self.sys)
+            | memory_psi(self.proc)
+        )
+        if pid is not None:
+            out |= process_diagnostics(pid, self.proc)
+        return out
 
 
 def save_peaks(store, key, data):
@@ -184,8 +296,9 @@ def save_peaks(store, key, data):
 
 
 class Collector:
-    def __init__(self, store):
+    def __init__(self, store, pid_getter=None):
         self.store = store
+        self.pid_getter = pid_getter
         self.sampler = Sampler(store.path.parent)
         self.samples = deque(maxlen=900)
         self.lock = Lock()
@@ -204,7 +317,8 @@ class Collector:
             job = db.execute(
                 "SELECT id FROM jobs WHERE status IN ('running','cancelling')"
             ).fetchone()
-        sample = self.sampler.sample()
+        pid = self.pid_getter() if self.pid_getter else None
+        sample = self.sampler.sample(pid=pid) if pid else self.sampler.sample()
         with self.lock:
             self.samples.append(sample)
         if job:

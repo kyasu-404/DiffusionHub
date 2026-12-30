@@ -51,9 +51,17 @@ def check_profile(selection, recipes, files, caps):
             categories != [None] and files[value] not in categories
         ):
             return "selection"
-    # Reject implicit file selections inherited from mutable user recipes.
-    if any(v and k not in models for k, v in recipe.get("models", {}).items()):
-        return "selection"
+    # Reject implicit file selections inherited from mutable user recipes,
+    # while allowing a required_any alternative (e.g. tae replacing default vae).
+    required_any = recipe.get("required_any", [])
+    for k, v in recipe.get("models", {}).items():
+        if not v or k in models:
+            continue
+        satisfied_by_alt = any(
+            k in group and set(models).intersection(group) for group in required_any
+        )
+        if not satisfied_by_alt:
+            return "selection"
     if selection.lora is not None and (
         recipe.get("effective_features", {}).get("lora") is False
         or "lora" in recipe.get("disabled_features", [])

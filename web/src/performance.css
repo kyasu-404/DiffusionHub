@@ -90,22 +90,66 @@
   overflow-x: auto;
   margin-top: 14px;
 }
-.benchTable {
+.benchTable,
+.diagTable,
+.compareTable {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 .benchTable th,
-.benchTable td {
+.benchTable td,
+.diagTable th,
+.diagTable td,
+.compareTable th,
+.compareTable td {
   text-align: left;
   padding: 8px 10px;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
-.benchTable th {
+.benchTable th,
+.diagTable th,
+.compareTable th {
   color: var(--muted);
   font-size: 12px;
+}
+.diagSection {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.diagSection h3 {
+  font-size: 14px;
+}
+.presetRow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.presetButtons {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.presetBtn {
+  background: var(--soft);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  color: inherit;
+}
+.presetBtn:hover {
+  border-color: var(--accent);
+}
+.decoderField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 @media (max-width: 960px) {
   .perfGrid {

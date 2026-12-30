@@ -13,6 +13,12 @@ const metrics = [
   "swap",
   "swapIn",
   "swapOut",
+  "psiSomeAvg10",
+  "psiFullAvg10",
+  "majFltRate",
+  "procPss",
+  "procRss",
+  "procReadBytes",
   "gpu",
   "gpuTemp",
   "gpuMHz",
@@ -30,6 +36,8 @@ const totals: Record<string, string> = {
 function value(key: string, v: Sample[string], missing: string) {
   if (typeof v !== "number") return missing;
   if (key === "cpu" || key === "gpu") return Math.round(v) + "%";
+  if (key === "psiSomeAvg10" || key === "psiFullAvg10") return v.toFixed(1) + "%";
+  if (key === "majFltRate") return v.toFixed(1) + "/s";
   if (key.endsWith("Temp")) return Math.round(v) + " °C";
   if (key.endsWith("MHz")) return Math.round(v) + " MHz";
   if (key === "swapIn" || key === "swapOut")

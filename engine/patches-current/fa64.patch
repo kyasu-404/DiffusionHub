@@ -1,0 +1,59 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 6d3b721..78896b5 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1359,6 +1359,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     // The scalar shader's column loop is empty if there are more thread groups than KV columns.
+     result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
+ 
++    if (device->architecture == AMD_GCN && hsk == 64 && hsv == 64 && n_rows >= 64) {
++        result.block_rows     = 16;
++        result.block_cols     = 32;
++        result.workgroup_size = 128;
++        result.row_split      = 4;
++        result.d_split        = 4;
++    }
++
+     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
+ 
+ #if VK_HEADER_VERSION >= 287
+diff --git a/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 3422a96..7ec19f3 100644
+--- a/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -33,6 +33,8 @@ const uint32_t rows_per_thread = Br / row_split;
+ const uint32_t cols_per_iter = WorkGroupSize / D_split / row_split;
+ const uint32_t cols_per_thread = Bc / cols_per_iter;
+ const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
++// With row_split > 1 a row group can be smaller than a subgroup, so shuffles must not cross into the next row group
++const uint32_t row_reduce_size = SubGroupSize < WorkGroupSize / row_split ? SubGroupSize : WorkGroupSize / row_split;
+ const uint32_t mask_iters = (Bc * Br + WorkGroupSize - 1) / WorkGroupSize;
+ 
+ 
+@@ -597,7 +599,7 @@ void main() {
+ 
+         // Compute max across the row
+         if (SubGroupSize > 0) {
+-            [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
++            [[unroll]] for (uint s = D_split; s < row_reduce_size; s *= 2) {
+                 rowmaxf = max(rowmaxf, subgroupShuffleXor(rowmaxf, s));
+             }
+             if (row_split == 1) {
+@@ -636,7 +638,7 @@ void main() {
+ 
+         // Compute sum across the row
+         if (SubGroupSize > 0) {
+-            [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
++            [[unroll]] for (uint s = D_split; s < row_reduce_size; s *= 2) {
+                 Lf[r] += subgroupShuffleXor(Lf[r], s);
+             }
+             if (row_split == 1) {
+@@ -667,7 +669,7 @@ void main() {
+             Of[r][d] = FLOAT_TYPE(eMf) * Of[r][d];
+ 
+             if (SubGroupSize > 0) {
+-                [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
++                [[unroll]] for (uint s = D_split; s < row_reduce_size; s *= 2) {
+                     if (!OLD_AMD_WINDOWS) {
+                         Of[r][d] += subgroupShuffleXor(Of[r][d], s);
+                     } else {

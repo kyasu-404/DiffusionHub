@@ -14,8 +14,10 @@ from .profiles import RECIPES, Adapter, Settings
 PROFILES = {
     "qwen": ("Qwen-Image 2.1", "GGUF · LoRA", "7456d9", "ffbc99"),
     "wai": ("WAI Illustrious v8", "SDXL", "ad4980", "ffd491"),
-    "dmd2": ("SDXL · DMD2", "Experimental", "6856a5", "f9be8e"),
+    "wai_dmd2": ("WAI Illustrious v8 · DMD2", "Experimental", "8f4578", "f9be8e"),
     "janku": ("Janku v5", "SDXL", "16668d", "92f1dd"),
+    "janku_dmd2": ("Janku v5 · DMD2", "Experimental", "236087", "a9e4d7"),
+    "dmd2": ("SDXL · DMD2", "Experimental", "6856a5", "f9be8e"),
 }
 
 
@@ -32,7 +34,9 @@ class Request(BaseModel):
     @model_validator(mode="after")
     def check_options(self):
         if not self.settings and (
-            self.components or self.loras or self.profile == "dmd2"
+            self.components
+            or self.loras
+            or self.profile in ("dmd2", "wai_dmd2", "janku_dmd2")
         ):
             raise ValueError("settings required")
         return self

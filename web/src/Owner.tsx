@@ -16,19 +16,29 @@ export function Gate({
   const [busy, wait] = useState(false);
   const [temporary, mark] = useState<string | null>(null);
   // Browsers can restore even a session cookie after a restart. A tab marker
-  // permits reloads and a shared Web Lock lets another live tab join.
+  // permits reloads; a shared Web Lock (HTTPS/localhost) or BroadcastChannel
+  // (home LAN HTTP) lets another live tab join.
   useEffect(() => {
-    if (!temporary || !navigator.locks) return;
-    let release = () => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    void navigator.locks.request(
-      "dh-" + temporary,
-      { mode: "shared" },
-      () => held,
-    );
-    return () => release();
+    if (!temporary) return;
+    if (navigator.locks) {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      void navigator.locks.request(
+        "dh-" + temporary,
+        { mode: "shared" },
+        () => held,
+      );
+      return () => release();
+    }
+    if (typeof BroadcastChannel !== "undefined") {
+      const ch = new BroadcastChannel("dh-" + temporary);
+      ch.onmessage = (e) => {
+        if (e.data === "ping") ch.postMessage("pong");
+      };
+      return () => ch.close();
+    }
   }, [temporary]);
   async function check(justSignedIn = false) {
     try {
@@ -42,10 +52,30 @@ export function Gate({
       sessionToken(s.csrf);
       if (s.temporary) {
         if (!justSignedIn && sessionStorage.getItem("dh-tab") !== s.temporary) {
-          const peers = await navigator.locks?.query();
-          if (
-            !peers?.held?.some((entry) => entry.name === "dh-" + s.temporary)
-          ) {
+          let hasPeer = false;
+          if (navigator.locks) {
+            const peers = await navigator.locks.query();
+            hasPeer = !!peers.held?.some(
+              (entry) => entry.name === "dh-" + s.temporary,
+            );
+          } else if (typeof BroadcastChannel !== "undefined") {
+            hasPeer = await new Promise<boolean>((resolve) => {
+              const ch = new BroadcastChannel("dh-" + s.temporary);
+              const timer = window.setTimeout(() => {
+                ch.close();
+                resolve(false);
+              }, 150);
+              ch.onmessage = (e) => {
+                if (e.data === "pong") {
+                  window.clearTimeout(timer);
+                  ch.close();
+                  resolve(true);
+                }
+              };
+              ch.postMessage("ping");
+            });
+          }
+          if (!hasPeer) {
             await api("/api/auth/logout", { method: "POST" });
             lock();
             return;

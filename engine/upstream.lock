@@ -94,6 +94,15 @@
     "im2col.patch": "f9026b30aeb5de7b4e93f2c7782e7a3d09ba32adc3241224ef9eaa6c773048f9",
     "tiles.patch": "b08b7af019efa2a54c38fd6d23c6aae059d6e7853bcc572cf11e3876dcc3c53b"
   },
+  "reviewed_current": {
+    "conv.patch": "19a45bb77d6ad196e088deea226b8a3b34dd2960ae83f7c788aea35fd8c265de",
+    "fa64.patch": "b5cf09865d1b45a47389d8791c7cd948cfa7e1e803f54cfc80678c5fa6ec01c0",
+    "im2col.patch": "c86c8cc556ea50fe2dc4167fc40d03d23c8e6de267e63cc92d424e55024e2d36",
+    "mm-bias-fusion.patch": "1fa68b00a6c5bfd98281fd4e1f67bcaaf757bc5e328a362690848dc349546bd2",
+    "norm-fusion.patch": "49b5cc02a3c63588a98729ede46a7c9cc7c9c679251410dbd9f709d1289135b8",
+    "sd-conv-probe.patch": "67bfa8f3f007fff5a5ad532e7fad35660e0c10a16ecedc816ac0027fa625bb1a",
+    "tiles.patch": "3377ef28e3c8d5c68d9cbc5ff1736258cabfec6e961d18219805c0d73075c528"
+  },
   "build": {
     "generator": "Ninja",
     "common": [

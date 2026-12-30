@@ -86,7 +86,9 @@ async def startup(app: FastAPI):
                 engine = None
                 app.state.problem = "wrongMode"
         app.state.engine = engine
-        collector = monitor.Collector(store)
+        collector = monitor.Collector(
+            store, pid_getter=lambda: getattr(app.state.engine, "pid", None)
+        )
         app.state.collector = collector
         collector.thread.start()
         bench = benchmark.Runner(store, collector, lambda: app.state.engine)

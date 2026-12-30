@@ -11,11 +11,13 @@ User=diffusionhub
 Group=diffusionhub
 SupplementaryGroups=render
 WorkingDirectory=/opt/diffusionhub/backend
+Environment=DIFFUSIONHUB_HOST=127.0.0.1
+Environment=DIFFUSIONHUB_PORT=8000
 EnvironmentFile=/etc/diffusionhub/config.env
 Environment=VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
 Environment=XDG_CACHE_HOME=/var/lib/diffusionhub/.cache
 ExecStart=/opt/diffusionhub/backend/.venv/bin/uvicorn backend.main:app \
-  --host 127.0.0.1 --port 8000 \
+  --host ${DIFFUSIONHUB_HOST} --port ${DIFFUSIONHUB_PORT} \
   --proxy-headers --forwarded-allow-ips 127.0.0.1 \
   --timeout-graceful-shutdown 20 --no-access-log
 Restart=on-failure

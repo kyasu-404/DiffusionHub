@@ -61,7 +61,7 @@ def patches(folder, checksums):
     return result
 
 
-def audit(out, reviewed):
+def audit(out, reviewed, reviewed_current):
     ref = out / "reference"
     fetch(ref, LOCK["reference"])
     originals = patches(ref / "patches", LOCK["reference"]["originals"])
@@ -87,30 +87,58 @@ def audit(out, reviewed):
                 raise SystemExit("Unexpected git failure")
         if base == "historical":
             git(src / "ggml", "apply", "--check", *reviewed)
+        else:
+            sd_patches = [p for p in reviewed_current if p.name.startswith("sd-")]
+            ggml_patches = [p for p in reviewed_current if not p.name.startswith("sd-")]
+            for path in ggml_patches:
+                git(src / "ggml", "apply", "--check", path)
+                print("current/ported(ggml)", path.name, "OK")
+            git(src / "ggml", "apply", "--check", *ggml_patches)
+            for path in sd_patches:
+                git(src, "apply", "--check", path)
+                print("current/ported(sd)", path.name, "OK")
+            if sd_patches:
+                git(src, "apply", "--check", *sd_patches)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("variant", choices=("audit", "current", "historical", "vega"))
+    parser.add_argument(
+        "variant", choices=("audit", "current", "historical", "vega", "vega-current")
+    )
     parser.add_argument("out", type=Path, help="new directory outside the repository")
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="disable optimization")
+    parser.add_argument(
+        "--jobs", type=int, default=None, help="override parallel build jobs"
+    )
     args = parser.parse_args()
     out = args.out.resolve()
     if out.is_relative_to(HERE.parent) or out.exists():
         parser.error("Choose a new directory outside the repository")
     out.mkdir(parents=True)
     reviewed = patches(HERE / "patches", LOCK["reviewed"])
+    reviewed_current = patches(HERE / "patches-current", LOCK["reviewed_current"])
     if args.variant == "audit":
-        audit(out, reviewed)
+        audit(out, reviewed, reviewed_current)
         return
-    base = "current" if args.variant == "current" else "historical"
+    base = "current" if args.variant in ("current", "vega-current") else "historical"
     src, build = out / "src", out / "build"
     fetch(src, LOCK[base])
     if args.variant == "vega":
         git(src / "ggml", "apply", "--check", *reviewed)
         git(src / "ggml", "apply", *reviewed)
+    elif args.variant == "vega-current":
+        sd_patches = [p for p in reviewed_current if p.name.startswith("sd-")]
+        ggml_patches = [p for p in reviewed_current if not p.name.startswith("sd-")]
+        if ggml_patches:
+            git(src / "ggml", "apply", "--check", *ggml_patches)
+            git(src / "ggml", "apply", *ggml_patches)
+        if sd_patches:
+            git(src, "apply", "--check", *sd_patches)
+            git(src, "apply", *sd_patches)
     config = LOCK["build"]
+    jobs = args.jobs if args.jobs is not None else config["jobs"]
     flags = config["common"] + config["cpu" if args.cpu else "vulkan"]
     if args.smoke:
         flags += config["smoke"]
@@ -119,9 +147,9 @@ def main():
         ["cmake", "-S", src, "-B", build, "-G", config["generator"], *flags], check=True
     )
     subprocess.run(
-        ["cmake", "--build", build, "-j", str(config["jobs"]), "--target", *targets],
+        ["cmake", "--build", build, "-j", str(jobs), "--target", *targets],
         check=True,
-        env={**os.environ, "CMAKE_BUILD_PARALLEL_LEVEL": str(config["jobs"])},
+        env={**os.environ, "CMAKE_BUILD_PARALLEL_LEVEL": str(jobs)},
     )
     sums = "".join(
         f"{digest(build / 'bin' / name)}  build/bin/{name}\n" for name in targets

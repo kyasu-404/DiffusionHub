@@ -2,7 +2,10 @@ import { useId } from "react";
 const colors: Record<string, string[]> = {
   qwen: ["#8574ed", "#ffccbf", "#aa89df", "#7755c1", "#423283", "#211b59"],
   wai: ["#fb829a", "#ffe8b7", "#fc9d83", "#db5b75", "#8e395b", "#49234a"],
+  wai_dmd2: ["#df6789", "#ffd9a8", "#ea8a74", "#b84463", "#772b4d", "#3d1b3e"],
   janku: ["#4c9fbe", "#f5ffd2", "#8cdacb", "#3999a3", "#216680", "#123649"],
+  janku_dmd2: ["#3b89ab", "#e6f5c9", "#74c5bd", "#2d7f8d", "#1b556e", "#102c3d"],
+  dmd2: ["#7d66c2", "#f9cf9f", "#9e7fd1", "#6856a5", "#443678", "#231c47"],
   empty: ["#b8a5ff", "#ffe0d9", "#c9aff7", "#a485ef", "#8060d7", "#563aa9"],
 };
 export function Art({ name }: { name: string }) {

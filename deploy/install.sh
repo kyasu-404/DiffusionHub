@@ -9,6 +9,7 @@ DATA_DIR="/var/lib/diffusionhub"
 ETC_DIR="/etc/diffusionhub"
 MODELS_DIR="/var/lib/stable-diffusion/models"
 SERVICE_USER="diffusionhub"
+HOST="127.0.0.1"
 PORT="8000"
 MODE="external"
 SOURCE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,7 +29,8 @@ Usage: $0 [options]
   --etc DIR                Config directory (default: $ETC_DIR)
   --models-dir DIR         Existing models directory (mounted, never copied)
   --user NAME              Service user (default: $SERVICE_USER)
-  --port PORT              Loopback HTTP port (default: $PORT)
+  --host IP                Web app listen IP (default: $HOST)
+  --port PORT              Web app HTTP port (default: $PORT)
   --mode MODE              external | managed | mock (default: $MODE)
   --version TAG            Release version label (default: git short SHA + timestamp)
   --no-systemd             Skip useradd and systemd unit installation (for isolated tests)
@@ -46,6 +48,7 @@ while [ $# -gt 0 ]; do
     --etc) ETC_DIR="$2"; shift ;;
     --models-dir) MODELS_DIR="$2"; shift ;;
     --user) SERVICE_USER="$2"; shift ;;
+    --host) HOST="$2"; shift ;;
     --port) PORT="$2"; shift ;;
     --mode) MODE="$2"; shift ;;
     --version) VERSION="$2"; shift ;;
@@ -110,16 +113,25 @@ check_port() {
     log "Existing diffusionhub.service is active (upgrade will restart it cleanly)."
     return 0
   fi
-  python3 - "$PORT" <<'PY'
+  local bind_host="$HOST"
+  local bind_port="$PORT"
+  if [ -f "$ETC_DIR/config.env" ]; then
+    local cfg_host cfg_port
+    cfg_host="$(grep -E '^DIFFUSIONHUB_HOST=' "$ETC_DIR/config.env" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    cfg_port="$(grep -E '^DIFFUSIONHUB_PORT=' "$ETC_DIR/config.env" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    [ -n "$cfg_host" ] && bind_host="$cfg_host"
+    [ -n "$cfg_port" ] && bind_port="$cfg_port"
+  fi
+  python3 - "$bind_host" "$bind_port" <<'PY'
 import socket, sys
-port = int(sys.argv[1])
+host, port = sys.argv[1], int(sys.argv[2])
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
     try:
-        s.bind(("127.0.0.1", port))
+        s.bind((host, port))
     except OSError:
-        sys.exit(f"Port 127.0.0.1:{port} is already in use")
+        sys.exit(f"Port {host}:{port} is already in use")
 PY
-  log "Port 127.0.0.1:$PORT is available."
+  log "Port $bind_host:$bind_port is available."
 }
 
 backup_db() {
@@ -347,13 +359,14 @@ do_install() {
       -e "s|/var/lib/diffusionhub|$DATA_DIR|g" \
       -e "s|/etc/diffusionhub|$ETC_DIR|g" \
       -e "s|/var/lib/stable-diffusion/models|$MODELS_DIR|g" \
-      -e "s|--port 8000|--port $PORT|g" \
+      -e "s|Environment=DIFFUSIONHUB_HOST=127.0.0.1|Environment=DIFFUSIONHUB_HOST=$HOST|g" \
+      -e "s|Environment=DIFFUSIONHUB_PORT=8000|Environment=DIFFUSIONHUB_PORT=$PORT|g" \
       "$SOURCE_DIR/deploy/diffusionhub.service" > /etc/systemd/system/diffusionhub.service
     chmod 0644 /etc/systemd/system/diffusionhub.service
     systemctl daemon-reload
     systemctl enable diffusionhub.service
     systemctl restart diffusionhub.service
-    log "systemd unit diffusionhub.service enabled and started on 127.0.0.1:$PORT"
+    log "systemd unit diffusionhub.service enabled and started (default $HOST:$PORT, overridden by config.env if set)"
   fi
 
   log "Install of release '$VERSION' completed cleanly."

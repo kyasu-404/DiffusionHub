@@ -3,6 +3,7 @@
 import hashlib
 import ipaddress
 import json
+import os
 import secrets
 import time
 from threading import BoundedSemaphore
@@ -36,6 +37,98 @@ def loopback(host):
         return (getattr(addr, "ipv4_mapped", None) or addr).is_loopback
     except ValueError:
         return False
+
+
+def _lan_http_enabled() -> bool:
+    return os.getenv("DIFFUSIONHUB_LAN_HTTP", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _private_addr(host: str | None):
+    if not host:
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    if (
+        addr.is_global
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_reserved
+        or addr.is_link_local
+        or not (addr.is_private or addr.is_loopback)
+    ):
+        return None
+    return addr
+
+
+def _lan_networks():
+    raw = os.getenv("DIFFUSIONHUB_LAN_SUBNETS", "").strip()
+    if not raw:
+        return (
+            ipaddress.ip_network("10.0.0.0/8"),
+            ipaddress.ip_network("172.16.0.0/12"),
+            ipaddress.ip_network("192.168.0.0/16"),
+            ipaddress.ip_network("fc00::/7"),
+        )
+    nets = []
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            continue
+        if (
+            net.prefixlen == 0
+            or net.is_global
+            or net.is_multicast
+            or net.is_unspecified
+            or net.is_link_local
+            or not net.is_private
+        ):
+            continue
+        nets.append(net)
+    return tuple(nets)
+
+
+def _lan_host_ok(host: str | None) -> bool:
+    if not host:
+        return False
+    if host == "localhost" or _private_addr(host) is not None:
+        return True
+    lowered = host.lower().rstrip(".")
+    return "." not in lowered or lowered.endswith((".local", ".lan", ".home.arpa"))
+
+
+def lan_http_allowed(client: str, host: str | None, headers) -> bool:
+    if not _lan_http_enabled():
+        return False
+    if any(
+        key in headers
+        for key in (
+            "forwarded",
+            "x-forwarded-for",
+            "x-real-ip",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+        )
+    ):
+        return False
+    addr = _private_addr(client)
+    if addr is None or not _lan_host_ok(host):
+        return False
+    if addr.is_loopback:
+        return True
+    nets = _lan_networks()
+    return any(addr.version == net.version and addr in net for net in nets)
 
 
 def digest(token):
@@ -93,10 +186,11 @@ class Access:
             )
         )
         secure = req.url.scheme == "https"
+        lan_ok = lan_http_allowed(client, host, req.headers)
         req.state.configured = configured
         req.state.session = row
         reason = None
-        if not local and (not configured or not secure):
+        if not local and (not configured or not (secure or lan_ok)):
             reason = 403
         elif configured and not row and path not in ("/api/auth", "/api/auth/login"):
             reason = 401

@@ -112,8 +112,68 @@ SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
                 },
             ],
         },
+        "sdxl_lora": {
+            "label_ru": "Lightning vs DMD2 (CFG 1)",
+            "label_en": "Lightning vs DMD2 (CFG 1)",
+            "variants": [
+                {
+                    "id": "lora_lightning",
+                    "label": "Lightning LoRA",
+                    "params": {"lora_mode": "lightning"},
+                },
+                {
+                    "id": "lora_dmd2",
+                    "label": "DMD2 4-step LoRA",
+                    "params": {"lora_mode": "dmd2"},
+                },
+            ],
+        },
+        "engine_current": {
+            "label_ru": "Сборка Vanilla vs Vega-current (400a530)",
+            "label_en": "Vanilla vs Vega-current (400a530)",
+            "variants": [
+                {
+                    "id": "vanilla",
+                    "label": "Vanilla 400a530",
+                    "params": {"build": "vanilla"},
+                },
+                {
+                    "id": "vega_current",
+                    "label": "Vega-current 400a530",
+                    "params": {"build": "vega-current"},
+                },
+            ],
+        },
     },
     "qwen": {
+        "qwen_decoder": {
+            "label_ru": "Полный VAE vs TAEQI2.1 (Qwen)",
+            "label_en": "Full VAE vs TAEQI2.1 (Qwen)",
+            "variants": [
+                {"id": "vae_std", "label": "Full VAE", "params": {"vae_type": "vae"}},
+                {
+                    "id": "vae_taeqi2_1",
+                    "label": "TAEQI2.1",
+                    "params": {"vae_type": "taeqi2_1"},
+                },
+            ],
+        },
+        "engine_current": {
+            "label_ru": "Сборка Vanilla vs Vega-current (Qwen)",
+            "label_en": "Vanilla vs Vega-current (Qwen)",
+            "variants": [
+                {
+                    "id": "vanilla",
+                    "label": "Vanilla 400a530",
+                    "params": {"build": "vanilla"},
+                },
+                {
+                    "id": "vega_current",
+                    "label": "Vega-current 400a530",
+                    "params": {"build": "vega-current"},
+                },
+            ],
+        },
         "vae_tiling": {
             "label_ru": "VAE tiling (Qwen)",
             "label_en": "VAE tiling (Qwen)",
@@ -393,6 +453,19 @@ def parse_sd_timings(log_text: str) -> dict:
     }
 
 
+def detect_tae_final_decode(log_text: str) -> bool:
+    """Detect from sd-cli logs whether TAE was used for final decoding (not preview-only)."""
+    low = log_text.lower()
+    if "tae_preview_only" in low and "true" in low:
+        return False
+    if re.search(r"(taesd|taeqi|loading\s+tae|using\s+tae|tiny\s+autoencoder)", low):
+        return True
+    # stable-diffusion.cpp 400a530 logs "[I] VAE weights: <N> MiB":
+    # Full SDXL VAE is ~160 MiB and Qwen VAE is ~242 MiB; TAESDXL is ~4.7 MiB and TAEQI2.1 ~15 MiB.
+    m = re.search(r"vae\s+weights:\s*([0-9]+(?:\.[0-9]+)?)\s*mib", low)
+    return bool(m and float(m.group(1)) < 40.0)
+
+
 def build_schedule(
     variants: list[str], *, fast: bool = False, repeats: int = 3
 ) -> list[dict]:
@@ -547,6 +620,37 @@ def summarize_runs(runs: list[dict], baseline_variant: str | None = None) -> dic
             (r.get("image_id") for r in done_measured if r.get("image_id")),
             cold["image_id"] if cold else None,
         )
+        diag_keys = (
+            "available_min",
+            "rss_peak",
+            "pss_peak",
+            "proc_swap_peak",
+            "proc_minflt_delta",
+            "proc_majflt_delta",
+            "sys_pgmajfault_delta",
+            "swap_in_pages",
+            "swap_out_pages",
+            "psi_some_ms",
+            "psi_full_ms",
+            "psi_some_avg10_peak",
+            "psi_full_avg10_peak",
+            "io_read_bytes",
+            "io_write_bytes",
+            "cpu_temp_peak",
+            "gpu_temp_peak",
+        )
+        diagnostics: dict[str, float | None] = {}
+        for dk in diag_keys:
+            vals = []
+            for r in done_measured:
+                raw = r.get("raw_metrics") or {}
+                mem = raw.get("memory") if isinstance(raw, dict) else None
+                if isinstance(mem, dict) and isinstance(mem.get(dk), (int, float)):
+                    v_f = float(mem[dk])
+                    if math.isfinite(v_f):
+                        vals.append(v_f)
+            if vals:
+                diagnostics[dk] = round(statistics.median(vals), 4)
         by_variant[v] = {
             "variant": v,
             "completed_measured": len(done_measured),
@@ -554,6 +658,7 @@ def summarize_runs(runs: list[dict], baseline_variant: str | None = None) -> dic
             "failed_runs": sum(1 for r in v_runs if r["status"] != "done"),
             "cold": cold,
             "measured": metrics,
+            "diagnostics": diagnostics,
             "sample_image_id": sample_image,
         }
 
@@ -774,6 +879,36 @@ class BenchRequest(BaseModel):
     loras: list[Adapter] = Field(default_factory=list)
 
 
+def _all_model_dirs(primary: Path) -> list[Path]:
+    dirs = [primary]
+    raw_extra = os.getenv("DIFFUSIONHUB_EXTRA_MODELS_DIRS", "").strip()
+    if raw_extra:
+        for item in re.split(r"[:,]", raw_extra):
+            part = item.strip()
+            if part:
+                cand = Path(part)
+                if cand.is_dir() and cand not in dirs:
+                    dirs.append(cand)
+    dh_models = Path("/var/lib/diffusionhub/models")
+    if dh_models.is_dir() and dh_models not in dirs:
+        dirs.append(dh_models)
+    return dirs
+
+
+def _find_in_model_dirs(
+    dirs: list[Path], subdirs: tuple[str, ...], pattern: str
+) -> Path | None:
+    for root in dirs:
+        for sub in subdirs:
+            folder = root / sub
+            if not folder.is_dir():
+                continue
+            hit = next((p for p in sorted(folder.glob(pattern)) if p.is_file()), None)
+            if hit:
+                return hit
+    return None
+
+
 def _resolve_model_cli_args(
     profile: str,
     models_dir: Path,
@@ -784,6 +919,7 @@ def _resolve_model_cli_args(
     args: list[str] = []
     hashed_files: dict[str, Path] = {}
     prompt = req.prompt
+    search_dirs = _all_model_dirs(models_dir)
 
     if profile in ("wai", "janku"):
         unet = models_dir / "diffusion_models" / profile / "unet.safetensors"
@@ -807,10 +943,7 @@ def _resolve_model_cli_args(
             str(clip_g),
         ]
         if variant_params.get("vae_type") == "taesdxl":
-            tae = next(
-                (p for p in (models_dir / "vae").glob("*taesdxl*") if p.is_file()),
-                None,
-            )
+            tae = _find_in_model_dirs(search_dirs, ("vae_approx", "vae"), "*taesdxl*")
             if not tae:
                 raise ValueError("missingTaesdxl")
             args += ["--taesd", str(tae)]
@@ -820,14 +953,15 @@ def _resolve_model_cli_args(
                 raise ValueError("missingModel:vae")
             args += ["--vae", str(vae)]
             hashed_files["vae"] = vae
-        if variant_params.get("lora_mode") == "configured":
-            lora_dir = models_dir / "loras"
-            lora_file = next(
-                (p for p in sorted(lora_dir.glob("*sdxl*")) if p.is_file()), None
-            )
+        lora_mode = variant_params.get("lora_mode")
+        if lora_mode in ("configured", "lightning", "dmd2"):
+            pat = "*dmd2*" if lora_mode == "dmd2" else "*lightning*"
+            lora_file = _find_in_model_dirs(search_dirs, ("loras",), pat)
+            if not lora_file and lora_mode == "configured":
+                lora_file = _find_in_model_dirs(search_dirs, ("loras",), "*sdxl*")
             if not lora_file:
                 raise ValueError("missingLora")
-            args += ["--lora-model-dir", str(lora_dir)]
+            args += ["--lora-model-dir", str(lora_file.parent)]
             prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
             hashed_files["lora"] = lora_file
     elif profile == "qwen":
@@ -865,7 +999,6 @@ def _resolve_model_cli_args(
             ("diffusion_model", diff),
             ("llm", llm),
             ("llm_vision", mmproj),
-            ("vae", vae),
         ):
             if not p or not p.is_file():
                 raise ValueError(f"missingModel:{label}")
@@ -877,9 +1010,18 @@ def _resolve_model_cli_args(
             str(llm),
             "--llm_vision",
             str(mmproj),
-            "--vae",
-            str(vae),
         ]
+        if variant_params.get("vae_type") == "taeqi2_1":
+            tae = _find_in_model_dirs(search_dirs, ("vae_approx", "vae"), "*taeqi*")
+            if not tae:
+                raise ValueError("missingTaeqi2_1")
+            args += ["--taesd", str(tae)]
+            hashed_files["tae"] = tae
+        else:
+            if not vae or not vae.is_file():
+                raise ValueError("missingModel:vae")
+            args += ["--vae", str(vae)]
+            hashed_files["vae"] = vae
         lora_dir = models_dir / "loras"
         lora_mode = variant_params.get("lora_mode", "qwen_4step")
         if lora_mode != "none" and lora_dir.is_dir():
@@ -1332,7 +1474,15 @@ class Runner:
     ) -> dict:
         if req.series == "ab" or (
             req.series == "sweep"
-            and req.sweep_param in ("flash_attn", "vae_type", "text_encoder_placement")
+            and req.sweep_param
+            in (
+                "flash_attn",
+                "vae_type",
+                "qwen_decoder",
+                "sdxl_lora",
+                "engine_current",
+                "text_encoder_placement",
+            )
         ):
             return _exec_cli_variant(self.store, req, variant, metadata, self._cancel)
         return self._exec_real_server(req, variant, step, metadata)
@@ -1597,6 +1747,30 @@ def run_sd_cli_iteration(
         "swap_peak": s0.get("swap"),
         "temp_peak": hot0,
     }
+    vm0 = sampler.vmstat_counters()
+    psi0 = monitor.memory_psi(sampler.proc)
+    mem_diag: dict[str, float | int | None] = {
+        "available_min": s0.get("available"),
+        "rss_peak": None,
+        "pss_peak": None,
+        "proc_swap_peak": None,
+        "proc_minflt_delta": None,
+        "proc_majflt_delta": None,
+        "sys_pgmajfault_delta": None,
+        "swap_in_pages": None,
+        "swap_out_pages": None,
+        "swap_in_peak_bps": s0.get("swapIn"),
+        "swap_out_peak_bps": s0.get("swapOut"),
+        "psi_some_ms": None,
+        "psi_full_ms": None,
+        "psi_some_avg10_peak": psi0.get("psiSomeAvg10"),
+        "psi_full_avg10_peak": psi0.get("psiFullAvg10"),
+        "io_read_bytes": None,
+        "io_write_bytes": None,
+        "cpu_temp_peak": s0.get("cpuTemp"),
+        "gpu_temp_peak": s0.get("gpuTemp"),
+    }
+    proc_last: dict = {}
     output_png.unlink(missing_ok=True)
     t0 = time.monotonic()
     log_path = output_png.with_suffix(".log")
@@ -1617,7 +1791,7 @@ def run_sd_cli_iteration(
                 aborted_reason = "timeout"
                 proc.terminate()
                 break
-            sample = sampler.sample()
+            sample = sampler.sample(pid=proc.pid)
             temps = [
                 t
                 for t in (sample.get("gpuTemp"), sample.get("cpuTemp"))
@@ -1633,6 +1807,30 @@ def run_sd_cli_iteration(
                 if isinstance(src, (int, float)):
                     prev = peaks[dst]
                     peaks[dst] = src if prev is None else max(prev, src)
+            if isinstance(sample.get("available"), (int, float)):
+                prev = mem_diag["available_min"]
+                mem_diag["available_min"] = (
+                    sample["available"]
+                    if prev is None
+                    else min(prev, sample["available"])
+                )
+            for dst, src in (
+                ("rss_peak", sample.get("procRss")),
+                ("pss_peak", sample.get("procPss")),
+                ("proc_swap_peak", sample.get("procSwap")),
+                ("swap_in_peak_bps", sample.get("swapIn")),
+                ("swap_out_peak_bps", sample.get("swapOut")),
+                ("psi_some_avg10_peak", sample.get("psiSomeAvg10")),
+                ("psi_full_avg10_peak", sample.get("psiFullAvg10")),
+                ("cpu_temp_peak", sample.get("cpuTemp")),
+                ("gpu_temp_peak", sample.get("gpuTemp")),
+            ):
+                if isinstance(src, (int, float)):
+                    prev = mem_diag[dst]
+                    mem_diag[dst] = src if prev is None else max(prev, src)
+            for k in ("procMinFlt", "procMajFlt", "procReadBytes", "procWriteBytes"):
+                if isinstance(sample.get(k), int):
+                    proc_last[k] = sample[k]
             if hot is not None and hot >= max_temp_c:
                 aborted_reason = "overheat"
                 proc.terminate()
@@ -1646,6 +1844,30 @@ def run_sd_cli_iteration(
         logf.seek(0)
         log_text = logf.read()
     log_path.unlink(missing_ok=True)
+    vm1 = sampler.vmstat_counters()
+    psi1 = monitor.memory_psi(sampler.proc)
+    if "pswpin" in vm0 and "pswpin" in vm1:
+        mem_diag["swap_in_pages"] = max(0, vm1["pswpin"] - vm0["pswpin"])
+    if "pswpout" in vm0 and "pswpout" in vm1:
+        mem_diag["swap_out_pages"] = max(0, vm1["pswpout"] - vm0["pswpout"])
+    if "pgmajfault" in vm0 and "pgmajfault" in vm1:
+        mem_diag["sys_pgmajfault_delta"] = max(0, vm1["pgmajfault"] - vm0["pgmajfault"])
+    if isinstance(psi0.get("psiSomeTotalUs"), int) and isinstance(
+        psi1.get("psiSomeTotalUs"), int
+    ):
+        mem_diag["psi_some_ms"] = round(
+            max(0, psi1["psiSomeTotalUs"] - psi0["psiSomeTotalUs"]) / 1000.0, 2
+        )
+    if isinstance(psi0.get("psiFullTotalUs"), int) and isinstance(
+        psi1.get("psiFullTotalUs"), int
+    ):
+        mem_diag["psi_full_ms"] = round(
+            max(0, psi1["psiFullTotalUs"] - psi0["psiFullTotalUs"]) / 1000.0, 2
+        )
+    mem_diag["proc_minflt_delta"] = proc_last.get("procMinFlt")
+    mem_diag["proc_majflt_delta"] = proc_last.get("procMajFlt")
+    mem_diag["io_read_bytes"] = proc_last.get("procReadBytes")
+    mem_diag["io_write_bytes"] = proc_last.get("procWriteBytes")
     total_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
     if aborted_reason == "overheat":
@@ -1655,6 +1877,7 @@ def run_sd_cli_iteration(
             "total_ms": total_ms,
             **peaks,
             "error": "overheat",
+            "raw": {"memory": mem_diag},
         }
     if aborted_reason == "cancelled":
         output_png.unlink(missing_ok=True)
@@ -1663,10 +1886,17 @@ def run_sd_cli_iteration(
             "total_ms": total_ms,
             **peaks,
             "error": "cancelled",
+            "raw": {"memory": mem_diag},
         }
     if aborted_reason == "timeout":
         output_png.unlink(missing_ok=True)
-        return {"status": "failed", "total_ms": total_ms, **peaks, "error": "timeout"}
+        return {
+            "status": "failed",
+            "total_ms": total_ms,
+            **peaks,
+            "error": "timeout",
+            "raw": {"memory": mem_diag},
+        }
     if proc.returncode != 0 or not output_png.is_file():
         tail = "\n".join(log_text.splitlines()[-8:])
         return {
@@ -1674,7 +1904,7 @@ def run_sd_cli_iteration(
             "total_ms": total_ms,
             **peaks,
             "error": f"exit_{proc.returncode}",
-            "raw": {"log_tail": history.safe(tail)},
+            "raw": {"log_tail": history.safe(tail), "memory": mem_diag},
         }
 
     timings = parse_sd_timings(log_text)
@@ -1693,7 +1923,84 @@ def run_sd_cli_iteration(
         "save_ms": save_ms,
         **peaks,
         "png": clean_bytes,
-        "raw": {"vulkan_device": timings["vulkan_device"]},
+        "raw": {
+            "vulkan_device": timings["vulkan_device"],
+            "tae_used": detect_tae_final_decode(log_text),
+            "memory": mem_diag,
+        },
+    }
+
+
+def compare_benchmarks(
+    runner: Runner,
+    bench_a_id: str,
+    bench_b_id: str,
+    variant_a: str | None = None,
+    variant_b: str | None = None,
+) -> dict:
+    """Compare two saved benchmark runs (and optional variants) including stage deltas and image SSIM/PSNR."""
+    rec_a = runner.get(bench_a_id)
+    rec_b = runner.get(bench_b_id)
+    if not rec_a or not rec_b:
+        raise KeyError("benchmarkNotFound")
+    vars_a = rec_a.get("summary", {}).get("variants") or {}
+    vars_b = rec_b.get("summary", {}).get("variants") or {}
+    if not vars_a or not vars_b:
+        raise ValueError("noVariants")
+    va_key = variant_a if variant_a in vars_a else next(iter(vars_a))
+    vb_key = variant_b if variant_b in vars_b else next(iter(vars_b))
+    va = vars_a[va_key]
+    vb = vars_b[vb_key]
+
+    stage_deltas = {}
+    for k in ("total_ms", "load_ms", "text_ms", "sample_ms", "vae_ms", "save_ms"):
+        ma = (va.get("measured", {}).get(k) or {}).get("median")
+        mb = (vb.get("measured", {}).get(k) or {}).get("median")
+        delta = round(mb - ma, 2) if (ma is not None and mb is not None) else None
+        pct = round(((mb - ma) / ma) * 100.0, 2) if (ma and mb is not None) else None
+        speedup = round(ma / mb, 4) if (ma and mb and mb > 0) else None
+        stage_deltas[k] = {
+            "a": ma,
+            "b": mb,
+            "delta_ms": delta,
+            "delta_pct": pct,
+            "speedup": speedup,
+        }
+
+    img_a = va.get("sample_image_id")
+    img_b = vb.get("sample_image_id")
+    image_metrics = None
+    if img_a and img_b:
+        pa = runner.store.benchmarks / f"{img_a}.png"
+        pb = runner.store.benchmarks / f"{img_b}.png"
+        if pa.is_file() and pb.is_file():
+            image_metrics = compute_image_metrics(pa, pb)
+
+    return {
+        "a": {
+            "id": rec_a["id"],
+            "title": rec_a["title"],
+            "profile": rec_a["profile"],
+            "fixture": rec_a["fixture"],
+            "variant": va_key,
+            "summary": va,
+            "image_url": f"/api/benchmarks/{rec_a['id']}/image/{img_a}"
+            if img_a
+            else None,
+        },
+        "b": {
+            "id": rec_b["id"],
+            "title": rec_b["title"],
+            "profile": rec_b["profile"],
+            "fixture": rec_b["fixture"],
+            "variant": vb_key,
+            "summary": vb,
+            "image_url": f"/api/benchmarks/{rec_b['id']}/image/{img_b}"
+            if img_b
+            else None,
+        },
+        "stages": stage_deltas,
+        "image": image_metrics,
     }
 
 
@@ -1738,6 +2045,23 @@ def start_benchmark(request: Request, req: BenchRequest):
         raise HTTPException(422, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
+
+
+@router.get("/compare")
+def compare_saved_benchmarks(
+    request: Request,
+    a: str = Query(...),
+    b: str = Query(...),
+    va: str | None = Query(None),
+    vb: str | None = Query(None),
+):
+    runner: Runner = request.app.state.bench
+    try:
+        return compare_benchmarks(runner, a, b, va, vb)
+    except KeyError:
+        raise HTTPException(404) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
 
 
 @router.get("/{bench_id}")

@@ -1,0 +1,13 @@
+diff --git a/src/core/probe/conv_direct.cpp b/src/core/probe/conv_direct.cpp
+index 9e4d42d..41d7126 100644
+--- a/src/core/probe/conv_direct.cpp
++++ b/src/core/probe/conv_direct.cpp
+@@ -66,7 +66,7 @@ bool sd_probe_conv_direct(ggml_backend_t backend, bool conv3d) {
+         }
+         if (sd_backend_is(backend, "Vulkan")) {
+             std::vector<BackendProbeCase> cases;
+-            for (const auto& shape : {std::pair<int, int>{32, 64}, {16, 128}}) {
++            for (const auto& shape : {std::pair<int, int>{64, 128}, {64, 256}}) {
+                 BackendProbeCase test;
+                 test.build = [conv3d, shape](BackendProbeGraph& graph, bool direct) {
+                     build_conv_direct_probe(graph, conv3d, direct, shape.first, shape.second);

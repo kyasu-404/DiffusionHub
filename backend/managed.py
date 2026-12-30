@@ -123,6 +123,7 @@ class Managed(External):
         models_dir: Path,
         data_dir: Path,
         profiles: dict[str, Selection],
+        extra_models_dirs: list[Path] | None = None,
         port: int = 8370,
         threads: int = 6,
         backend: str = "vulkan0",
@@ -140,6 +141,13 @@ class Managed(External):
         self.models_dir = models_dir.resolve()
         if not self.models_dir.is_dir():
             raise ValueError("Models directory missing")
+        self.extra_models_dirs: list[Path] = []
+        for extra in extra_models_dirs or ():
+            resolved = Path(extra).resolve()
+            if not resolved.is_dir():
+                raise ValueError(f"Extra models directory missing: {extra}")
+            if resolved != self.models_dir and resolved not in self.extra_models_dirs:
+                self.extra_models_dirs.append(resolved)
         self.data_dir = data_dir.resolve()
         self.port = port if port > 0 else _pick_free_port()
         self.threads = max(1, int(threads))
@@ -176,6 +184,15 @@ class Managed(External):
         engines = Path(os.environ["DIFFUSIONHUB_ENGINES_DIR"])
         build_name = os.getenv("DIFFUSIONHUB_ENGINE", "vanilla")
         models = Path(os.environ["DIFFUSIONHUB_MODELS_DIR"])
+        extra_dirs: list[Path] = []
+        raw_extra = os.getenv("DIFFUSIONHUB_EXTRA_MODELS_DIRS", "").strip()
+        if raw_extra:
+            for item in re.split(r"[:,]", raw_extra):
+                part = item.strip()
+                if part:
+                    cand = Path(part)
+                    if cand.is_dir():
+                        extra_dirs.append(cand)
         profiles = TypeAdapter(dict[str, Selection]).validate_json(
             os.getenv("DIFFUSIONHUB_PROFILES", "{}")
         )
@@ -185,6 +202,7 @@ class Managed(External):
             engines_dir=engines,
             build_name=build_name,
             models_dir=models,
+            extra_models_dirs=extra_dirs,
             data_dir=data,
             profiles=profiles,
             port=int(os.getenv("DIFFUSIONHUB_MANAGED_PORT", "8370")),
@@ -210,30 +228,36 @@ class Managed(External):
             str(self._key_file),
             "--model-dir",
             str(self.models_dir),
-            "--dgl-dir",
-            str(self._dgl_dir),
-            "--output-dir",
-            str(self._out_dir),
-            "--autodl",
-            "off",
-            "--no-media-view",
-            "--max-pending-jobs",
-            "2",
-            "--max-generation-pixels",
-            str(self.max_pixels),
-            "--completed-ttl-seconds",
-            "600",
-            "--threads",
-            str(self.threads),
-            "--max-ram",
-            str(self.max_ram),
-            "--backend",
-            self.backend,
-            "--params-backend",
-            self.residency,
-            "--max-vram",
-            str(self.max_vram),
         ]
+        for extra in self.extra_models_dirs:
+            argv.extend(["--model-dir", str(extra)])
+        argv.extend(
+            [
+                "--dgl-dir",
+                str(self._dgl_dir),
+                "--output-dir",
+                str(self._out_dir),
+                "--autodl",
+                "off",
+                "--no-media-view",
+                "--max-pending-jobs",
+                "2",
+                "--max-generation-pixels",
+                str(self.max_pixels),
+                "--completed-ttl-seconds",
+                "600",
+                "--threads",
+                str(self.threads),
+                "--max-ram",
+                str(self.max_ram),
+                "--backend",
+                self.backend,
+                "--params-backend",
+                self.residency,
+                "--max-vram",
+                str(self.max_vram),
+            ]
+        )
         if self.vae_tiling:
             argv.append("--vae-tiling")
         argv.extend(self.extra_args)
@@ -349,6 +373,13 @@ class Managed(External):
                     return
             if not self._wait_ready():
                 log.warning("Managed sd-server failed readiness check after restart")
+
+    @property
+    def pid(self) -> int | None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc.pid
+            return None
 
     def healthy(self) -> bool:
         with self._lock:

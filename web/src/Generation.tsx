@@ -37,18 +37,31 @@ type Parameters = {
   components: Record<string, string>;
   loras: Adapter[];
 };
+type DecoderChoice = "auto" | "vae" | "tae";
 type Draft = Parameters & {
   prompt: string;
   count: number;
   seed: number | null;
+  decoderMode?: DecoderChoice;
 };
-export type Submission = Draft & { profile: string };
+export type Submission = Parameters & {
+  prompt: string;
+  count: number;
+  seed: number | null;
+  profile: string;
+};
 export type Template = {
   id: string;
   name: string;
   recipe: string;
   slots: { id: string; required: boolean; choices: string[] }[];
   requiredAny: string[][];
+  decoder?: {
+    default: DecoderChoice;
+    autoSlot: "vae" | "tae" | null;
+    vae: string | null;
+    tae: string | null;
+  };
   samplers: string[];
   schedulers: string[];
   negative: boolean;
@@ -126,10 +139,26 @@ export function Generation({
 }) {
   const { t } = useTranslation();
   const key = "dh.draft.1." + mode + "." + p.id;
-  const initial = { ...p.initial, prompt: "", count: 1, seed: null };
+  const initial: Draft = {
+    ...p.initial,
+    prompt: "",
+    count: 1,
+    seed: null,
+    decoderMode: "auto",
+  };
   const [draft, setDraft] = useState<Draft>(() => readDraft(key, initial));
   const [storageFailed, setStorageFailed] = useState(false);
   const { settings: s, components, loras, seed } = draft;
+  const vaeSlot = p.slots.find((slot) => slot.id === "vae");
+  const taeSlot = p.slots.find((slot) => slot.id === "tae");
+  const defaultVae = p.decoder?.vae ?? vaeSlot?.choices[0] ?? null;
+  const defaultTae = p.decoder?.tae ?? taeSlot?.choices[0] ?? null;
+  const showDecoder = !!(vaeSlot || taeSlot);
+  const activeDecoder: DecoderChoice =
+    draft.decoderMode ??
+    (components.tae ? "tae" : components.vae ? "auto" : "auto");
+  const isExperimental =
+    p.id === "dmd2" || p.id === "wai_dmd2" || p.id === "janku_dmd2";
   function update(patch: Partial<Draft>) {
     const next = { ...draft, ...patch };
     setDraft(next);
@@ -142,13 +171,124 @@ export function Generation({
   function settings(patch: Partial<Settings>) {
     update({ settings: { ...s, ...patch } });
   }
+  function selectDecoder(modeChoice: DecoderChoice) {
+    const next = { ...components };
+    let nextSettings = s;
+    if (modeChoice === "tae" && defaultTae) {
+      next.tae = components.tae || defaultTae;
+      delete next.vae;
+    } else if (modeChoice === "vae" && defaultVae) {
+      next.vae = components.vae || defaultVae;
+      delete next.tae;
+      if (p.tiling) nextSettings = { ...s, vae_tiling: true };
+    } else {
+      const autoSlot = p.decoder?.autoSlot ?? (defaultVae ? "vae" : "tae");
+      if (autoSlot === "tae" && defaultTae) {
+        next.tae = defaultTae;
+        delete next.vae;
+      } else if (defaultVae) {
+        next.vae = defaultVae;
+        delete next.tae;
+      }
+    }
+    update({ components: next, settings: nextSettings, decoderMode: modeChoice });
+  }
+  function applyPreset(kind: "quality" | "balanced" | "speed") {
+    const nextComp = { ...components };
+    let nextLoras = [...loras];
+    const nextSettings: Settings = { ...s };
+    const pickSampler = (pref: string[]) =>
+      pref.find((x) => p.samplers.includes(x)) ?? s.sampler;
+    const pickScheduler = (pref: string[]) =>
+      pref.find((x) => p.schedulers.includes(x)) ?? s.scheduler;
+    const findLora = (needle: string) =>
+      p.loras.find((l) => l.toLowerCase().includes(needle));
+    const useTae = kind === "speed" && !!defaultTae;
+    if (useTae && defaultTae) {
+      nextComp.tae = defaultTae;
+      delete nextComp.vae;
+    } else if (defaultVae) {
+      nextComp.vae = defaultVae;
+      delete nextComp.tae;
+    }
+    if (p.tiling) nextSettings.vae_tiling = !useTae;
+    if (p.id === "qwen") {
+      const qwenLoras = p.loras.filter(
+        (l) => !/(sdxl|dmd2|lightning)/i.test(l),
+      );
+      const l8 = qwenLoras.find((l) => l.toLowerCase().includes("8step"));
+      const l4 =
+        qwenLoras.find((l) => l.toLowerCase().includes("4step")) ??
+        qwenLoras[0];
+      nextSettings.width = 1024;
+      nextSettings.height = 1024;
+      nextSettings.cfg = 1;
+      nextSettings.sampler = pickSampler(["euler"]);
+      if (kind === "quality" && l8) {
+        nextSettings.steps = 8;
+        nextLoras = [{ path: l8, multiplier: 1 }];
+      } else {
+        nextSettings.steps = 4;
+        nextLoras = l4 ? [{ path: l4, multiplier: 1 }] : nextLoras;
+      }
+    } else {
+      const lightning = findLora("lightning");
+      const dmd2 = findLora("dmd2");
+      nextSettings.width = 1024;
+      nextSettings.height = 1024;
+      if (kind === "quality") {
+        nextSettings.steps = 20;
+        nextSettings.cfg = 5;
+        nextSettings.sampler = pickSampler(["euler_a", "euler"]);
+        nextSettings.scheduler = pickScheduler(["discrete", "karras"]);
+        nextLoras = [];
+      } else if (kind === "balanced") {
+        const accel = dmd2 ?? lightning;
+        const isDmd2 = !!dmd2 && accel === dmd2;
+        nextSettings.steps = accel ? (isDmd2 ? 4 : 8) : 12;
+        nextSettings.cfg = accel ? 1 : 5;
+        nextSettings.sampler = pickSampler(
+          isDmd2 ? ["lcm", "euler"] : ["euler", "euler_a"],
+        );
+        nextSettings.scheduler = pickScheduler(
+          isDmd2 ? ["discrete", "sgm_uniform"] : ["sgm_uniform", "discrete"],
+        );
+        nextLoras = accel ? [{ path: accel, multiplier: 1 }] : [];
+      } else {
+        const accel = dmd2 ?? lightning;
+        const isDmd2 = !!dmd2 && accel === dmd2;
+        nextSettings.steps = accel ? (isDmd2 ? 4 : 8) : 4;
+        nextSettings.cfg = accel ? 1 : 4;
+        nextSettings.sampler = pickSampler(
+          isDmd2 ? ["lcm", "euler"] : ["euler"],
+        );
+        nextSettings.scheduler = pickScheduler(
+          isDmd2 ? ["discrete", "sgm_uniform"] : ["sgm_uniform", "discrete"],
+        );
+        nextLoras = accel ? [{ path: accel, multiplier: 1 }] : [];
+      }
+    }
+    update({
+      components: nextComp,
+      loras: nextLoras,
+      settings: nextSettings,
+      decoderMode: useTae ? "tae" : "vae",
+    });
+  }
   function changeComponent(id: string, value: string) {
     const next = { ...components };
     if (value) next[id] = value;
     else delete next[id];
-    if (value && id === "vae") delete next.tae;
-    if (value && id === "tae") delete next.vae;
-    update({ components: next });
+    let nextDecoder = draft.decoderMode;
+    if (value && id === "vae") {
+      delete next.tae;
+      nextDecoder = "vae";
+    }
+    if (value && id === "tae") {
+      delete next.vae;
+      nextDecoder = "tae";
+    }
+    update({ components: next, decoderMode: nextDecoder });
   }
   function editAdapter(i: number, patch: Partial<Adapter>) {
     update({ loras: loras.map((l, n) => (n === i ? { ...l, ...patch } : l)) });
@@ -226,7 +366,10 @@ export function Generation({
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (!blocked) submit({ ...draft, profile: p.id });
+        if (!blocked) {
+          const { decoderMode: _unused, ...cleanDraft } = draft;
+          submit({ ...cleanDraft, profile: p.id });
+        }
       }}
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
@@ -274,7 +417,9 @@ export function Generation({
                 {item.name}
                 {item.id === "qwen"
                   ? " · GGUF"
-                  : item.id === "dmd2"
+                  : item.id === "dmd2" ||
+                      item.id === "wai_dmd2" ||
+                      item.id === "janku_dmd2"
                     ? " · " + t("experimental")
                     : " · SDXL"}
               </option>
@@ -282,10 +427,30 @@ export function Generation({
           </select>
           <ChevronDown />
         </div>
-        {p.id === "dmd2" && (
+        {isExperimental && (
           <small className="warning">{t("dmdWarning")}</small>
         )}
       </div>
+      {(p.id === "wai" || p.id === "janku" || p.id === "qwen") && (
+        <div className="presetRow">
+          <div className="heading">
+            <small>{t("presets")}</small>
+            <Hint text={t("presetNote")} />
+          </div>
+          <div className="presetButtons">
+            {(["quality", "balanced", "speed"] as const).map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                className="presetBtn"
+                onClick={() => applyPreset(kind)}
+              >
+                {t("preset_" + kind)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <div>
         <div className="heading">
           <label htmlFor="prompt">{t("prompt")}</label>
@@ -356,6 +521,33 @@ export function Generation({
               )
             );
           })}
+        </div>
+      )}
+      {showDecoder && (
+        <div className="decoderField">
+          <label htmlFor="decoder-mode">
+            {t("decoder")}
+            <Hint text={t("decoderHelp")} />
+          </label>
+          <select
+            id="decoder-mode"
+            value={activeDecoder}
+            onChange={(e) => selectDecoder(e.target.value as DecoderChoice)}
+          >
+            <option value="auto">{t("decoder_auto")}</option>
+            <option value="vae" disabled={!defaultVae}>
+              {t("decoder_vae")}
+            </option>
+            <option value="tae" disabled={!defaultTae}>
+              {t("decoder_tae")}
+            </option>
+          </select>
+          {activeDecoder === "tae" && defaultTae && (
+            <small className="warning">
+              {t("decoderTaeNote")} ({components.tae ?? defaultTae})
+            </small>
+          )}
+          {!defaultTae && <small>{t("decoderNoTae")}</small>}
         </div>
       )}
       <div className="seedRow">

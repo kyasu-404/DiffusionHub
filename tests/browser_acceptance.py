@@ -87,6 +87,15 @@ def test_acceptance_login_queue_close_gallery_restore_repeat(tmp_path):
             page.locator("button.generate").click()
             expect(page.locator("#prompt")).to_be_visible(timeout=10000)
 
+            # 1b. Verify Stage 11 decoder selector (Auto / Full VAE / Lightweight TAE) & presets
+            expect(page.locator("#decoder-mode")).to_have_value("auto")
+            page.locator("#decoder-mode").select_option("tae")
+            expect(page.locator("#decoder-mode")).to_have_value("tae")
+            page.locator("#decoder-mode").select_option("vae")
+            expect(page.locator("#decoder-mode")).to_have_value("vae")
+            page.locator("#decoder-mode").select_option("auto")
+            expect(page.locator(".presetBtn")).to_have_count(3)
+
             # 2. Submit a job to queue and immediately close the tab
             page.locator("#prompt").fill("Acceptance pine forest at dusk")
             page.locator("#seed").fill("777123")
@@ -123,6 +132,10 @@ def test_acceptance_login_queue_close_gallery_restore_repeat(tmp_path):
             page.locator(".perfActions button.generate").click()
             expect(page.locator(".benchTable tbody tr")).to_have_count(2, timeout=15000)
             expect(page.locator(".fixtureBadge")).to_be_visible()
+            expect(page.locator("#cmp-run-a")).to_be_visible(timeout=10000)
+            expect(page.locator(".compareTable tbody tr")).to_have_count(
+                6, timeout=10000
+            )
 
             browser.close()
     finally:

@@ -4,7 +4,8 @@
 
 | Вариант | stable-diffusion.cpp | leejet/ggml | Назначение |
 |---|---|---|---|
-| current | [400a530](https://github.com/leejet/stable-diffusion.cpp/tree/400a53052b71177602590abfb33f8a39829d7d0a) | 1b15aef | чистый снимок master, CLI и сервер |
+| current (`vanilla`) | [400a530](https://github.com/leejet/stable-diffusion.cpp/tree/400a53052b71177602590abfb33f8a39829d7d0a) | 1b15aef | чистый снимок master, CLI и сервер (основной по умолчанию) |
+| vega-current | [400a530](https://github.com/leejet/stable-diffusion.cpp/tree/400a53052b71177602590abfb33f8a39829d7d0a) + `sd-conv-probe.patch` | 1b15aef + 6 патчей в `engine/patches-current/` | перенесённые оптимизации Vega, CLI и сервер (отдельная экспериментальная сборка) |
 | historical | [4c870cc](https://github.com/leejet/stable-diffusion.cpp/tree/4c870cc60cd466427e4802d35a15b681ba9e4e90) | a5915eb | чистый контроль A, CLI |
 | vega | тот же 4c870cc | a5915eb + четыре локальных патча | эксперимент B, CLI |
 
@@ -62,6 +63,31 @@ engine/run.sh "$lab/historical/build/bin/sd-cli" --help
 ### Контракт
 
 В [историческом API](https://github.com/leejet/stable-diffusion.cpp/blob/4c870cc60cd466427e4802d35a15b681ba9e4e90/examples/server/api.md) есть capabilities, recipes, model-files, status, refresh, img_gen и jobs/cancel, но модель загружается отдельным POST models/load. Нет признака generation_model_selection и флагов --api-key-file, --no-media-view. В [актуальном контракте](ENGINE.md) выбор входит в запрос генерации, есть проверка ключа. Одинаковый префикс /sdcpp/v1 не гарантирует совместимость. A и B проверяются только через CLI. Защита external не ослабляется.
+
+## Перенос патчей Vega на актуальную ревизию `400a530 + 1b15aef` (`vega-current`, этап 11)
+
+На этапе 11 проведёны аудит upstream-изменений между `4c870cc + a5915eb` и `400a530 + 1b15aef` и модульный перенос оптимизаций в отдельный набор [engine/patches-current](../engine/patches-current), зафиксированный в `reviewed_current` файла [upstream.lock](../engine/upstream.lock). Рабочая сборка `/opt/diffusionhub/engines/vanilla` не изменялась; `vega-current` собрана и установлена рядом в `/opt/diffusionhub/engines/vega-current` (`sd-cli` и `sd-server`).
+
+### Анализ всех 7 областей оптимизаций и исключение дублирования upstream
+
+| Область оптимизации | Патч в `engine/patches-current/` | Статус в upstream `400a530 + 1b15aef` | Что перенесено / исключено |
+| --- | --- | --- | --- |
+| 1. GCN Matmul Tiles | `tiles.patch` (`3377ef28...`) | Частично (есть MMQ и базовый large tile, нет GCN dense F16/F32 тайлов 64×64 / 128×128 и K-aware селектора) | Перенесены GCN dense F16/F32 `m_warptile` 64×64 и `l_warptile` 128×128, `ggml_vk_amd_large_tile_supported` для F16/F32, K-aware `AMD_GCN` `matmul_tile_selector` и проброс `k=ne10`. Упаковка весов `SD_VK_TILE` исключена ради совместимости с динамическими LoRA. |
+| 2. Fused Normalization | `norm-fusion.patch` (`49b5cc02...`) | Есть `RMS_NORM_MUL_ADD`, но нет `GROUP_NORM+MUL+ADD[+SILU]` и `NORM+MUL+ADD[+CAST_F16]` | Перенесены шейдеры `group_norm_mul_add.comp` и `norm_mul_add.comp`, генератор `vulkan-shaders-gen.cpp`, регистрация пайплайнов и безопасные графовые матчи (без перекрытия consumer-ов). |
+| 3. Fused Matmul + Bias | `mm-bias-fusion.patch` (`1fa68b00...`) | Нет слияния bias в dense `mul_mm.comp` (есть отдельное слияние для direct conv) | Перенесён broadcast bias epilogue в `mul_mm.comp` с переиспользованием существующего Stream-K `binding = 3` и слотов push constants 28–30 при `!stream_k` (строго в пределах 128 байт Vulkan push constants; полностью совместимо с MMQ, Stream-K и динамическими LoRA). |
+| 4. Устранение лишних копирований | `conv.patch` (`19a45bb7...`) | Нет оптимизации `ggml_conv_2d` при `N=1` | Убраны лишние `cont`/`permute` при `N=1` в `ggml_conv_2d` (проверено `engine/check-conv.sh` для `N=1` и `N=2`). |
+| 5. Tiled `im2col` | `im2col.patch` (`c86c8cc5...`) | Прежний dispatch 512×1 без shared-memory тайлинга | Перенесены `im2col.comp` 64×64 (256 потоков, shared memory 64×65) и обновлённый Vulkan dispatch для F32/F16. |
+| 6. Оптимизации свёрток (`conv_direct` автопроба) | `sd-conv-probe.patch` (`67bfa8f3...`) | В `400a530` добавлена автопроба `src/core/probe/conv_direct.cpp` на крошечных формах `{32, 64}` и `{16, 128}` (~0.6 мс) | **Ключевое аппаратное открытие:** игрушечные формы в автопробе `400a530` приводили к выбору `conv2d direct -> on` на `vega-current`, что запускало direct-свёртки на 496 GFLOPS/s вместо `im2col + mul_mat` на 1100–1170 GFLOPS/s и обходило патчи `conv`/`im2col`/`tiles`/`mm-bias-fusion`. Патч переводит пробу на реальные диффузионные формы `{64, 128}` и `{64, 256}` — на Vega 7 измерено `im2col 7.029 ms` против `direct 14.121 ms` (**2.01× быстрее**), после чего автопроба корректно выбирает `off`. |
+| 7. Flash Attention для SDXL `D=64` | `fa64.patch` (`b5cf0986...`) | В `1b15aef` GQA-часть уже перенесена в upstream; скалярного GCN-тайла `D=64` нет | Перенесены скалярный `D=64` тайл 16×32 (128 потоков, `row_split=4`, `d_split=4`) и wave64-безопасный `row_reduce_size` в `flash_attn.comp`; дублирующий GQA-блок исключён. |
+
+### Верификация и артефакты `vega-current` на `hs`
+
+- Сборка: `python3 engine/build.py vega-current <out_dir>` (GCC 15.2.0, CMake 4.2.3, Ninja 1.13.2, Vulkan 1.4.341, `glslc` 2026.1).
+- Установленные бинарники в `/opt/diffusionhub/engines/vega-current/`:
+  - `bin/sd-cli`: SHA-256 `751829d544fbfb82f7909b532a9c329efdd7d0c5c112cbd97d9652dddd243b70`
+  - `bin/sd-server`: SHA-256 `c4da1c8640a08a936a2b2e61da3e15bb8953cc913e0eef0540f59fdab5092cf2`
+- Корректность ядер: пройдены `engine/check-conv.sh` (`N=1`, `N=2`), `tests.sd_read` (108 рецептов, контракт API) и CPU-vs-Vulkan тест численной точности (`GROUP_NORM` max diff `1e-6`, `MUL_MAT` с bias 0/1 идентичны, `CONV2D` N=1/2 идентичны).
+- Рабочая сборка `/opt/diffusionhub/engines/vanilla` проверена контрольными суммами `sha256sum -c SHA256SUMS` — без изменений; по умолчанию в сервисе сохранена `DIFFUSIONHUB_ENGINE=vanilla`.
 
 ### Фактическая проверка на Vega 7 (`hs`, этап 10)
 

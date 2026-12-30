@@ -29,8 +29,46 @@ type VariantSummary = {
   failed_runs: number;
   cold: Record<string, number | string | null> | null;
   measured: Record<string, StatBlock>;
+  diagnostics?: Record<string, number | null>;
   sample_image_id: string | null;
   speedup_vs_baseline: number | null;
+};
+
+type CompareResult = {
+  a: {
+    id: string;
+    title: string;
+    profile: string;
+    fixture: boolean;
+    variant: string;
+    summary: VariantSummary;
+    image_url: string | null;
+  };
+  b: {
+    id: string;
+    title: string;
+    profile: string;
+    fixture: boolean;
+    variant: string;
+    summary: VariantSummary;
+    image_url: string | null;
+  };
+  stages: Record<
+    string,
+    {
+      a: number | null;
+      b: number | null;
+      delta_ms: number | null;
+      delta_pct: number | null;
+      speedup: number | null;
+    }
+  >;
+  image: {
+    ssim: number | null;
+    psnr: number | null;
+    identical: boolean;
+    error?: string;
+  } | null;
 };
 
 type BenchRun = {
@@ -166,6 +204,12 @@ export function Performance() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [cut, setCut] = useState(50);
+  const [cmpA, setCmpA] = useState("");
+  const [cmpVa, setCmpVa] = useState("");
+  const [cmpB, setCmpB] = useState("");
+  const [cmpVb, setCmpVb] = useState("");
+  const [cmpResult, setCmpResult] = useState<CompareResult | null>(null);
+  const [cmpCut, setCmpCut] = useState(50);
 
   const profileSweeps = sweeps[profile] ?? {};
   const validSweep =
@@ -181,6 +225,12 @@ export function Performance() {
       setActive(data.active ?? null);
       setRealAvailable(!!data.real_available);
       if (!selectedId && data.runs?.length) setSelectedId(data.runs[0].id);
+      const doneRuns = (data.runs ?? []).filter(
+        (x: BenchRecord) => x.status === "done",
+      );
+      if (!cmpA && doneRuns.length >= 1) setCmpA(doneRuns[0].id);
+      if (!cmpB && doneRuns.length >= 2) setCmpB(doneRuns[1].id);
+      else if (!cmpB && doneRuns.length === 1) setCmpB(doneRuns[0].id);
     } catch {
       setError("failed");
     }
@@ -207,6 +257,30 @@ export function Performance() {
   useEffect(() => {
     void loadDetail(selectedId);
   }, [selectedId]);
+
+  useEffect(() => {
+    if (!cmpA || !cmpB) {
+      setCmpResult(null);
+      return;
+    }
+    const controller = new AbortController();
+    async function loadCompare() {
+      try {
+        const qs = new URLSearchParams({ a: cmpA, b: cmpB });
+        if (cmpVa) qs.set("va", cmpVa);
+        if (cmpVb) qs.set("vb", cmpVb);
+        const r = await api("/api/benchmarks/compare?" + qs.toString(), {
+          signal: controller.signal,
+        });
+        if (r.ok) setCmpResult(await r.json());
+        else setCmpResult(null);
+      } catch {
+        /* ignore aborted */
+      }
+    }
+    void loadCompare();
+    return () => controller.abort();
+  }, [cmpA, cmpVa, cmpB, cmpVb]);
 
   useEffect(() => {
     if (!active && detail?.status !== "running") return;
@@ -294,6 +368,16 @@ export function Performance() {
 
   const variants = detail?.summary?.variants ? Object.values(detail.summary.variants) : [];
   const comparePair = variants.filter((v) => v.sample_image_id).slice(0, 2);
+  const doneHistory = runs.filter((r) => r.status === "done");
+  const runAVariants = Object.keys(
+    runs.find((r) => r.id === cmpA)?.summary?.variants ?? {},
+  );
+  const runBVariants = Object.keys(
+    runs.find((r) => r.id === cmpB)?.summary?.variants ?? {},
+  );
+  const hasDiagnostics = variants.some(
+    (v) => v.diagnostics && Object.keys(v.diagnostics).length > 0,
+  );
 
   return (
     <div className="perf">
@@ -630,7 +714,225 @@ export function Performance() {
                     </table>
                   </div>
                 )}
+                {hasDiagnostics && (
+                  <div className="diagSection">
+                    <div className="heading">
+                      <h3>{t("memDiag")}</h3>
+                      <small>{t("memDiagNote")}</small>
+                    </div>
+                    <div className="tableWrap">
+                      <table className="diagTable">
+                        <thead>
+                          <tr>
+                            <th>{t("variant")}</th>
+                            <th>{t("memAvailMin")}</th>
+                            <th>{t("procPssRss")}</th>
+                            <th>{t("psiSomeFull")}</th>
+                            <th>{t("pageFaults")}</th>
+                            <th>{t("swapPages")}</th>
+                            <th>{t("diskIo")}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {variants.map((v) => {
+                            const d = v.diagnostics ?? {};
+                            return (
+                              <tr key={v.variant}>
+                                <td><b>{v.variant}</b></td>
+                                <td>{fmtBytes(d.available_min)}</td>
+                                <td>
+                                  {fmtBytes(d.pss_peak)} / {fmtBytes(d.rss_peak)}
+                                </td>
+                                <td>
+                                  {typeof d.psi_some_ms === "number"
+                                    ? `${d.psi_some_ms.toFixed(0)} / ${(d.psi_full_ms ?? 0).toFixed(0)} ms`
+                                    : "—"}
+                                </td>
+                                <td>
+                                  {typeof d.proc_majflt_delta === "number"
+                                    ? `${Math.round(d.proc_majflt_delta)} / ${Math.round(d.proc_minflt_delta ?? 0)}`
+                                    : "—"}
+                                </td>
+                                <td>
+                                  {typeof d.swap_in_pages === "number"
+                                    ? `${Math.round(d.swap_in_pages)} / ${Math.round(d.swap_out_pages ?? 0)}`
+                                    : "—"}
+                                </td>
+                                <td>
+                                  {typeof d.io_read_bytes === "number"
+                                    ? `${fmtBytes(d.io_read_bytes)} / ${fmtBytes(d.io_write_bytes)}`
+                                    : "—"}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
               </div>
+
+              {doneHistory.length >= 1 && (
+                <div className="card">
+                  <div className="heading">
+                    <h2>
+                      <ArrowLeftRight />
+                      {t("compareRuns")}
+                    </h2>
+                    {cmpResult?.image && (
+                      <small>
+                        SSIM{" "}
+                        {cmpResult.image.ssim != null
+                          ? cmpResult.image.ssim.toFixed(4)
+                          : "—"}{" "}
+                        · PSNR{" "}
+                        {cmpResult.image.identical
+                          ? "∞"
+                          : cmpResult.image.psnr != null
+                            ? cmpResult.image.psnr.toFixed(2) + " dB"
+                            : "—"}
+                      </small>
+                    )}
+                  </div>
+                  <div className="pair">
+                    <label>
+                      {t("runA")}
+                      <select
+                        id="cmp-run-a"
+                        value={cmpA}
+                        onChange={(e) => {
+                          setCmpA(e.target.value);
+                          setCmpVa("");
+                        }}
+                      >
+                        {doneHistory.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.title} ({new Date(r.created_at).toLocaleDateString(i18n.language)})
+                          </option>
+                        ))}
+                      </select>
+                      {runAVariants.length > 1 && (
+                        <select
+                          aria-label={t("runA") + " " + t("variant")}
+                          value={cmpVa || runAVariants[0]}
+                          onChange={(e) => setCmpVa(e.target.value)}
+                        >
+                          {runAVariants.map((v) => (
+                            <option key={v} value={v}>
+                              {v}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </label>
+                    <label>
+                      {t("runB")}
+                      <select
+                        id="cmp-run-b"
+                        value={cmpB}
+                        onChange={(e) => {
+                          setCmpB(e.target.value);
+                          setCmpVb("");
+                        }}
+                      >
+                        {doneHistory.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.title} ({new Date(r.created_at).toLocaleDateString(i18n.language)})
+                          </option>
+                        ))}
+                      </select>
+                      {runBVariants.length > 1 && (
+                        <select
+                          aria-label={t("runB") + " " + t("variant")}
+                          value={cmpVb || runBVariants[0]}
+                          onChange={(e) => setCmpVb(e.target.value)}
+                        >
+                          {runBVariants.map((v) => (
+                            <option key={v} value={v}>
+                              {v}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </label>
+                  </div>
+                  {cmpResult && (
+                    <>
+                      <div className="tableWrap">
+                        <table className="compareTable">
+                          <thead>
+                            <tr>
+                              <th>Stage</th>
+                              <th>A · {cmpResult.a.variant}</th>
+                              <th>B · {cmpResult.b.variant}</th>
+                              <th>{t("delta")}</th>
+                              <th>{t("speedup")}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {(
+                              [
+                                ["total_ms", t("totalTime")],
+                                ["load_ms", t("stageLoad")],
+                                ["text_ms", t("stageText")],
+                                ["sample_ms", t("stageSample")],
+                                ["vae_ms", t("stageVae")],
+                                ["save_ms", t("stageSave")],
+                              ] as const
+                            ).map(([k, label]) => {
+                              const st = cmpResult.stages[k];
+                              if (!st) return null;
+                              return (
+                                <tr key={k}>
+                                  <td><b>{label}</b></td>
+                                  <td>{fmtMs(st.a)}</td>
+                                  <td>{fmtMs(st.b)}</td>
+                                  <td>
+                                    {st.delta_ms != null
+                                      ? `${st.delta_ms >= 0 ? "+" : ""}${fmtMs(st.delta_ms)} (${st.delta_pct != null ? (st.delta_pct >= 0 ? "+" : "") + st.delta_pct.toFixed(1) + "%" : "—"})`
+                                      : "—"}
+                                  </td>
+                                  <td>
+                                    {st.speedup != null
+                                      ? st.speedup.toFixed(2) + "×"
+                                      : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      {cmpResult.a.image_url && cmpResult.b.image_url && (
+                        <div className="comparison" style={{ marginTop: 12 }}>
+                          <div className="split">
+                            <img src={cmpResult.a.image_url} alt={cmpResult.a.variant} />
+                            <img
+                              src={cmpResult.b.image_url}
+                              alt={cmpResult.b.variant}
+                              style={{ clipPath: `inset(0 0 0 ${cmpCut}%)` }}
+                            />
+                            <i style={{ left: `${cmpCut}%` }}>
+                              <ArrowLeftRight />
+                            </i>
+                            <input
+                              type="range"
+                              aria-label={t("compareRuns")}
+                              value={cmpCut}
+                              onChange={(e) => setCmpCut(Number(e.target.value))}
+                            />
+                          </div>
+                          <div className="heading">
+                            <small>A: {cmpResult.a.title} ({cmpResult.a.variant})</small>
+                            <small>B: {cmpResult.b.title} ({cmpResult.b.variant})</small>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
 
               {comparePair.length === 2 && (
                 <div className="card comparison">

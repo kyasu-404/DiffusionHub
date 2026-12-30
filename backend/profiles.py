@@ -7,16 +7,27 @@ from .sdcpp import EngineError
 RECIPES = {
     "qwen": "qwen-image-21",
     "wai": "sdxl-checkpoint",
+    "wai_dmd2": "sdxl-checkpoint",
     "janku": "sdxl-checkpoint",
+    "janku_dmd2": "sdxl-checkpoint",
     "dmd2": "sdxl-checkpoint",
 }
 RECIPE_CANDIDATES = {
     "qwen": ("qwen-image-21",),
-    "wai": ("wai-sdxl", "sdxl-checkpoint"),
-    "janku": ("janku-sdxl", "sdxl-checkpoint"),
-    "dmd2": ("sdxl-checkpoint", "wai-sdxl", "janku-sdxl"),
+    "wai": ("wai-sdxl-flex", "wai-sdxl", "sdxl-checkpoint"),
+    "wai_dmd2": ("wai-sdxl-flex", "wai-sdxl", "sdxl-checkpoint"),
+    "janku": ("janku-sdxl-flex", "janku-sdxl", "sdxl-checkpoint"),
+    "janku_dmd2": ("janku-sdxl-flex", "janku-sdxl", "sdxl-checkpoint"),
+    "dmd2": (
+        "sdxl-checkpoint",
+        "wai-sdxl-flex",
+        "wai-sdxl",
+        "janku-sdxl-flex",
+        "janku-sdxl",
+    ),
 }
-ACCELERATED = {"qwen", "dmd2"}
+DMD2_PROFILES = {"dmd2", "wai_dmd2", "janku_dmd2"}
+ACCELERATED = {"qwen", *DMD2_PROFILES}
 DEMO_LORA = "DEMO · 4-step"
 
 
@@ -73,12 +84,53 @@ class Settings(BaseModel):
     vae_tiling: bool = False
 
 
+def _filter_decoder_choices(key, slot_id, raw_choices, files):
+    """Keep VAE and TAE choices cleanly matched to the model family."""
+    qwen = key == "qwen"
+    if slot_id == "tae":
+        tae_only = [
+            f for f in raw_choices if files.get(f) == "vae_approx" or "tae" in f.lower()
+        ]
+        pool = tae_only or raw_choices
+        if qwen:
+            family = [f for f in pool if "taesd" not in f.lower()]
+            return family or pool
+        family = [f for f in pool if "taeqi" not in f.lower()]
+        return family or pool
+    if slot_id == "vae":
+        non_tae = [
+            f
+            for f in raw_choices
+            if files.get(f) != "vae_approx" and "tae" not in f.lower()
+        ]
+        return non_tae or raw_choices
+    return raw_choices
+
+
+def _default_decoder_file(key, slot_id, choices):
+    """Select the preferred default VAE or TAE file for a profile without mixing families."""
+    if not choices:
+        return None
+    if slot_id == "tae":
+        needle = "taeqi" if key == "qwen" else "taesdxl"
+        return next((c for c in choices if needle in c.lower()), choices[0])
+    if key in ("wai", "wai_dmd2"):
+        return next((c for c in choices if "wai" in c.lower()), choices[0])
+    if key in ("janku", "janku_dmd2"):
+        return next((c for c in choices if "janku" in c.lower()), choices[0])
+    if key == "qwen":
+        return next((c for c in choices if "qwen" in c.lower()), choices[0])
+    return choices[0]
+
+
 def template(key, name, recipe, files, caps, features, preset=None):
     """Expose only relevant slot IDs and catalog choices, never server paths."""
     qwen = key == "qwen"
+    dmd2_variant = key in ("wai_dmd2", "janku_dmd2")
     defaults = recipe.get("defaults", {})
     limits = caps.get("limits", {})
     resolved = recipe.get("effective_features", {})
+    any_slots = {s for group in recipe.get("required_any", []) for s in group}
 
     def supported(flag, default=False):
         return (
@@ -89,9 +141,10 @@ def template(key, name, recipe, files, caps, features, preset=None):
         )
 
     slots = []
+    slot_choices = {}
     for slot in recipe["slots"]:
         categories = slot.get("categories") or [slot.get("category")]
-        choices = [
+        raw_choices = [
             file
             for file, category in files.items()
             if category in categories
@@ -101,12 +154,17 @@ def template(key, name, recipe, files, caps, features, preset=None):
                 or file.lower().endswith(".gguf")
             )
         ]
+        choices = _filter_decoder_choices(key, slot["id"], raw_choices, files)
+        slot_choices[slot["id"]] = choices
         slots.append(
             {
                 "id": slot["id"],
                 "required": slot["required"]
                 or slot["id"] in {"model", "diffusion_model"}
-                or bool(recipe.get("models", {}).get(slot["id"])),
+                or (
+                    slot["id"] not in any_slots
+                    and bool(recipe.get("models", {}).get(slot["id"]))
+                ),
                 "choices": choices,
             }
         )
@@ -119,7 +177,7 @@ def template(key, name, recipe, files, caps, features, preset=None):
         if supported("lora", True)
         else []
     )
-    models = preset.models if preset else {}
+    models = dict(preset.models) if preset else {}
     if not models and recipe.get("models"):
         preset_models = {
             slot_id: file_id
@@ -130,14 +188,53 @@ def template(key, name, recipe, files, caps, features, preset=None):
             [v for v in recipe["models"].values() if isinstance(v, str) and v]
         ):
             models = preset_models
-    sampler = defaults.get("sampling_method", "")
+
+    default_vae = _default_decoder_file(key, "vae", slot_choices.get("vae", []))
+    default_tae = _default_decoder_file(key, "tae", slot_choices.get("tae", []))
+    if (
+        "vae" in any_slots
+        and "vae" not in models
+        and "tae" not in models
+        and default_vae
+    ):
+        models["vae"] = default_vae
+
+    initial_loras = (
+        [{"path": preset.lora, "multiplier": preset.multiplier}]
+        if preset and preset.lora
+        else []
+    )
+    if dmd2_variant and not initial_loras:
+        dmd2_match = next((x for x in loras if "dmd2" in x.lower()), None)
+        if dmd2_match:
+            initial_loras = [{"path": dmd2_match, "multiplier": 1.0}]
+
     samplers = caps.get("samplers", [])
+    schedulers = caps.get("schedulers", [])
+    if dmd2_variant:
+        sampler = (
+            "lcm"
+            if "lcm" in samplers
+            else (
+                "euler" if "euler" in samplers else defaults.get("sampling_method", "")
+            )
+        )
+        scheduler = "discrete" if "discrete" in schedulers else ""
+    else:
+        sampler = defaults.get("sampling_method", "")
+        scheduler = ""
     return {
         "id": key,
         "name": name,
         "recipe": recipe.get("id") or RECIPES[key],
         "slots": slots,
         "requiredAny": recipe.get("required_any", []),
+        "decoder": {
+            "default": "auto",
+            "autoSlot": "vae" if default_vae else ("tae" if default_tae else None),
+            "vae": default_vae,
+            "tae": default_tae,
+        },
         "loras": loras,
         "needsLora": key in ACCELERATED,
         "negative": supported("negative_prompt", True),
@@ -145,7 +242,7 @@ def template(key, name, recipe, files, caps, features, preset=None):
         "clip": supported("clip_skip"),
         "flow": supported("flow_shift"),
         "samplers": samplers,
-        "schedulers": caps.get("schedulers", []),
+        "schedulers": schedulers,
         "multiple": recipe.get("size_multiple", 32 if qwen else 64),
         "minWidth": max(256, limits.get("min_width", 256)),
         "minHeight": max(256, limits.get("min_height", 256)),
@@ -154,19 +251,19 @@ def template(key, name, recipe, files, caps, features, preset=None):
         "pixels": min(4096**2, limits.get("max_generation_pixels", 4096**2)),
         "initial": {
             "components": models,
-            "loras": [{"path": preset.lora, "multiplier": preset.multiplier}]
-            if preset and preset.lora
-            else [],
+            "loras": initial_loras,
             "settings": Settings(
-                width=defaults.get("width", 1024),
-                height=defaults.get("height", 1024),
+                width=1024 if dmd2_variant else defaults.get("width", 1024),
+                height=1024 if dmd2_variant else defaults.get("height", 1024),
                 steps=preset.steps
                 if preset
                 else 4
                 if key in ACCELERATED
                 else defaults.get("steps", 20),
-                cfg=defaults.get("cfg_scale", 1 if qwen else 5),
+                cfg=1.0 if (qwen or dmd2_variant) else defaults.get("cfg_scale", 5),
                 sampler=sampler if sampler in samplers else "",
+                scheduler=scheduler if scheduler in schedulers else "",
+                vae_tiling=bool(dmd2_variant and supported("vae_tiling", True)),
             ).model_dump(),
         },
     }
@@ -176,15 +273,23 @@ def demo_templates(profiles):
     items = []
     for key, (name, *_) in profiles.items():
         recipe = {
-            "slots": [{"id": "vae", "required": False, "category": "vae"}],
+            "slots": [
+                {"id": "vae", "required": False, "category": "vae"},
+                {"id": "tae", "required": False, "category": "vae_approx"},
+            ],
+            "required_any": [["vae", "tae"]],
             "features": ["flow_shift" if key == "qwen" else "clip_skip"],
         }
         caps = {
-            "samplers": ["euler", "euler_a", "dpm++2m"],
-            "schedulers": ["discrete", "karras", "exponential"],
-            "loras": [] if key == "dmd2" else [{"path": DEMO_LORA}],
+            "samplers": ["euler", "euler_a", "dpm++2m", "lcm"],
+            "schedulers": ["discrete", "karras", "exponential", "sgm_uniform"],
+            "loras": [] if key in DMD2_PROFILES else [{"path": DEMO_LORA}],
         }
-        item = template(key, name, recipe, {"DEMO · VAE": "vae"}, caps, {})
+        demo_files = {
+            "DEMO · VAE": "vae",
+            "DEMO · TAEQI2.1" if key == "qwen" else "DEMO · TAESDXL": "vae_approx",
+        }
+        item = template(key, name, recipe, demo_files, caps, {})
         if key == "qwen":
             item["initial"]["loras"] = [{"path": DEMO_LORA, "multiplier": 1}]
         items.append(item)
