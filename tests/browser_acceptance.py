@@ -87,7 +87,8 @@ def test_acceptance_login_queue_close_gallery_restore_repeat(tmp_path):
             page.locator("button.generate").click()
             expect(page.locator("#prompt")).to_be_visible(timeout=10000)
 
-            # 1b. Verify Stage 11 decoder selector (Auto / Full VAE / Lightweight TAE) & presets
+            # 1b. Verify header engine status, decoder selector & highlighted presets
+            expect(page.locator(".engineStatus")).to_be_visible()
             expect(page.locator("#decoder-mode")).to_have_value("auto")
             page.locator("#decoder-mode").select_option("tae")
             expect(page.locator("#decoder-mode")).to_have_value("tae")
@@ -95,6 +96,11 @@ def test_acceptance_login_queue_close_gallery_restore_repeat(tmp_path):
             expect(page.locator("#decoder-mode")).to_have_value("vae")
             page.locator("#decoder-mode").select_option("auto")
             expect(page.locator(".presetBtn")).to_have_count(3)
+            page.locator(".presetBtn").nth(2).click()
+            expect(page.locator(".presetBtn").nth(2)).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            page.locator("#decoder-mode").select_option("auto")
 
             # 2. Submit a job to queue and immediately close the tab
             page.locator("#prompt").fill("Acceptance pine forest at dusk")
@@ -130,9 +136,13 @@ def test_acceptance_login_queue_close_gallery_restore_repeat(tmp_path):
             page.goto(base + "/#performance")
             expect(page.locator("#bench-series")).to_be_visible(timeout=10000)
             page.locator(".perfActions button.generate").click()
-            expect(page.locator(".benchTable tbody tr")).to_have_count(2, timeout=15000)
+            # Default simplified chart mode renders 2 visual bars
+            expect(page.locator(".perfChart .chartRow")).to_have_count(2, timeout=15000)
             expect(page.locator(".fixtureBadge")).to_be_visible()
             expect(page.locator("#cmp-run-a")).to_be_visible(timeout=10000)
+            # Switch to Detailed tables mode and verify full tables
+            page.locator(".viewSwitch button").nth(1).click()
+            expect(page.locator(".benchTable tbody tr")).to_have_count(2, timeout=10000)
             expect(page.locator(".compareTable tbody tr")).to_have_count(
                 6, timeout=10000
             )

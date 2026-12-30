@@ -2,6 +2,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from .engine import snapshot
@@ -10,6 +11,8 @@ from .engine import snapshot
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self._live_lock = Lock()
+        self._live: dict[str, dict] = {}
         if path.name == "database.sqlite3":
             self.images = path.parent / "outputs"
             self.thumbs = path.parent / "thumbnails"
@@ -48,6 +51,23 @@ class Store:
                         f"BEGIN;\n{file.read_text()}\nPRAGMA user_version={number}; COMMIT;"
                     )
 
+    def set_live(self, job: str, **fields) -> None:
+        with self._live_lock:
+            cur = dict(self._live.get(job, {}))
+            for k, v in fields.items():
+                if v is not None or k not in cur:
+                    cur[k] = v
+            self._live[job] = cur
+
+    def get_live(self, job: str) -> dict | None:
+        with self._live_lock:
+            item = self._live.get(job)
+            return dict(item) if item else None
+
+    def clear_live(self, job: str) -> None:
+        with self._live_lock:
+            self._live.pop(job, None)
+
     def state(self, last=None, *, compact=False):
         with self.connect() as db:
             paused, revision = db.execute(
@@ -72,17 +92,28 @@ class Store:
             return {
                 "paused": bool(paused),
                 "revision": revision,
-                "jobs": [public(row, compact) for row in rows],
+                "jobs": [
+                    public(row, compact, self.get_live(row["id"])) for row in rows
+                ],
             }
 
     def image(self, job):
         return self.images / (job + ".png")
 
 
-def public(row, compact=False):
+def public(row, compact=False, live=None):
     data = dict(row)
     params = json.loads(data.pop("snapshot"))
     params.pop("target", None)
+    extra = (
+        {
+            k: live[k]
+            for k in ("step", "totalSteps", "startedAt", "etaSec")
+            if live and live.get(k) is not None
+        }
+        if data["status"] in ("running", "cancelling")
+        else {}
+    )
     if compact:
         return {
             **{
@@ -90,11 +121,13 @@ def public(row, compact=False):
                 for k in ("id", "status", "progress", "error", "stage", "can_cancel")
             },
             **{k: params[k] for k in ("model", "prompt", "seed", "mode", "size")},
+            **extra,
         }
     return {
         **data,
         "snapshot": params,
         **{k: params[k] for k in ("profile", "prompt", "seed")},
+        **extra,
     }
 
 

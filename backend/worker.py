@@ -92,12 +92,23 @@ class Worker:
         job = row["id"]
         path = self.store.image(job)
         started = time.monotonic()
+        started_wall = time.time()
         run = None
         error = None
         try:
             request = Snapshot.model_validate_json(row["snapshot"])
             if request.mode != self.engine.mode:
                 raise EngineError("wrongMode", uncertain=True)
+            total_steps = (
+                request.settings.steps if request.settings else request.steps
+            ) or None
+            self.store.set_live(
+                job,
+                startedAt=started_wall,
+                step=None,
+                totalSteps=total_steps,
+                etaSec=None,
+            )
             if recovering and self.recover_file(path):
                 status = "done"
             else:
@@ -109,7 +120,7 @@ class Worker:
                     row["deadline"],
                     self.stop,
                     lambda: self.cancelled(job),
-                    lambda *args: self.progress(job, *args),
+                    lambda *args, **kwargs: self.progress(job, *args, **kwargs),
                     lambda *args: self.accepted(job, *args),
                 )
                 png = self.engine.execute(run)
@@ -150,6 +161,7 @@ class Worker:
             except (OSError, ValueError, SyntaxError):
                 log.warning("Gallery indexing deferred for %s", job)
         # This transaction may fail after rename. The next step checks disk first.
+        self.store.clear_live(job)
         with self.store.connect(write=True) as db:
             if status == "review" and self.engine.mode == "external":
                 db.execute("UPDATE queue SET paused=1")
@@ -187,10 +199,57 @@ class Worker:
                 == "cancelling"
             )
 
-    def progress(self, job, value, stage=None, can_cancel=None):
+    def progress(
+        self,
+        job,
+        value,
+        stage=None,
+        can_cancel=None,
+        *,
+        step=None,
+        total_steps=None,
+        eta_s=None,
+    ):
+        live = self.store.get_live(job) or {}
+        started_at = live.get("startedAt")
+        resolved_total = (
+            total_steps if total_steps is not None else live.get("totalSteps")
+        )
+        resolved_step = step
+        if (
+            resolved_step is None
+            and self.engine.mode == "mock"
+            and resolved_total
+            and isinstance(value, int)
+            and value > 0
+        ):
+            resolved_step = min(
+                resolved_total, max(1, round((value / 100.0) * resolved_total))
+            )
+        resolved_eta = eta_s
+        if (
+            resolved_eta is None
+            and started_at is not None
+            and isinstance(value, int)
+            and 0 < value < 100
+        ):
+            elapsed = max(0.0, time.time() - started_at)
+            if elapsed >= 0.5:
+                resolved_eta = round(elapsed * (100 - value) / value, 1)
+        prev_step = live.get("step")
+        self.store.set_live(
+            job,
+            step=resolved_step,
+            totalSteps=resolved_total,
+            etaSec=round(resolved_eta, 1)
+            if isinstance(resolved_eta, (int, float))
+            else None,
+        )
         with self.store.connect(write=True) as db:
-            db.execute(
+            cur = db.execute(
                 """UPDATE jobs SET progress=?,stage=?,can_cancel=coalesce(?,can_cancel)
                 WHERE id=? AND (progress!=? OR stage IS NOT ? OR can_cancel!=coalesce(?,can_cancel))""",
                 (value, stage, can_cancel, job, value, stage, can_cancel),
             )
+            if cur.rowcount == 0 and resolved_step != prev_step:
+                db.execute("UPDATE queue SET revision=revision+1")

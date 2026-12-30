@@ -19,6 +19,11 @@ import {
   Images,
 } from "lucide-react";
 import type { Submission, Template } from "./Generation";
+import {
+  formatComponentName,
+  formatDurationMs,
+  formatLoraName,
+} from "./format";
 import "./gallery.css";
 
 type Item = {
@@ -345,13 +350,13 @@ export function Gallery({
           </p>
           <small>{[r.model, r.recipe].filter(Boolean).join(" · ")}</small>
           {Object.entries(r.components).map(([k, v]) => (
-            <small key={k}>
-              {t("slot_" + k, { defaultValue: k })} · {v}
+            <small key={k} title={v}>
+              {t("slot_" + k, { defaultValue: k })} · {formatComponentName(v)}
             </small>
           ))}
           {r.loras.map((l) => (
-            <small key={l.path}>
-              LoRA · {l.path} × {l.multiplier}
+            <small key={l.path} title={l.path}>
+              LoRA · {formatLoraName(l.path)} × {l.multiplier}
             </small>
           ))}
           <b>{t("confirmed")}</b>
@@ -361,9 +366,12 @@ export function Gallery({
           </p>
           <small>
             {t("duration")}{" "}
-            {r.duration_ms == null ? "—" : r.duration_ms + " ms"}
+            {formatDurationMs(r.duration_ms, i18n.language)}
             {r.engine_ms != null &&
-              " · " + t("engineTime") + " " + r.engine_ms + " ms"}
+              " · " +
+                t("engineTime") +
+                " " +
+                formatDurationMs(r.engine_ms, i18n.language)}
           </small>
           <small>
             {t("version")} · {r.engine_version ?? t("unknownVersion")}

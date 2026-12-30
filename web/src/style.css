@@ -73,6 +73,8 @@ header {
   border-bottom: 1px solid var(--border);
 }
 header .wrap,
+.brandGroup,
+.engineStatus,
 .heading,
 .actions,
 h1,
@@ -89,6 +91,42 @@ summary,
 .seedControls {
   display: flex;
   align-items: center;
+}
+.brandGroup {
+  gap: 12px;
+  min-width: 0;
+}
+.engineStatus {
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--input);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.engineStatus .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 0 3px #48cf9a22;
+}
+.engineStatus .dot.offline {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px #ffb39722;
+}
+.buildBadge {
+  background: var(--soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
 }
 header .wrap,
 .heading {
@@ -222,6 +260,16 @@ small {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.panels,
+.library,
+.perf {
+  margin-top: 16px;
+}
+.banner + .panels,
+.banner + .library,
+.banner + .perf {
+  margin-top: 0;
+}
 .panels {
   display: grid;
   grid-template-columns: clamp(402px, 33vw, 540px) minmax(0, 1fr);
@@ -309,30 +357,185 @@ textarea {
 #negative {
   height: 43px;
 }
-.modelField {
+.modelField,
+.modelPicker {
   position: relative;
 }
-.modelField .profile {
-  height: 48px;
-  padding: 0 34px 0 58px;
-  appearance: none;
+.modelOptArt {
+  display: inline-flex;
+  width: 44px;
+  height: 34px;
+  border-radius: 7px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.modelOptArt svg {
+  width: 100%;
+  height: 100%;
+}
+.modelOptText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+  line-height: 1.25;
+}
+.modelOptTitle {
   font-weight: 750;
+  font-size: 14px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.modelField svg {
-  position: absolute;
-  pointer-events: none;
-  top: 50%;
-  transform: translateY(-50%);
-}
-.modelField svg:first-child {
-  left: 8px;
-  width: 40px;
-  height: 32px;
-  border-radius: 6px;
-}
-.modelField svg:last-child {
-  right: 12px;
+.modelOptDesc {
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--muted);
+}
+@supports (appearance: base-select) {
+  select.modelSelect,
+  select.modelSelect::picker(select) {
+    appearance: base-select;
+  }
+  select.modelSelect {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    height: auto;
+    min-height: 54px;
+    padding: 7px 12px;
+    border-radius: 10px;
+    background: var(--input);
+    border: 1px solid var(--stroke);
+    color: var(--text);
+  }
+  select.modelSelect > button {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+  }
+  select.modelSelect selectedcontent {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  select.modelSelect::picker-icon {
+    color: var(--muted);
+    transition: transform 0.15s ease;
+  }
+  select.modelSelect:open::picker-icon {
+    transform: rotate(180deg);
+  }
+  select.modelSelect::picker(select) {
+    background: var(--card);
+    border: 1px solid var(--stroke);
+    border-radius: 12px;
+    padding: 6px;
+    margin-top: 6px;
+    box-shadow: 0 12px 28px #00000044;
+    width: anchor-size(width);
+    color: var(--text);
+  }
+  select.modelSelect option {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  select.modelSelect option:hover {
+    background: var(--input);
+  }
+  select.modelSelect option:checked {
+    background: var(--soft);
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+  select.modelSelect option:checked .modelOptTitle {
+    color: var(--accent);
+    font-weight: 800;
+  }
+  select.modelSelect option::checkmark {
+    order: 2;
+    margin-left: auto;
+    color: var(--accent);
+    font-weight: 800;
+  }
+}
+.modelPickerTrigger {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 54px;
+  padding: 7px 12px;
+  margin-top: 6px;
+  border-radius: 10px;
+  background: var(--input);
+  border: 1px solid var(--stroke);
+  color: var(--text);
+  transition: border-color 0.15s;
+}
+.modelPickerTrigger:hover {
+  border-color: var(--accent);
+}
+.modelPickerTrigger > svg:last-child {
+  margin-left: auto;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+.modelPickerTrigger > svg.rotated {
+  transform: rotate(180deg);
+}
+.modelPickerMenu {
+  position: absolute;
+  inset-inline: 0;
+  top: calc(100% + 6px);
+  z-index: 20;
+  display: grid;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--stroke);
+  box-shadow: 0 12px 28px #00000044;
+}
+.modelPickerOption {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+}
+.modelPickerOption:hover {
+  background: var(--input);
+}
+.modelPickerOption.selected {
+  background: var(--soft);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.modelPickerOption.selected .modelOptTitle {
+  color: var(--accent);
+  font-weight: 800;
 }
 .dimensions,
 .pair,
@@ -578,20 +781,101 @@ p {
   margin: 6px 12px;
 }
 .progress {
-  width: 70%;
-  max-width: 390px;
+  width: 82%;
+  max-width: 430px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
 }
-.progress svg {
-  margin: 0 auto 12px;
-  width: 32px;
-  height: 32px;
+.progress > svg {
+  width: 34px;
+  height: 34px;
   color: var(--accent);
 }
-progress {
+.progressHeader {
   width: 100%;
-  display: block;
-  accent-color: #966fff;
-  margin: 14px 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.progressPct {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.progressTrack {
+  width: 100%;
+  height: 11px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  position: relative;
+}
+.progressFill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8557f7, var(--accent), var(--green));
+  transition: width 0.35s ease;
+}
+.progressFill.indeterminate {
+  width: 38%;
+  position: absolute;
+  animation: progressSweep 1.35s ease-in-out infinite;
+}
+@keyframes progressSweep {
+  0% {
+    left: -38%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+.progressStats {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.progressStats b {
+  color: var(--text);
+}
+.progressChip {
+  background: var(--soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-weight: 750;
+  font-size: 12px;
+}
+.queueBar {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  margin-top: 6px;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  position: relative;
+}
+.queueBarFill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8557f7, var(--green));
+  transition: width 0.3s ease;
+}
+.queueBarFill.indeterminate {
+  width: 35%;
+  position: absolute;
+  animation: progressSweep 1.35s ease-in-out infinite;
 }
 .resultbar {
   margin-top: 12px;
@@ -767,8 +1051,12 @@ dialog .icon {
     height: 18px;
   }
   .connection span,
+  .engineStatus .engineMode,
   kbd {
     display: none;
+  }
+  .engineStatus {
+    padding: 3px 8px;
   }
   .connection {
     margin: 0 4px;

@@ -21,12 +21,14 @@ import { Gauge, Images, SlidersHorizontal } from "lucide-react";
 import { Generation, type Template } from "./Generation";
 import { Queue, useQueue } from "./Queue";
 import { Art } from "./Art";
+import { formatBuildLabel, formatSeconds } from "./format";
 import "./i18n";
 import "@fontsource-variable/manrope";
 import "./style.css";
 
 type Config = {
   mode: string;
+  engineBuild?: string | null;
   templates: Template[];
   available: boolean;
   queueEnabled: boolean;
@@ -77,10 +79,26 @@ function App({ configured }: { configured: boolean }) {
   const probing = useRef(false);
   const result = useRef<HTMLElement>(null);
   const viewer = useRef<HTMLDialogElement>(null);
+  const hiddenAccelProfiles = new Set(["wai_dmd2", "janku_dmd2", "dmd2"]);
+  const baseTemplates =
+    config?.templates.filter((item) => !hiddenAccelProfiles.has(item.id)) ?? [];
+  const visibleTemplates = baseTemplates.length
+    ? baseTemplates
+    : (config?.templates ?? []);
+  const normalizedSelected =
+    selected === "wai_dmd2"
+      ? "wai"
+      : selected === "janku_dmd2"
+        ? "janku"
+        : selected === "dmd2"
+          ? "wai"
+          : selected;
   const profile =
+    visibleTemplates.find((item) => item.id === normalizedSelected) ??
     config?.templates.find((item) => item.id === selected) ??
-    config?.templates[0];
+    visibleTemplates[0];
   const mode = config?.mode ?? "";
+  const [tick, setTick] = useState(() => Date.now());
   async function connect() {
     if (probing.current) return;
     probing.current = true;
@@ -127,6 +145,35 @@ function App({ configured }: { configured: boolean }) {
   const done = job?.status === "done" && failed !== job.id;
   const themeLabel = t(dark ? "light" : "dark");
   const active = job?.status === "running" || job?.status === "cancelling";
+  useEffect(() => {
+    if (!active) return;
+    setTick(Date.now());
+    const id = window.setInterval(() => setTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [active, job?.id]);
+  const buildLabel = formatBuildLabel(config?.engineBuild);
+  const engineOnline =
+    !offline && !!config?.available && !queue.disconnected;
+  const showBanner =
+    mode === "mock" ||
+    offline ||
+    (!!config?.problem && !config.available) ||
+    (!!config?.available && !config.cancel) ||
+    (!!config && !["mock", "external", "managed"].includes(mode));
+  const elapsedSec =
+    active && job?.startedAt
+      ? Math.max(0, Math.floor(tick / 1000 - job.startedAt))
+      : null;
+  const estEtaSec =
+    active && job?.etaSec != null
+      ? Math.max(0, job.etaSec)
+      : active &&
+          elapsedSec != null &&
+          job &&
+          job.progress > 0 &&
+          job.progress < 100
+        ? Math.max(0, Math.round((elapsedSec * (100 - job.progress)) / job.progress))
+        : null;
   return (
     <>
       <header
@@ -135,12 +182,40 @@ function App({ configured }: { configured: boolean }) {
         }}
       >
         <div className="wrap">
-          <h1>
-            <span>
-              <Layers />
-            </span>
-            DiffusionHub
-          </h1>
+          <div className="brandGroup">
+            <h1>
+              <span>
+                <Layers />
+              </span>
+              DiffusionHub
+            </h1>
+            <div
+              className="engineStatus"
+              title={
+                mode === "managed"
+                  ? t("managedInfo")
+                  : mode === "external"
+                    ? t("externalInfo")
+                    : t("mock")
+              }
+            >
+              <i className={engineOnline ? "dot online" : "dot offline"} />
+              <span className="engineMode">
+                {mode === "mock"
+                  ? "DEMO"
+                  : mode === "external"
+                    ? "sd-server · ext"
+                    : mode === "managed"
+                      ? "sd-server"
+                      : t("loading")}
+              </span>
+              {buildLabel && (
+                <span className="buildBadge" aria-label={t("engineBuild")}>
+                  {buildLabel}
+                </span>
+              )}
+            </div>
+          </div>
           <div className="actions">
             <a
               className="link navLink"
@@ -199,46 +274,43 @@ function App({ configured }: { configured: boolean }) {
         </div>
       </header>
       <main className="wrap" onPointerDown={() => setPanel("")}>
-        <div role="status" className="banner">
-          {mode === "external" || mode === "managed" ? (
-            <Server />
-          ) : (
-            <FlaskConical />
-          )}
-          <div>
-            {mode === "mock" ? (
-              <>
-                <b>{t("mock")}</b> {t("info")}
-              </>
-            ) : mode === "external" ? (
-              <>
-                <b>sd-server</b> {t("externalInfo")}{" "}
-                {config?.available && !config.cancel && t("noCancel")}
-              </>
-            ) : mode === "managed" ? (
-              <>
-                <b>sd-server</b> {t("managedInfo")}{" "}
-                {config?.available && !config.cancel && t("noCancel")}
-              </>
-            ) : config ? (
-              t("unavailable", { mode })
+        {showBanner && (
+          <div role="status" className="banner">
+            {mode === "external" || mode === "managed" ? (
+              <Server />
             ) : (
-              !offline && t("loading")
+              <FlaskConical />
             )}
-            {config?.problem && !config.available && (
-              <span className="warning"> {t(config.problem)}</span>
-            )}
-            {offline && (
-              <>
-                {" "}
-                {t("failed")}{" "}
-                <button className="link" onClick={connect}>
-                  {t("retry")}
-                </button>
-              </>
-            )}
+            <div>
+              {mode === "mock" ? (
+                <>
+                  <b>{t("mock")}</b> {t("info")}
+                </>
+              ) : mode === "external" || mode === "managed" ? (
+                <>
+                  <b>sd-server</b>{" "}
+                  {config?.available && !config.cancel && t("noCancel")}
+                </>
+              ) : config ? (
+                t("unavailable", { mode })
+              ) : (
+                !offline && t("loading")
+              )}
+              {config?.problem && !config.available && (
+                <span className="warning"> {t(config.problem)}</span>
+              )}
+              {offline && (
+                <>
+                  {" "}
+                  {t("failed")}{" "}
+                  <button className="link" onClick={connect}>
+                    {t("retry")}
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-        </div>
+        )}
         {queue.disconnected && (
           <div role="alert" className="warning">
             {t("reconnecting")}
@@ -281,7 +353,7 @@ function App({ configured }: { configured: boolean }) {
                 key={mode + profile.id}
                 mode={mode}
                 profile={profile}
-                profiles={config.templates}
+                profiles={visibleTemplates}
                 choose={(id) => {
                   queue.clearError();
                   select(id);
@@ -341,18 +413,60 @@ function App({ configured }: { configured: boolean }) {
                   ) : job && active ? (
                     <div className="progress">
                       <LoaderCircle className="animate-spin" />
-                      <strong>
-                        {t(
-                          job.status === "running" && job.stage
-                            ? "phase_" + job.stage
-                            : "state_" + job.status,
-                        )}{" "}
-                        {job.progress >= 0 && job.progress + "%"}
-                      </strong>
-                      <progress
-                        max={100}
-                        value={job.progress < 0 ? undefined : job.progress}
-                      />
+                      <div className="progressHeader">
+                        <strong>
+                          {t(
+                            job.status === "running" && job.stage
+                              ? "phase_" + job.stage
+                              : "state_" + job.status,
+                          )}
+                        </strong>
+                        {job.progress >= 0 && (
+                          <span className="progressPct">{job.progress}%</span>
+                        )}
+                      </div>
+                      <div
+                        className="progressTrack"
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={job.progress >= 0 ? job.progress : undefined}
+                      >
+                        <div
+                          className={
+                            job.progress < 0
+                              ? "progressFill indeterminate"
+                              : "progressFill"
+                          }
+                          style={
+                            job.progress >= 0
+                              ? { width: `${Math.min(100, Math.max(3, job.progress))}%` }
+                              : undefined
+                          }
+                        />
+                      </div>
+                      <div className="progressStats">
+                        {job.step != null && job.totalSteps != null && (
+                          <span className="progressChip">
+                            {t("stepProgress", {
+                              step: job.step,
+                              total: job.totalSteps,
+                            })}
+                          </span>
+                        )}
+                        {elapsedSec != null && (
+                          <span>
+                            {t("elapsedTime")}:{" "}
+                            <b>{formatSeconds(elapsedSec, i18n.language)}</b>
+                          </span>
+                        )}
+                        {estEtaSec != null && estEtaSec > 0 && (
+                          <span>
+                            {t("remainingTime")}:{" "}
+                            <b>~{formatSeconds(estEtaSec, i18n.language)}</b>
+                          </span>
+                        )}
+                      </div>
                       <small>
                         {job.model} · Seed {job.seed}
                       </small>

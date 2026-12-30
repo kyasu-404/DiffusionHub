@@ -87,16 +87,40 @@
   margin-top: 10px;
 }
 .tableWrap {
-  overflow-x: auto;
+  overflow: auto;
+  max-block-size: min(560px, 72vh);
   margin-top: 14px;
+  border-radius: 10px;
 }
 .benchTable,
 .diagTable,
 .compareTable {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+}
+.benchTable thead,
+.diagTable thead,
+.compareTable thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: var(--card);
+}
+.benchTable tbody th,
+.diagTable tbody th,
+.compareTable tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--card);
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  font-weight: 650;
 }
 .benchTable th,
 .benchTable td,
@@ -109,11 +133,209 @@
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
-.benchTable th,
-.diagTable th,
-.compareTable th {
+.benchTable thead th,
+.diagTable thead th,
+.compareTable thead th {
   color: var(--muted);
   font-size: 12px;
+}
+.viewSwitch {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  background: var(--input);
+  border-radius: 9px;
+  padding: 2px;
+  gap: 2px;
+}
+.viewSwitch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.viewSwitch button svg {
+  width: 14px;
+  height: 14px;
+}
+.viewSwitch button.active {
+  background: var(--soft);
+  color: var(--accent);
+}
+.perfChart {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+.chartLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.chartLegend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.chartLegend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+.segLoad {
+  background: #6f7699;
+}
+.segSample {
+  background: #8557f7;
+}
+.segVae {
+  background: var(--green);
+}
+.chartRow {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--input);
+  border: 1px solid var(--border);
+}
+.chartHead,
+.chartSub,
+.cmpStageHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.chartName {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.chartName b {
+  font-size: 13px;
+}
+.chartMetrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.chartMetrics strong {
+  font-size: 14px;
+}
+.speedPill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 800;
+  background: var(--soft);
+  color: var(--accent);
+}
+.speedPill.fast {
+  background: color-mix(in srgb, var(--green) 18%, transparent);
+  color: var(--green);
+}
+.chartTrack {
+  width: 100%;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.stageBar {
+  height: 100%;
+  display: flex;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.stageBar > span {
+  height: 100%;
+  min-width: 2px;
+}
+.chartSub {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.compareWarn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent);
+  color: var(--warn);
+  font-size: 13px;
+  font-weight: 600;
+}
+.compareWarn.subtle {
+  background: var(--soft);
+  border-color: var(--border);
+  color: var(--muted);
+}
+.compareWarn svg {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+}
+.ssimMuted {
+  opacity: 0.72;
+  text-decoration: line-through;
+}
+.cmpChart {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+.cmpStageRow {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--input);
+  border: 1px solid var(--border);
+}
+.cmpStageHead > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cmpBarLine {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) 92px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.cmpTag {
+  font-weight: 800;
+  color: var(--muted);
+}
+.cmpVal {
+  text-align: right;
+  font-weight: 700;
+}
+.cmpFillA {
+  height: 100%;
+  border-radius: 999px;
+  background: #8557f7;
+}
+.cmpFillB {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--green);
 }
 .diagSection {
   margin-top: 16px;
@@ -126,7 +348,7 @@
 .presetRow {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .presetButtons {
   display: grid;
@@ -134,17 +356,72 @@
   gap: 6px;
 }
 .presetBtn {
-  background: var(--soft);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 6px 8px;
-  font-size: 12px;
-  font-weight: 600;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  background: var(--input);
+  border: 1px solid var(--stroke);
+  border-radius: 9px;
+  padding: 7px 9px;
   cursor: pointer;
-  color: inherit;
+  color: var(--text);
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.presetTitle {
+  font-size: 12px;
+  font-weight: 750;
+  line-height: 1.25;
+}
+.presetSub {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  line-height: 1.2;
 }
 .presetBtn:hover {
   border-color: var(--accent);
+}
+.presetBtn.active,
+.presetBtn[aria-pressed="true"] {
+  background: var(--soft);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.presetBtn.active .presetTitle,
+.presetBtn[aria-pressed="true"] .presetTitle {
+  color: var(--accent);
+}
+.accelRow {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.accelPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.accelPill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: var(--input);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+.accelPill:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.accelPill.active,
+.accelPill[aria-pressed="true"] {
+  background: var(--soft);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .decoderField {
   display: flex;

@@ -233,6 +233,33 @@ def test_benchmark_compare_endpoint_and_tae_detection(tmp_path, monkeypatch):
         assert cmp_data["stages"]["vae_ms"]["speedup"] > 1.0
         assert cmp_data["image"]["ssim"] is not None
         assert cmp_data["a"]["image_url"] and cmp_data["b"]["image_url"]
+        assert cmp_data["same_model"] is True
+
+        # Cross-model comparison (wai vs qwen) must flag different_models warning
+        rec_qwen = runner.run_sync(
+            benchmark.BenchRequest(
+                series="existing",
+                profile="qwen",
+                fast=True,
+                fixture=True,
+                confirm=True,
+            ),
+            fixture_faults={"delay_s": 0},
+        )
+        assert rec_qwen["status"] == "done"
+        r_cross = client.get(
+            "/api/benchmarks/compare",
+            params={"a": rec1["id"], "va": "vae_std", "b": rec_qwen["id"]},
+        )
+        assert r_cross.status_code == 200
+        cross = r_cross.json()
+        assert cross["same_model"] is False
+        assert cross["image_warning"] == "different_models"
+
+        # /api/config exposes engineBuild (None in mock, build_name in managed)
+        cfg = client.get("/api/config").json()
+        assert "engineBuild" in cfg
+        assert cfg["engineBuild"] is None
 
 
 def test_home_lan_http_auth_security_and_remember_30d(tmp_path, monkeypatch):

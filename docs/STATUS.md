@@ -8,6 +8,7 @@
 | 08–10 | Бенчмарки, развёртывание `managed`, аппаратные испытания на `hs` | Выполнены |
 | 11 | Оптимизация производительности на мини-ПК `hs` (TAE, DMD2, `vega-current`, память, сравнение) | Выполнен |
 | LAN HTTP | Доступ исключительно из домашней подсети `192.168.0.0/24` по HTTP без Nginx/HTTPS | Выполнен |
+| UI + Vega | Переключение сервера `hs` на `vega-current`, доработки UI/UX и исправление метрик бенчмарков | Выполнен |
 
 ## Проверено
 
@@ -64,6 +65,21 @@
   - `/api/config`, `/api/benchmarks`, `/api/benchmarks/compare`, `/api/monitor` (`gpuTemp`, `gtt`, `psiSomeAvg10`, `procPss`, `procRss`), селектор `#decoder-mode` и таблица `.compareTable` работают штатно;
   - после очистки временного пароля `GET /api/auth` вновь возвращает `403` (ни один тестовый пароль на сервере не оставлен).
 
+### 6. Переключение на `vega-current`, доработки UI/UX и метрик бенчмарков (`0.1.3-ui-vega`)
+- На сервере `hs` в `/etc/diffusionhub/config.env` включена сборка **`DIFFUSIONHUB_ENGINE=vega-current`** (контрольная `vanilla` сохранена без изменений, проверены `SHA256SUMS` обеих сборок); `diffusionhub.service` обновлён до релиза `0.1.3-ui-vega` и запущен (пароль владельца и база данных сохранены, `sd-server` из `/opt/diffusionhub/engines/vega-current/bin/sd-server` слушает строго `127.0.0.1:8370`, `uvicorn` — `192.168.0.100:8000`).
+- В [AGENTS.md](../AGENTS.md) добавлена памятка по переключению активной сборки (`vega-current` ↔ `vanilla`) и проверке через `SHA256SUMS` и `/api/config`.
+- Исправления бенчмарков ([backend/benchmark.py](../backend/benchmark.py), [web/src/Performance.tsx](../web/src/Performance.tsx)):
+  - В `_stat_block` добавлено стандартное отклонение `stdev`, а в UI убрано математически некорректное `± (max - min)` — отображается фактический диапазон `min – max` и СКО (`σ`).
+  - В `GET /api/benchmarks/compare` добавлены поля `same_model` и `image_warning` (`different_models` / `different_images`); при сравнении разных моделей (например, WAI vs Qwen) интерфейс выводит явное предупреждение о неинформативности SSIM/PSNR и приглушает показатель.
+- Доработки UI/UX (9 пунктов по замечаниям владельца):
+  - Статус `sd-server` и заметный бейдж активной сборки (`Vega-current` / `Vanilla`, из `engineBuild` в `/api/config`) перенесены в шапку; постоянная фиолетовая полоса убрана в штатном режиме.
+  - Кастомный список выбора моделей с SVG-превью (`appearance: base-select` с fallback-листбоксом), очищенный от дублей `WAI · DMD2` / `Janku · DMD2`.
+  - Выбор ускорения (`Стандарт`, `DMD2 · 4 шага`, `Lightning · 8 шагов`) отделён от выбора модели; активный профиль скорости/качества подсвечивается (`aria-pressed="true"`).
+  - Прогресс генерации и очереди обновлён: цветной индикатор с процентами, текущим шагом (`Шаг X из Y`), прошедшим и оценкой оставшегося времени (живой прогресс из `backend/worker.py` / `backend/external.py` / `backend/store.py`).
+  - Человекочитаемые названия LoRA и компонентов (`DMD2 SDXL (4-step) · FP16`, `SDXL Lightning (8-step)`, `TAESDXL`, `TAEQI2.1`) и форматирование длительностей (`2 мин 21 с` вместо `140970 ms`) в бенчмарках, галерее и очереди.
+  - В разделе «Производительность» добавлен переключатель **Диаграммы** (упрощённый режим по умолчанию со stacked-диаграммами по этапам и визуальным A/B-сравнением) / **Таблицы** (подробные адаптивные таблицы с фиксированными заголовками).
+- Проверено на `hs`: `uvx ruff check`, `uvx ruff format --check` (`32 files`), `uv run --locked pytest -q` (**60 passed**), `tsc --noEmit`, `vite build`, `tests/browser_acceptance.py` (**1 passed**), `tests/browser_external.py` (**passed**), визуальная проверка в реальном Google Chrome (0 ошибок и предупреждений в консоли).
+
 ## Пропущено
 
 - Публикация релиза и слияние веток — не выполнялись.
@@ -73,16 +89,10 @@
 
 ## Заблокировано / Ограничения
 
-- **Доступ по LAN до установки пароля владельца:** `diffusionhub.service` запущен на `http://192.168.0.100:8000`, но API намеренно отвечает `403`, пока владелец не задаст свой пароль на сервере `hs`.
 - **Лицензия DMD2:** загруженная экспериментальная LoRA `tianweiy/DMD2` имеет лицензию `CC-BY-NC-4.0` (только некоммерческое использование).
 - **Ускорение Qwen-Image 2.1 GGUF на `vega-current`:** на шагах диффузии (`Q4_K_S`) ускорение умеренное (~2%, `315.6 → 309.8 с`), так как Qwen упирается в квантованные ядра `MMQ`; основной выигрыш для Qwen даёт `TAEQI2.1` (`121.2 → 0.51–1.07 с`, суммарно `1.40×` при `SSIM 0.925`).
 
 ## Следующий шаг
 
-1. На сервере `hs` задать свой пароль владельца (12+ символов):
-   ```bash
-   sudo -u diffusionhub env PYTHONPATH=/opt/diffusionhub/backend DIFFUSIONHUB_DB=/var/lib/diffusionhub/database.sqlite3 \
-     /opt/diffusionhub/backend/.venv/bin/python -m backend.password
-   ```
-   После этого открыть `http://192.168.0.100:8000` с устройств домашней сети `192.168.0.0/24` (с возможностью «Запомнить это устройство на 30 дней»).
-2. В разделе **Производительность** сравнить импортированные замеры этапа 11 и изображения 1024×1024; при желании переключить движок на экспериментальный `vega-current` можно одной строкой `DIFFUSIONHUB_ENGINE=vega-current` в `/etc/diffusionhub/config.env` + `sudo systemctl restart diffusionhub.service` (откат на `vanilla` — обратная замена).
+1. При желании закоммитить и отправить правки релиза `0.1.3-ui-vega` в GitHub (по отдельной команде владельца).
+2. При необходимости отката движка на `vanilla` — заменить `DIFFUSIONHUB_ENGINE=vanilla` в `/etc/diffusionhub/config.env` и выполнить `sudo systemctl restart diffusionhub.service`.

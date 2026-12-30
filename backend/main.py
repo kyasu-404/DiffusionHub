@@ -136,8 +136,12 @@ def metrics(history: bool = False, job: str = "", since: float = 0):
 @app.get("/api/config")
 def config():
     engine = app.state.engine
+    engine_build = getattr(engine, "build_name", None) or (
+        os.getenv("DIFFUSIONHUB_ENGINE_VERSION") if MODE == "external" else None
+    )
     response = {
         "mode": MODE if MODE in ("mock", "external", "managed") else "unknown",
+        "engineBuild": engine_build,
         "available": False,
         "profiles": [],
         "templates": [],

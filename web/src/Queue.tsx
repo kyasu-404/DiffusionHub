@@ -12,7 +12,8 @@ import {
 } from "lucide-react";
 
 import type { Submission } from "./Generation";
-type Job = {
+import { formatSeconds } from "./format";
+export type Job = {
   size: [number, number];
   id: string;
   status:
@@ -31,6 +32,10 @@ type Job = {
   stage: string | null;
   can_cancel: number;
   mode: string;
+  step?: number;
+  totalSteps?: number;
+  startedAt?: number;
+  etaSec?: number;
 };
 type State = { paused: boolean; jobs: Job[] };
 type Command =
@@ -166,7 +171,7 @@ export function Queue({
   cancel: boolean;
   show: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { state, send, active, job, select } = queue;
   if (!state) return null;
   const waiting = state.jobs.filter((j) => j.status === "queued");
@@ -250,9 +255,33 @@ export function Queue({
                       ? "phase_" + j.stage
                       : "state_" + j.status,
                   )}
-                  {running && j.progress >= 0 && " " + j.progress + "%"}
+                  {running &&
+                    j.step != null &&
+                    j.totalSteps != null &&
+                    ` · ${j.step}/${j.totalSteps}`}
+                  {running && j.progress >= 0 && ` · ${j.progress}%`}
+                  {running &&
+                    j.etaSec != null &&
+                    j.etaSec > 0 &&
+                    ` · ~${formatSeconds(j.etaSec, i18n.language)}`}
                   {j.error && " · " + t(j.error)}
                 </span>
+                {running && (
+                  <div className="queueBar" aria-hidden="true">
+                    <div
+                      className={
+                        j.progress < 0
+                          ? "queueBarFill indeterminate"
+                          : "queueBarFill"
+                      }
+                      style={
+                        j.progress >= 0
+                          ? { width: `${Math.min(100, Math.max(4, j.progress))}%` }
+                          : undefined
+                      }
+                    />
+                  </div>
+                )}
               </button>
               <div className="tools">
                 {queued && (

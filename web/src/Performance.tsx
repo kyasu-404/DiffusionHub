@@ -2,16 +2,24 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
+  AlertTriangle,
   ArrowLeftRight,
+  BarChart3,
   Download,
   FlaskConical,
   Gauge,
   Play,
   RefreshCw,
   Square,
+  Table2,
   Thermometer,
 } from "lucide-react";
 import { api } from "./api";
+import {
+  formatDurationMs,
+  formatProfileName,
+  formatSeconds,
+} from "./format";
 import "./performance.css";
 
 type StatBlock = {
@@ -19,6 +27,7 @@ type StatBlock = {
   min: number;
   max: number;
   spread: number;
+  stdev?: number;
   count: number;
 } | null;
 
@@ -53,6 +62,8 @@ type CompareResult = {
     summary: VariantSummary;
     image_url: string | null;
   };
+  same_model?: boolean;
+  image_warning?: "different_models" | "different_images" | null;
   stages: Record<
     string,
     {
@@ -144,11 +155,6 @@ type Plan = {
   variants: { id: string; label: string }[];
 };
 
-function fmtMs(v: number | null | undefined) {
-  if (typeof v !== "number") return "—";
-  return v >= 1000 ? (v / 1000).toFixed(2) + " s" : Math.round(v) + " ms";
-}
-
 function fmtBytes(v: number | null | undefined) {
   if (typeof v !== "number") return "—";
   return (v / 2 ** 30).toFixed(2) + " GiB";
@@ -159,19 +165,24 @@ function fmtTemp(v: number | null | undefined) {
   return v.toFixed(1) + " °C";
 }
 
-function fmtDuration(sec: number) {
-  if (sec < 60) return Math.round(sec) + " s";
-  const m = Math.floor(sec / 60);
-  const s = Math.round(sec % 60);
-  if (m < 60) return `${m} min ${s} s`;
-  const h = Math.floor(m / 60);
-  return `${h} h ${m % 60} min`;
+function fmtRange(block: StatBlock | undefined, lang: string) {
+  if (!block || block.count <= 1) return null;
+  const lo = formatDurationMs(block.min, lang);
+  const hi = formatDurationMs(block.max, lang);
+  return lo === hi ? lo : `${lo} – ${hi}`;
 }
 
-function fmtStat(block: StatBlock | undefined, kind: "ms" | "bytes" | "temp" | "ssim" | "psnr") {
+function fmtStat(
+  block: StatBlock | undefined,
+  kind: "ms" | "bytes" | "temp" | "ssim" | "psnr",
+  lang: string,
+) {
   if (!block) return "—";
   if (kind === "ms") {
-    return `${fmtMs(block.median)}${block.count > 1 ? ` (±${fmtMs(block.spread)})` : ""}`;
+    const med = formatDurationMs(block.median, lang);
+    if (block.count <= 1) return med;
+    const rng = fmtRange(block, lang);
+    return `${med} (${rng})`;
   }
   if (kind === "bytes") return fmtBytes(block.median);
   if (kind === "temp") return fmtTemp(block.median);
@@ -210,6 +221,7 @@ export function Performance() {
   const [cmpVb, setCmpVb] = useState("");
   const [cmpResult, setCmpResult] = useState<CompareResult | null>(null);
   const [cmpCut, setCmpCut] = useState(50);
+  const [viewMode, setViewMode] = useState<"charts" | "tables">("charts");
 
   const profileSweeps = sweeps[profile] ?? {};
   const validSweep =
@@ -378,6 +390,11 @@ export function Performance() {
   const hasDiagnostics = variants.some(
     (v) => v.diagnostics && Object.keys(v.diagnostics).length > 0,
   );
+  const maxVariantTotal = Math.max(
+    1,
+    ...variants.map((v) => v.measured.total_ms?.median ?? 0),
+  );
+  const lang = i18n.language;
 
   return (
     <div className="perf">
@@ -552,7 +569,7 @@ export function Performance() {
                   })}
                 </small>
               </div>
-              <strong>~{fmtDuration(plan.estimated_seconds)}</strong>
+              <strong>~{formatSeconds(plan.estimated_seconds, lang)}</strong>
             </div>
           )}
           {error && (
@@ -619,6 +636,26 @@ export function Performance() {
                     {detail.title}
                   </h2>
                   <div className="actions">
+                    <div className="viewSwitch" role="group" aria-label={t("performance")}>
+                      <button
+                        type="button"
+                        aria-pressed={viewMode === "charts"}
+                        className={viewMode === "charts" ? "active" : ""}
+                        onClick={() => setViewMode("charts")}
+                      >
+                        <BarChart3 />
+                        {t("viewCharts")}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={viewMode === "tables"}
+                        className={viewMode === "tables" ? "active" : ""}
+                        onClick={() => setViewMode("tables")}
+                      >
+                        <Table2 />
+                        {t("viewTables")}
+                      </button>
+                    </div>
                     {detail.fixture && (
                       <span className="fixtureBadge">{t("fixtureBadge")}</span>
                     )}
@@ -660,8 +697,131 @@ export function Performance() {
                   )}
                 </div>
 
-                {variants.length > 0 && (
-                  <div className="tableWrap">
+                {variants.length > 0 && viewMode === "charts" && (
+                  <div className="perfChart">
+                    <div className="chartLegend">
+                      <span>
+                        <i className="segLoad" />
+                        {t("stageLoadText")}
+                      </span>
+                      <span>
+                        <i className="segSample" />
+                        {t("stageSample")}
+                      </span>
+                      <span>
+                        <i className="segVae" />
+                        {t("stageVae")}
+                      </span>
+                    </div>
+                    {variants.map((v) => {
+                      const total = v.measured.total_ms?.median ?? 0;
+                      const load =
+                        (v.measured.load_ms?.median ?? 0) +
+                        (v.measured.text_ms?.median ?? 0);
+                      const sample = v.measured.sample_ms?.median ?? 0;
+                      const vae = v.measured.vae_ms?.median ?? 0;
+                      const knownSum = load + sample + vae;
+                      const barPct = Math.max(
+                        4,
+                        Math.min(100, (total / maxVariantTotal) * 100),
+                      );
+                      const denom = knownSum > 0 ? knownSum : total || 1;
+                      const loadPct = (load / denom) * 100;
+                      const samplePct = (sample / denom) * 100;
+                      const vaePct = (vae / denom) * 100;
+                      const rng = fmtRange(v.measured.total_ms, lang);
+                      const sd = v.measured.total_ms?.stdev;
+                      return (
+                        <div className="chartRow" key={v.variant}>
+                          <div className="chartHead">
+                            <div className="chartName">
+                              <b>{v.variant}</b>
+                              {v.completed_measured > 1 && (
+                                <small>n={v.completed_measured}</small>
+                              )}
+                            </div>
+                            <div className="chartMetrics">
+                              <strong>
+                                {formatDurationMs(total, lang)}
+                              </strong>
+                              {v.speedup_vs_baseline != null && (
+                                <span
+                                  className={
+                                    v.speedup_vs_baseline > 1.05
+                                      ? "speedPill fast"
+                                      : "speedPill"
+                                  }
+                                >
+                                  {v.speedup_vs_baseline.toFixed(2)}×
+                                </span>
+                              )}
+                              {v.measured.temp_peak && (
+                                <small>{fmtTemp(v.measured.temp_peak.median)}</small>
+                              )}
+                            </div>
+                          </div>
+                          <div className="chartTrack">
+                            <div
+                              className="stageBar"
+                              style={{ width: `${barPct}%` }}
+                              title={`${t("totalTime")}: ${formatDurationMs(total, lang)} · ${t("stageSample")}: ${formatDurationMs(sample, lang)} · ${t("stageVae")}: ${formatDurationMs(vae, lang)}`}
+                            >
+                              {knownSum > 0 ? (
+                                <>
+                                  {load > 0 && (
+                                    <span
+                                      className="segLoad"
+                                      style={{ width: `${loadPct}%` }}
+                                    />
+                                  )}
+                                  {sample > 0 && (
+                                    <span
+                                      className="segSample"
+                                      style={{ width: `${samplePct}%` }}
+                                    />
+                                  )}
+                                  {vae > 0 && (
+                                    <span
+                                      className="segVae"
+                                      style={{ width: `${vaePct}%` }}
+                                    />
+                                  )}
+                                </>
+                              ) : (
+                                <span
+                                  className="segSample"
+                                  style={{ width: "100%" }}
+                                />
+                              )}
+                            </div>
+                          </div>
+                          <div className="chartSub">
+                            <span>
+                              {t("stageSample")}: {formatDurationMs(sample || null, lang)} ·{" "}
+                              {t("stageVae")}: {formatDurationMs(vae || null, lang)}
+                            </span>
+                            {rng && (
+                              <span>
+                                {t("rangeLabel")}: {rng}
+                                {typeof sd === "number" && sd > 0
+                                  ? ` · ${t("stdevLabel")} ${formatDurationMs(sd, lang)}`
+                                  : ""}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {variants.length > 0 && viewMode === "tables" && (
+                  <div
+                    className="tableWrap"
+                    tabIndex={0}
+                    role="region"
+                    aria-label={detail.title}
+                  >
                     <table className="benchTable">
                       <thead>
                         <tr>
@@ -682,45 +842,69 @@ export function Performance() {
                         </tr>
                       </thead>
                       <tbody>
-                        {variants.map((v) => (
-                          <tr key={v.variant}>
-                            <td>
-                              <b>{v.variant}</b>
-                              <small className="block">n={v.completed_measured}</small>
-                            </td>
-                            <td>{fmtMs(v.cold?.total_ms as number | null)}</td>
-                            <td>{fmtStat(v.measured.total_ms, "ms")}</td>
-                            <td>{fmtStat(v.measured.load_ms, "ms")}</td>
-                            <td>{fmtStat(v.measured.text_ms, "ms")}</td>
-                            <td>{fmtStat(v.measured.sample_ms, "ms")}</td>
-                            <td>{fmtStat(v.measured.vae_ms, "ms")}</td>
-                            <td>{fmtStat(v.measured.save_ms, "ms")}</td>
-                            <td>{fmtStat(v.measured.ram_peak, "bytes")}</td>
-                            <td>{fmtStat(v.measured.gtt_peak, "bytes")}</td>
-                            <td>{fmtStat(v.measured.swap_peak, "bytes")}</td>
-                            <td>{fmtStat(v.measured.temp_peak, "temp")}</td>
-                            <td>
-                              {fmtStat(v.measured.ssim, "ssim")} /{" "}
-                              {v.measured.psnr ? fmtStat(v.measured.psnr, "psnr") : "∞"}
-                            </td>
-                            <td>
-                              {v.speedup_vs_baseline != null
-                                ? v.speedup_vs_baseline.toFixed(2) + "×"
-                                : "—"}
-                            </td>
-                          </tr>
-                        ))}
+                        {variants.map((v) => {
+                          const totalStdev = v.measured.total_ms?.stdev;
+                          return (
+                            <tr key={v.variant}>
+                              <th>
+                                <b>{v.variant}</b>
+                                <small className="block">n={v.completed_measured}</small>
+                              </th>
+                              <td>
+                                {formatDurationMs(
+                                  v.cold?.total_ms as number | null,
+                                  lang,
+                                )}
+                              </td>
+                              <td
+                                title={
+                                  typeof totalStdev === "number" &&
+                                  v.completed_measured > 1
+                                    ? `${t("stdevLabel")}: ${formatDurationMs(totalStdev, lang)}`
+                                    : undefined
+                                }
+                              >
+                                {fmtStat(v.measured.total_ms, "ms", lang)}
+                              </td>
+                              <td>{fmtStat(v.measured.load_ms, "ms", lang)}</td>
+                              <td>{fmtStat(v.measured.text_ms, "ms", lang)}</td>
+                              <td>{fmtStat(v.measured.sample_ms, "ms", lang)}</td>
+                              <td>{fmtStat(v.measured.vae_ms, "ms", lang)}</td>
+                              <td>{fmtStat(v.measured.save_ms, "ms", lang)}</td>
+                              <td>{fmtStat(v.measured.ram_peak, "bytes", lang)}</td>
+                              <td>{fmtStat(v.measured.gtt_peak, "bytes", lang)}</td>
+                              <td>{fmtStat(v.measured.swap_peak, "bytes", lang)}</td>
+                              <td>{fmtStat(v.measured.temp_peak, "temp", lang)}</td>
+                              <td>
+                                {fmtStat(v.measured.ssim, "ssim", lang)} /{" "}
+                                {v.measured.psnr
+                                  ? fmtStat(v.measured.psnr, "psnr", lang)
+                                  : "∞"}
+                              </td>
+                              <td>
+                                {v.speedup_vs_baseline != null
+                                  ? v.speedup_vs_baseline.toFixed(2) + "×"
+                                  : "—"}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
                 )}
-                {hasDiagnostics && (
+                {hasDiagnostics && viewMode === "tables" && (
                   <div className="diagSection">
                     <div className="heading">
                       <h3>{t("memDiag")}</h3>
                       <small>{t("memDiagNote")}</small>
                     </div>
-                    <div className="tableWrap">
+                    <div
+                      className="tableWrap"
+                      tabIndex={0}
+                      role="region"
+                      aria-label={t("memDiag")}
+                    >
                       <table className="diagTable">
                         <thead>
                           <tr>
@@ -738,7 +922,7 @@ export function Performance() {
                             const d = v.diagnostics ?? {};
                             return (
                               <tr key={v.variant}>
-                                <td><b>{v.variant}</b></td>
+                                <th><b>{v.variant}</b></th>
                                 <td>{fmtBytes(d.available_min)}</td>
                                 <td>
                                   {fmtBytes(d.pss_peak)} / {fmtBytes(d.rss_peak)}
@@ -781,7 +965,11 @@ export function Performance() {
                       {t("compareRuns")}
                     </h2>
                     {cmpResult?.image && (
-                      <small>
+                      <small
+                        className={
+                          cmpResult.same_model === false ? "ssimMuted" : ""
+                        }
+                      >
                         SSIM{" "}
                         {cmpResult.image.ssim != null
                           ? cmpResult.image.ssim.toFixed(4)
@@ -792,6 +980,8 @@ export function Performance() {
                           : cmpResult.image.psnr != null
                             ? cmpResult.image.psnr.toFixed(2) + " dB"
                             : "—"}
+                        {cmpResult.same_model === false &&
+                          ` (${t("ssimNotApplicable")})`}
                       </small>
                     )}
                   </div>
@@ -859,51 +1049,149 @@ export function Performance() {
                   </div>
                   {cmpResult && (
                     <>
-                      <div className="tableWrap">
-                        <table className="compareTable">
-                          <thead>
-                            <tr>
-                              <th>Stage</th>
-                              <th>A · {cmpResult.a.variant}</th>
-                              <th>B · {cmpResult.b.variant}</th>
-                              <th>{t("delta")}</th>
-                              <th>{t("speedup")}</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {(
-                              [
-                                ["total_ms", t("totalTime")],
-                                ["load_ms", t("stageLoad")],
-                                ["text_ms", t("stageText")],
-                                ["sample_ms", t("stageSample")],
-                                ["vae_ms", t("stageVae")],
-                                ["save_ms", t("stageSave")],
-                              ] as const
-                            ).map(([k, label]) => {
-                              const st = cmpResult.stages[k];
-                              if (!st) return null;
-                              return (
-                                <tr key={k}>
-                                  <td><b>{label}</b></td>
-                                  <td>{fmtMs(st.a)}</td>
-                                  <td>{fmtMs(st.b)}</td>
-                                  <td>
-                                    {st.delta_ms != null
-                                      ? `${st.delta_ms >= 0 ? "+" : ""}${fmtMs(st.delta_ms)} (${st.delta_pct != null ? (st.delta_pct >= 0 ? "+" : "") + st.delta_pct.toFixed(1) + "%" : "—"})`
-                                      : "—"}
-                                  </td>
-                                  <td>
-                                    {st.speedup != null
-                                      ? st.speedup.toFixed(2) + "×"
-                                      : "—"}
-                                  </td>
-                                </tr>
-                              );
+                      {(cmpResult.same_model === false ||
+                        cmpResult.image_warning === "different_models") && (
+                        <div className="compareWarn" role="note">
+                          <AlertTriangle />
+                          <span>
+                            {t("warnDiffModels", {
+                              a: formatProfileName(cmpResult.a.profile),
+                              b: formatProfileName(cmpResult.b.profile),
                             })}
-                          </tbody>
-                        </table>
-                      </div>
+                          </span>
+                        </div>
+                      )}
+                      {cmpResult.same_model !== false &&
+                        cmpResult.image_warning === "different_images" && (
+                          <div className="compareWarn subtle" role="note">
+                            <AlertTriangle />
+                            <span>{t("warnDiffImages")}</span>
+                          </div>
+                        )}
+                      {viewMode === "charts" ? (
+                        <div className="cmpChart">
+                          {(
+                            [
+                              ["total_ms", t("totalTime")],
+                              ["sample_ms", t("stageSample")],
+                              ["vae_ms", t("stageVae")],
+                            ] as const
+                          ).map(([k, label]) => {
+                            const st = cmpResult.stages[k];
+                            if (!st || (st.a == null && st.b == null)) return null;
+                            const maxV = Math.max(1, st.a ?? 0, st.b ?? 0);
+                            return (
+                              <div className="cmpStageRow" key={k}>
+                                <div className="cmpStageHead">
+                                  <b>{label}</b>
+                                  <div>
+                                    {st.delta_ms != null && (
+                                      <small>
+                                        {formatDurationMs(st.delta_ms, lang, {
+                                          signed: true,
+                                        })}
+                                        {st.delta_pct != null
+                                          ? ` (${st.delta_pct >= 0 ? "+" : ""}${st.delta_pct.toFixed(1)}%)`
+                                          : ""}
+                                      </small>
+                                    )}
+                                    {st.speedup != null && (
+                                      <span
+                                        className={
+                                          st.speedup > 1.05
+                                            ? "speedPill fast"
+                                            : "speedPill"
+                                        }
+                                      >
+                                        {st.speedup.toFixed(2)}×
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="cmpBarLine">
+                                  <span className="cmpTag">A</span>
+                                  <div className="chartTrack">
+                                    <div
+                                      className="cmpFillA"
+                                      style={{
+                                        width: `${Math.max(3, ((st.a ?? 0) / maxV) * 100)}%`,
+                                      }}
+                                    />
+                                  </div>
+                                  <span className="cmpVal">
+                                    {formatDurationMs(st.a, lang)}
+                                  </span>
+                                </div>
+                                <div className="cmpBarLine">
+                                  <span className="cmpTag">B</span>
+                                  <div className="chartTrack">
+                                    <div
+                                      className="cmpFillB"
+                                      style={{
+                                        width: `${Math.max(3, ((st.b ?? 0) / maxV) * 100)}%`,
+                                      }}
+                                    />
+                                  </div>
+                                  <span className="cmpVal">
+                                    {formatDurationMs(st.b, lang)}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div
+                          className="tableWrap"
+                          tabIndex={0}
+                          role="region"
+                          aria-label={t("compareRuns")}
+                        >
+                          <table className="compareTable">
+                            <thead>
+                              <tr>
+                                <th>Stage</th>
+                                <th>A · {cmpResult.a.variant}</th>
+                                <th>B · {cmpResult.b.variant}</th>
+                                <th>{t("delta")}</th>
+                                <th>{t("speedup")}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(
+                                [
+                                  ["total_ms", t("totalTime")],
+                                  ["load_ms", t("stageLoad")],
+                                  ["text_ms", t("stageText")],
+                                  ["sample_ms", t("stageSample")],
+                                  ["vae_ms", t("stageVae")],
+                                  ["save_ms", t("stageSave")],
+                                ] as const
+                              ).map(([k, label]) => {
+                                const st = cmpResult.stages[k];
+                                if (!st) return null;
+                                return (
+                                  <tr key={k}>
+                                    <th><b>{label}</b></th>
+                                    <td>{formatDurationMs(st.a, lang)}</td>
+                                    <td>{formatDurationMs(st.b, lang)}</td>
+                                    <td>
+                                      {st.delta_ms != null
+                                        ? `${formatDurationMs(st.delta_ms, lang, { signed: true })} (${st.delta_pct != null ? (st.delta_pct >= 0 ? "+" : "") + st.delta_pct.toFixed(1) + "%" : "—"})`
+                                        : "—"}
+                                    </td>
+                                    <td>
+                                      {st.speedup != null
+                                        ? st.speedup.toFixed(2) + "×"
+                                        : "—"}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                       {cmpResult.a.image_url && cmpResult.b.image_url && (
                         <div className="comparison" style={{ marginTop: 12 }}>
                           <div className="split">
@@ -942,9 +1230,9 @@ export function Performance() {
                       {t("compare")} ({comparePair[0].variant} vs {comparePair[1].variant})
                     </h2>
                     <small>
-                      SSIM {fmtStat(comparePair[1].measured.ssim, "ssim")} · PSNR{" "}
+                      SSIM {fmtStat(comparePair[1].measured.ssim, "ssim", lang)} · PSNR{" "}
                       {comparePair[1].measured.psnr
-                        ? fmtStat(comparePair[1].measured.psnr, "psnr")
+                        ? fmtStat(comparePair[1].measured.psnr, "psnr", lang)
                         : "∞"}
                     </small>
                   </div>

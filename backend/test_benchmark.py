@@ -232,6 +232,7 @@ def test_summarize_runs_separates_cold_and_skips_missing():
         "min": 1000.0,
         "max": 1200.0,
         "spread": 200.0,
+        "stdev": 100.0,
         "count": 3,
     }
     assert va["measured"]["text_ms"] is None

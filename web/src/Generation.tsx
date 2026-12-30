@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { Art } from "./Art";
+import { formatComponentName, formatLoraName } from "./format";
 
 type Settings = {
   width: number;
@@ -89,18 +90,23 @@ function Hint({ text }: { text: string }) {
     </span>
   );
 }
-function choices(items: string[], current: string) {
+function choices(
+  items: string[],
+  current: string,
+  formatLabel?: (value: string) => string,
+) {
   const missing = current && !items.includes(current);
+  const label = (v: string) => (formatLabel ? formatLabel(v) : v);
   return (
     <>
       {missing && (
-        <option value={current} disabled>
-          ⚠ {current}
+        <option value={current} disabled title={current}>
+          ⚠ {label(current)}
         </option>
       )}
       {items.map((o) => (
-        <option key={o} value={o}>
-          {o}
+        <option key={o} value={o} title={o}>
+          {label(o)}
         </option>
       ))}
     </>
@@ -148,6 +154,25 @@ export function Generation({
   };
   const [draft, setDraft] = useState<Draft>(() => readDraft(key, initial));
   const [storageFailed, setStorageFailed] = useState(false);
+  const [modelOpen, setModelOpen] = useState(false);
+  const modelPickerRef = useRef<HTMLDivElement>(null);
+  const supportsBaseSelect =
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("appearance", "base-select");
+  useEffect(() => {
+    if (!modelOpen) return;
+    function onDocClick(e: MouseEvent) {
+      if (
+        modelPickerRef.current &&
+        !modelPickerRef.current.contains(e.target as Node)
+      ) {
+        setModelOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [modelOpen]);
   const { settings: s, components, loras, seed } = draft;
   const vaeSlot = p.slots.find((slot) => slot.id === "vae");
   const taeSlot = p.slots.find((slot) => slot.id === "tae");
@@ -159,6 +184,79 @@ export function Generation({
     (components.tae ? "tae" : components.vae ? "auto" : "auto");
   const isExperimental =
     p.id === "dmd2" || p.id === "wai_dmd2" || p.id === "janku_dmd2";
+  const findLora = (needle: string) =>
+    p.loras.find((l) => l.toLowerCase().includes(needle));
+  const dmd2Lora = findLora("dmd2");
+  const lightningLora = findLora("lightning");
+  const hasDmd2 = loras.some((l) => l.path.toLowerCase().includes("dmd2"));
+  const hasLightning = loras.some((l) =>
+    l.path.toLowerCase().includes("lightning"),
+  );
+  const activeAccel: "none" | "dmd2" | "lightning" = hasDmd2
+    ? "dmd2"
+    : hasLightning
+      ? "lightning"
+      : "none";
+  const usingTae = !!components.tae && !components.vae;
+  const activePreset: "quality" | "balanced" | "speed" | null = (() => {
+    if (p.id === "qwen") {
+      if (usingTae) return "speed";
+      if (
+        s.steps >= 8 ||
+        loras.some((l) => l.path.toLowerCase().includes("8step"))
+      ) {
+        return "quality";
+      }
+      if (
+        s.steps <= 6 &&
+        loras.some(
+          (l) =>
+            l.path.toLowerCase().includes("4step") ||
+            l.path.startsWith("DEMO"),
+        )
+      ) {
+        return "balanced";
+      }
+      return null;
+    }
+    const hasAccel = hasDmd2 || hasLightning;
+    if (usingTae && (hasAccel || s.steps <= 8)) return "speed";
+    if (!usingTae && hasAccel) return "balanced";
+    if (!usingTae && !hasAccel && s.cfg >= 3 && s.steps >= 16) return "quality";
+    return null;
+  })();
+  function applyAcceleration(kind: "none" | "dmd2" | "lightning") {
+    const pickSampler = (pref: string[]) =>
+      pref.find((x) => p.samplers.includes(x)) ?? s.sampler;
+    const pickScheduler = (pref: string[]) =>
+      pref.find((x) => p.schedulers.includes(x)) ?? s.scheduler;
+    const nextSettings: Settings = { ...s };
+    let nextLoras: Adapter[] = [];
+    if (kind === "dmd2" && dmd2Lora) {
+      nextSettings.steps = 4;
+      nextSettings.cfg = 1;
+      nextSettings.sampler = pickSampler(["lcm", "euler"]);
+      nextSettings.scheduler = pickScheduler(["discrete", "sgm_uniform"]);
+      nextLoras = [{ path: dmd2Lora, multiplier: 1 }];
+    } else if (kind === "lightning" && lightningLora) {
+      nextSettings.steps = 8;
+      nextSettings.cfg = 1;
+      nextSettings.sampler = pickSampler(["euler", "euler_a"]);
+      nextSettings.scheduler = pickScheduler(["sgm_uniform", "discrete"]);
+      nextLoras = [{ path: lightningLora, multiplier: 1 }];
+    } else {
+      nextSettings.steps = 20;
+      nextSettings.cfg = 5;
+      nextSettings.sampler = pickSampler(["euler_a", "euler"]);
+      nextSettings.scheduler = pickScheduler(["discrete", "karras"]);
+      nextLoras = [];
+    }
+    update({ settings: nextSettings, loras: nextLoras });
+  }
+  const modelDesc = (id: string) =>
+    t("modelDesc_" + id, {
+      defaultValue: id === "qwen" ? "GGUF" : "SDXL",
+    });
   function update(patch: Partial<Draft>) {
     const next = { ...draft, ...patch };
     setDraft(next);
@@ -404,29 +502,102 @@ export function Generation({
       </div>
       <div>
         <label htmlFor="model">{t("profile")}</label>
-        <div className="modelField">
-          <Art name={p.id} />
-          <select
-            className="profile"
-            id="model"
-            value={p.id}
-            onChange={(e) => choose(e.target.value)}
-          >
-            {profiles.map((item) => (
-              <option value={item.id} key={item.id}>
-                {item.name}
-                {item.id === "qwen"
-                  ? " · GGUF"
-                  : item.id === "dmd2" ||
-                      item.id === "wai_dmd2" ||
-                      item.id === "janku_dmd2"
-                    ? " · " + t("experimental")
-                    : " · SDXL"}
-              </option>
-            ))}
-          </select>
-          <ChevronDown />
-        </div>
+        {supportsBaseSelect ? (
+          <div className="modelField richSelectWrap">
+            <select
+              className="profile modelSelect"
+              id="model"
+              name="model"
+              value={p.id}
+              onChange={(e) => choose(e.target.value)}
+            >
+              <button type="button">
+                <selectedcontent />
+              </button>
+              {profiles.map((item) => (
+                <option value={item.id} key={item.id}>
+                  <span className="modelOptArt" aria-hidden="true">
+                    <Art name={item.id} />
+                  </span>
+                  <span className="modelOptText">
+                    <span className="modelOptTitle">
+                      {item.name}
+                      <span className="sr-only">. </span>
+                    </span>
+                    <span className="modelOptDesc">{modelDesc(item.id)}</span>
+                  </span>
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : (
+          <div className="modelPicker" ref={modelPickerRef}>
+            <button
+              id="model"
+              type="button"
+              className="profile modelPickerTrigger"
+              role="combobox"
+              aria-haspopup="listbox"
+              aria-expanded={modelOpen}
+              aria-controls="model-listbox"
+              onClick={() => setModelOpen((v) => !v)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setModelOpen(false);
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  const idx = profiles.findIndex((x) => x.id === p.id);
+                  const step = e.key === "ArrowDown" ? 1 : -1;
+                  const next =
+                    profiles[(idx + step + profiles.length) % profiles.length];
+                  if (next) choose(next.id);
+                }
+              }}
+            >
+              <span className="modelOptArt" aria-hidden="true">
+                <Art name={p.id} />
+              </span>
+              <span className="modelOptText">
+                <span className="modelOptTitle">{p.name}</span>
+                <span className="modelOptDesc">{modelDesc(p.id)}</span>
+              </span>
+              <ChevronDown className={modelOpen ? "rotated" : ""} />
+            </button>
+            {modelOpen && (
+              <div
+                id="model-listbox"
+                role="listbox"
+                className="modelPickerMenu"
+                aria-label={t("profile")}
+              >
+                {profiles.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="option"
+                    aria-selected={item.id === p.id}
+                    className={
+                      item.id === p.id
+                        ? "modelPickerOption selected"
+                        : "modelPickerOption"
+                    }
+                    onClick={() => {
+                      choose(item.id);
+                      setModelOpen(false);
+                    }}
+                  >
+                    <span className="modelOptArt" aria-hidden="true">
+                      <Art name={item.id} />
+                    </span>
+                    <span className="modelOptText">
+                      <span className="modelOptTitle">{item.name}</span>
+                      <span className="modelOptDesc">{modelDesc(item.id)}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {isExperimental && (
           <small className="warning">{t("dmdWarning")}</small>
         )}
@@ -438,17 +609,66 @@ export function Generation({
             <Hint text={t("presetNote")} />
           </div>
           <div className="presetButtons">
-            {(["quality", "balanced", "speed"] as const).map((kind) => (
-              <button
-                key={kind}
-                type="button"
-                className="presetBtn"
-                onClick={() => applyPreset(kind)}
-              >
-                {t("preset_" + kind)}
-              </button>
-            ))}
+            {(["quality", "balanced", "speed"] as const).map((kind) => {
+              const isSelected = activePreset === kind;
+              const family = p.id === "qwen" ? "qwen" : "sdxl";
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  aria-pressed={isSelected}
+                  className={isSelected ? "presetBtn active" : "presetBtn"}
+                  onClick={() => applyPreset(kind)}
+                >
+                  <span className="presetTitle">{t("preset_" + kind)}</span>
+                  <span className="presetSub">
+                    {t(`presetHint_${kind}_${family}`)}
+                  </span>
+                </button>
+              );
+            })}
           </div>
+          {p.id !== "qwen" && (dmd2Lora || lightningLora) && (
+            <div className="accelRow">
+              <small>{t("accelProfile")}</small>
+              <div className="accelPills">
+                <button
+                  type="button"
+                  aria-pressed={activeAccel === "none"}
+                  className={activeAccel === "none" ? "accelPill active" : "accelPill"}
+                  onClick={() => applyAcceleration("none")}
+                >
+                  {t("accel_none")}
+                </button>
+                {dmd2Lora && (
+                  <button
+                    type="button"
+                    aria-pressed={activeAccel === "dmd2"}
+                    className={
+                      activeAccel === "dmd2" ? "accelPill active" : "accelPill"
+                    }
+                    onClick={() => applyAcceleration("dmd2")}
+                  >
+                    {t("accel_dmd2")}
+                  </button>
+                )}
+                {lightningLora && (
+                  <button
+                    type="button"
+                    aria-pressed={activeAccel === "lightning"}
+                    className={
+                      activeAccel === "lightning"
+                        ? "accelPill active"
+                        : "accelPill"
+                    }
+                    onClick={() => applyAcceleration("lightning")}
+                  >
+                    {t("accel_lightning")}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
       <div>
@@ -543,8 +763,9 @@ export function Generation({
             </option>
           </select>
           {activeDecoder === "tae" && defaultTae && (
-            <small className="warning">
-              {t("decoderTaeNote")} ({components.tae ?? defaultTae})
+            <small className="warning" title={components.tae ?? defaultTae}>
+              {t("decoderTaeNote")} (
+              {formatComponentName(components.tae ?? defaultTae)})
             </small>
           )}
           {!defaultTae && <small>{t("decoderNoTae")}</small>}
@@ -635,7 +856,11 @@ export function Generation({
                         ? t("choose")
                         : t("auto")}
                   </option>
-                  {choices(slot.choices, components[slot.id] ?? "")}
+                  {choices(
+                    slot.choices,
+                    components[slot.id] ?? "",
+                    formatComponentName,
+                  )}
                 </select>
               </label>
             ))}
@@ -679,6 +904,7 @@ export function Generation({
                             !loras.some((item) => item.path === v),
                         ),
                         l.path,
+                        formatLoraName,
                       )}
                     </select>
                     <input

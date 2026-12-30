@@ -574,11 +574,13 @@ def _stat_block(values: list[float]) -> dict | None:
     mn = min(values)
     mx = max(values)
     med = statistics.median(values)
+    sd = statistics.stdev(values) if len(values) >= 2 else 0.0
     return {
         "median": round(med, 4),
         "min": round(mn, 4),
         "max": round(mx, 4),
         "spread": round(mx - mn, 4),
+        "stdev": round(sd, 4),
         "count": len(values),
     }
 
@@ -1976,6 +1978,17 @@ def compare_benchmarks(
         if pa.is_file() and pb.is_file():
             image_metrics = compute_image_metrics(pa, pb)
 
+    same_model = rec_a["profile"] == rec_b["profile"]
+    image_warning = None
+    if not same_model:
+        image_warning = "different_models"
+    elif (
+        image_metrics
+        and image_metrics.get("ssim") is not None
+        and image_metrics["ssim"] < 0.5
+    ):
+        image_warning = "different_images"
+
     return {
         "a": {
             "id": rec_a["id"],
@@ -1999,6 +2012,8 @@ def compare_benchmarks(
             if img_b
             else None,
         },
+        "same_model": same_model,
+        "image_warning": image_warning,
         "stages": stage_deltas,
         "image": image_metrics,
     }

@@ -252,8 +252,16 @@ class External:
                 require(status in ("queued", "generating"))
                 if time.time() >= deadline:
                     raise EngineError("jobTimeout")
-                phase, ratio = progress(status, reply.get("progress"))
-                run.progress(ratio, phase)
+                phase, ratio, step_done, step_total, eta_s = progress_detail(
+                    status, reply.get("progress")
+                )
+                run.progress(
+                    ratio,
+                    phase,
+                    step=step_done,
+                    total_steps=step_total,
+                    eta_s=eta_s,
+                )
                 if run.cancelled() and not sent:
                     sent = True
                     # A terminal reply may already contain the only copy before TTL.
@@ -274,6 +282,29 @@ class External:
                     raise
             run.stop.wait(self.interval)
         raise Suspended
+
+
+def progress_detail(status, info):
+    phase, ratio = progress(status, info)
+    if not isinstance(info, dict) or phase != "sampling":
+        return phase, ratio, None, None, None
+    done, total = info.get("completed"), info.get("total")
+    if not (
+        type(done) is int and type(total) is int and 0 <= done <= total and total > 0
+    ):
+        return phase, ratio, None, None, None
+    rate = info.get("rate")
+    eta_s = None
+    remaining = total - done
+    if remaining <= 0:
+        eta_s = 0.0
+    elif isinstance(rate, (int, float)) and rate > 0:
+        eta_s = remaining / float(rate)
+    else:
+        stage_ms = info.get("stage_elapsed_ms")
+        if isinstance(stage_ms, (int, float)) and stage_ms > 0 and done > 0:
+            eta_s = (float(stage_ms) / 1000.0) * (remaining / done)
+    return phase, ratio, done, total, eta_s
 
 
 def progress(status, info):
