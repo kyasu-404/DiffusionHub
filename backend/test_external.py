@@ -215,6 +215,7 @@ def test_discovery_execution_and_reconnect(server, monkeypatch):
                 "prompt": "lake",
                 "seed": row["seed"],
                 "preview": "none",
+                "embed_image_metadata": False,
                 "lora": [
                     {
                         "path": "fast.safetensors",
@@ -237,7 +238,7 @@ def test_discovery_execution_and_reconnect(server, monkeypatch):
         assert post(c, "same", **PARAMS).json()["id"] == job
         assert len(submissions(server)) == 1
         assert c.get(url + "/image").content == server.image
-        assert len(list(main.app.state.store.images.iterdir())) == 1
+        assert len(list(main.app.state.store.images.glob("*.png"))) == 1
         assert c.get("/api/sdcpp/v1/capabilities").status_code == 404
 
 

@@ -258,7 +258,10 @@ with TestClient(main.app) as c:
                 else []
             )
             assert {p.name for p in store.images.iterdir()} == {
-                j["id"] + ".png" for j in rows(c) if j["status"] == "done"
+                j["id"] + suffix
+                for j in rows(c)
+                if j["status"] == "done"
+                for suffix in [".png", ".json"]
             }
 
 

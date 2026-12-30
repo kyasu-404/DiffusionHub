@@ -14,6 +14,8 @@ import {
   Sparkles,
   LoaderCircle,
 } from "lucide-react";
+import { Gallery } from "./Gallery";
+import { Images, SlidersHorizontal } from "lucide-react";
 import { Generation, type Template } from "./Generation";
 import { Queue, useQueue } from "./Queue";
 import { Art } from "./Art";
@@ -41,6 +43,15 @@ function App() {
   const [failed, setFailed] = useState("");
   const queue = useQueue();
   const { job } = queue;
+  const [gallery, setGallery] = useState(location.hash === "#gallery");
+  useEffect(() => {
+    function navigate() {
+      setGallery(location.hash === "#gallery");
+      window.scrollTo(0, 0);
+    }
+    window.addEventListener("hashchange", navigate);
+    return () => window.removeEventListener("hashchange", navigate);
+  }, []);
   const probing = useRef(false);
   const result = useRef<HTMLElement>(null);
   const viewer = useRef<HTMLDialogElement>(null);
@@ -105,6 +116,17 @@ function App() {
             DiffusionHub
           </h1>
           <div className="actions">
+            <a
+              className="link navLink"
+              aria-label={t(gallery ? "generation" : "gallery")}
+              href={gallery ? "#generate" : "#gallery"}
+              onClick={queue.clearError}
+            >
+              {gallery ? <SlidersHorizontal /> : <Images />}
+              <span className="navText">
+                {t(gallery ? "generation" : "gallery")}
+              </span>
+            </a>
             <span className="connection">
               <i
                 className={
@@ -181,139 +203,168 @@ function App() {
             {t("reconnecting")}
           </div>
         )}
-        <div className="panels">
-          {config && profile ? (
-            <Generation
-              key={mode + profile.id}
-              mode={mode}
-              profile={profile}
-              profiles={config.templates}
-              choose={(id) => {
+        {gallery ? (
+          <Gallery
+            key={mode}
+            mode={mode}
+            profiles={config?.templates ?? []}
+            busy={disabled}
+            error={queue.error}
+            apply={async (data, run) => {
+              if (run) {
+                if (!(await queue.send(data))) {
+                  void connect();
+                  return;
+                }
+              } else {
                 queue.clearError();
-                select(id);
-                localStorage.setItem("model." + mode, id);
-              }}
-              refresh={() => {
-                queue.clearError();
+                const { profile, ...draft } = data;
+                localStorage.setItem(
+                  "dh.draft.1." + mode + "." + profile,
+                  JSON.stringify(draft),
+                );
+                localStorage.setItem("model." + mode, profile);
+                select(profile);
                 void connect();
-              }}
-              lastSeed={job?.seed}
-              error={queue.error}
-              disabled={disabled || !config.available}
-              submit={async (payload) => {
-                if (await queue.send(payload)) show();
-              }}
-            />
-          ) : (
-            <div className="card fallback">
-              {config ? (
-                <button className="link" onClick={connect}>
-                  {t("recheck")}
-                </button>
-              ) : (
-                t("loading")
-              )}
-            </div>
-          )}
-          <section
-            className="display"
-            ref={result}
-            tabIndex={-1}
-            aria-label={t("result")}
-          >
-            <div className="card preview">
-              <div className="heading">
-                <h2>
-                  <ImageIcon />
-                  {t("result")}
-                </h2>
-                <div className="actions">
-                  {job && <small>{size?.join(" × ")} · PNG</small>}
-                  {done && (
-                    <button
-                      className="icon"
-                      title={t("zoom")}
-                      aria-label={t("zoom")}
-                      onClick={() => viewer.current?.showModal()}
-                    >
-                      <Maximize2 />
-                    </button>
+              }
+              location.hash = "#generate";
+            }}
+          />
+        ) : (
+          <div className="panels">
+            {config && profile ? (
+              <Generation
+                key={mode + profile.id}
+                mode={mode}
+                profile={profile}
+                profiles={config.templates}
+                choose={(id) => {
+                  queue.clearError();
+                  select(id);
+                  localStorage.setItem("model." + mode, id);
+                }}
+                refresh={() => {
+                  queue.clearError();
+                  void connect();
+                }}
+                lastSeed={job?.seed}
+                error={queue.error}
+                disabled={disabled || !config.available}
+                submit={async (payload) => {
+                  if (await queue.send(payload)) show();
+                }}
+              />
+            ) : (
+              <div className="card fallback">
+                {config ? (
+                  <button className="link" onClick={connect}>
+                    {t("recheck")}
+                  </button>
+                ) : (
+                  t("loading")
+                )}
+              </div>
+            )}
+            <section
+              className="display"
+              ref={result}
+              tabIndex={-1}
+              aria-label={t("result")}
+            >
+              <div className="card preview">
+                <div className="heading">
+                  <h2>
+                    <ImageIcon />
+                    {t("result")}
+                  </h2>
+                  <div className="actions">
+                    {job && <small>{size?.join(" × ")} · PNG</small>}
+                    {done && (
+                      <button
+                        className="icon"
+                        title={t("zoom")}
+                        aria-label={t("zoom")}
+                        onClick={() => viewer.current?.showModal()}
+                      >
+                        <Maximize2 />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="canvas" aria-live="polite">
+                  {job && failed === job.id ? (
+                    <p role="alert">{t("error")}</p>
+                  ) : job && active ? (
+                    <div className="progress">
+                      <LoaderCircle className="animate-spin" />
+                      <strong>
+                        {t(
+                          job.status === "running" && job.stage
+                            ? "phase_" + job.stage
+                            : "state_" + job.status,
+                        )}{" "}
+                        {job.progress >= 0 && job.progress + "%"}
+                      </strong>
+                      <progress
+                        max={100}
+                        value={job.progress < 0 ? undefined : job.progress}
+                      />
+                      <small>
+                        {job.model} · Seed {job.seed}
+                      </small>
+                    </div>
+                  ) : job && done ? (
+                    <img
+                      key={job.id}
+                      src={src}
+                      alt={t(job.mode === "mock" ? "alt" : "result")}
+                      onError={() => setFailed(job.id)}
+                    />
+                  ) : (
+                    <div>
+                      <div className="art">
+                        <div>
+                          <Art name="empty" />
+                        </div>
+                        <Sparkles />
+                      </div>
+                      <h3>{t("empty")}</h3>
+                      <p>{t("help")}</p>
+                    </div>
                   )}
                 </div>
-              </div>
-              <div className="canvas" aria-live="polite">
-                {job && failed === job.id ? (
-                  <p role="alert">{t("error")}</p>
-                ) : job && active ? (
-                  <div className="progress">
-                    <LoaderCircle className="animate-spin" />
-                    <strong>
-                      {t(
-                        job.status === "running" && job.stage
-                          ? "phase_" + job.stage
-                          : "state_" + job.status,
-                      )}{" "}
-                      {job.progress >= 0 && job.progress + "%"}
-                    </strong>
-                    <progress
-                      max={100}
-                      value={job.progress < 0 ? undefined : job.progress}
-                    />
-                    <small>
-                      {job.model} · Seed {job.seed}
-                    </small>
-                  </div>
-                ) : job && done ? (
-                  <img
-                    key={job.id}
-                    src={src}
-                    alt={t(job.mode === "mock" ? "alt" : "result")}
-                    onError={() => setFailed(job.id)}
-                  />
-                ) : (
-                  <div>
-                    <div className="art">
-                      <div>
-                        <Art name="empty" />
-                      </div>
-                      <Sparkles />
-                    </div>
-                    <h3>{t("empty")}</h3>
-                    <p>{t("help")}</p>
+                {done && job && (
+                  <div className="heading resultbar">
+                    <span>
+                      {job.mode === "mock" ? "DEMO · " : ""}Seed {job.seed}
+                    </span>
+                    <a
+                      href={src}
+                      download={
+                        (job.mode === "mock" ? "demo-" : "image-") +
+                        job.seed +
+                        ".png"
+                      }
+                      className="link"
+                    >
+                      <Download />
+                      {t("save")}
+                    </a>
                   </div>
                 )}
               </div>
-              {done && job && (
-                <div className="heading resultbar">
-                  <span>
-                    {job.mode === "mock" ? "DEMO · " : ""}Seed {job.seed}
-                  </span>
-                  <a
-                    href={src}
-                    download={
-                      (job.mode === "mock" ? "demo-" : "image-") +
-                      job.seed +
-                      ".png"
-                    }
-                    className="link"
-                  >
-                    <Download />
-                    {t("save")}
-                  </a>
-                </div>
-              )}
-            </div>
-            <div className="card">
-              <Queue
-                queue={queue}
-                mode={mode}
-                cancel={!!config?.cancel}
-                disabled={disabled}
-                show={show}
-              />
-            </div>
-          </section>
-        </div>
+              <div className="card">
+                <Queue
+                  queue={queue}
+                  mode={mode}
+                  cancel={!!config?.cancel}
+                  disabled={disabled}
+                  show={show}
+                />
+              </div>
+            </section>
+          </div>
+        )}
       </main>
       <dialog
         ref={viewer}
@@ -329,7 +380,9 @@ function App() {
         >
           <X />
         </button>
-        {done && <div style={{ backgroundImage: "url(" + src + ")" }} />}
+        {!gallery && done && (
+          <div style={{ backgroundImage: "url(" + src + ")" }} />
+        )}
       </dialog>
     </>
   );

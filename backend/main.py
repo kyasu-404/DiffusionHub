@@ -9,10 +9,11 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+from . import gallery, history
 from .engine import PROFILES, Engine, Mock, Request, configured_snapshot, snapshot
 from .external import External
 from .profiles import demo_templates, validate
@@ -38,6 +39,7 @@ async def startup(app: FastAPI):
             ) from exc
         store = Store(DATABASE)
         store.migrate()
+        history.backfill(store)
         app.state.store = store
         worker = None
         engine = ENGINES.get(MODE)
@@ -68,6 +70,9 @@ async def startup(app: FastAPI):
 
 
 app = FastAPI(lifespan=startup, docs_url=None, redoc_url=None)
+
+
+app.include_router(gallery.router)
 
 
 @app.get("/api/config")
@@ -312,4 +317,6 @@ def image(job: str):
         legacy = db.execute("SELECT png FROM legacy_jobs WHERE id=?", (job,)).fetchone()
     if legacy:
         return Response(legacy["png"], media_type="image/png")
-    return FileResponse(store.image(job), media_type="image/png")
+    return Response(
+        gallery.original(store, job, allow_unindexed=True), media_type="image/png"
+    )

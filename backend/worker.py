@@ -2,11 +2,13 @@ import errno
 import logging
 import os
 import sqlite3
+import time
 from threading import Event, Thread
 from uuid import uuid4
 
 from PIL import Image
 
+from . import history
 from .engine import Cancelled, Engine, Execution, Snapshot, Suspended
 from .sdcpp import EngineError
 from .store import Store, finish
@@ -15,6 +17,8 @@ log = logging.getLogger(__name__)
 
 
 def verify(path):
+    if path.is_symlink():
+        raise ValueError("Invalid PNG path")
     with path.open("rb") as file:
         file.seek(-12, os.SEEK_END)
         if file.read() != b"\x00\x00\x00\x00IEND\xaeB\x60\x82":
@@ -84,6 +88,8 @@ class Worker:
                     return False
         job = row["id"]
         path = self.store.image(job)
+        started = time.monotonic()
+        run = None
         error = None
         try:
             request = Snapshot.model_validate_json(row["snapshot"])
@@ -129,11 +135,24 @@ class Worker:
                 if isinstance(exc, OSError) and exc.errno == errno.ENOSPC
                 else "engine"
             )
+        record = None
+        if status == "done":
+            try:
+                duration = (
+                    None if recovering else round(1000 * (time.monotonic() - started))
+                )
+                record = history.prepare(
+                    self.store, job, request, duration, run.observed if run else {}
+                )
+            except (OSError, ValueError, SyntaxError):
+                log.warning("Gallery indexing deferred for %s", job)
         # This transaction may fail after rename. The next step checks disk first.
         with self.store.connect(write=True) as db:
             if status == "review" and self.engine.mode == "external":
                 db.execute("UPDATE queue SET paused=1")
             finish(db, job, status, error)
+            if record:
+                history.index(db, record)
         return True
 
     def recover_file(self, path):

@@ -129,6 +129,15 @@ def test_external_ui(server, monkeypatch):
                     .get_attribute("download")
                     .startswith("image-")
                 )
+                server.caps["loras"] = []
+                server.files.clear()
+                page.goto(url + "/#gallery")
+                page.reload()
+                expect(page.locator(".info")).to_contain_text("fast.safetensors")
+                page.get_by_text("Сопоставить файлы").click()
+                expect(page.locator(".launch .warning")).to_contain_text("LoRA")
+                expect(page.locator(".generate")).to_be_disabled()
+                assert len(submissions(server)) == 1
                 server.errors["capabilities"] = 401
                 page.reload()
                 expect(page.locator(".banner")).to_contain_text("401")

@@ -7,6 +7,7 @@ import time
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .engine import PROFILES, Cancelled, Execution, Snapshot, Suspended
+from .history import clean_png, observations
 from .profiles import ACCELERATED, RECIPES, native_settings, template, validate
 from .sdcpp import Client, EngineError, png, require
 
@@ -193,6 +194,7 @@ class External:
             "sample_params": {"sample_steps": request.steps},
             "output_format": "png",
             "preview": "none",
+            "embed_image_metadata": False,
             "lora": [
                 {
                     "path": profile.lora,
@@ -229,7 +231,9 @@ class External:
                 )
                 status = reply.get("status")
                 if status == "completed":
-                    return png(reply.get("result"))
+                    data = png(reply.get("result"))
+                    run.observed.update(observations(reply))
+                    return clean_png(data, keep_color=True)
                 if status == "failed":
                     raise EngineError("engine")
                 if status == "cancelled":

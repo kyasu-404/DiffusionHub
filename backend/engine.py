@@ -1,7 +1,7 @@
 import random
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from threading import Event
 from typing import Protocol
@@ -119,6 +119,7 @@ class Execution:
     cancelled: Callable[[], bool]
     progress: Callable[..., None]
     accepted: Callable[[str, int, float], None]
+    observed: dict = field(default_factory=dict)
 
 
 class Engine(Protocol):

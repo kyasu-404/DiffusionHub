@@ -10,11 +10,13 @@ from .engine import snapshot
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self.thumbs = path.parent / (path.stem + "-thumbs")
         self.images = path.parent / (path.stem + "-images")
 
     @contextmanager
     def connect(self, write=False):
         db = sqlite3.connect(self.path)
+        db.execute("PRAGMA foreign_keys=ON")
         db.row_factory = sqlite3.Row
         try:
             with db:
@@ -24,6 +26,9 @@ class Store:
             db.close()
 
     def migrate(self):
+        self.thumbs.mkdir(exist_ok=True)
+        if self.images.is_symlink() or self.thumbs.is_symlink():
+            raise ValueError("Invalid media directory")
         self.images.mkdir(exist_ok=True)
         with self.connect() as db:
             db.create_function("legacy_snapshot", 3, snapshot)
@@ -42,10 +47,20 @@ class Store:
             ).fetchone()
             if revision == last:
                 return None
-            rows = db.execute("""SELECT * FROM jobs ORDER BY
+            scope = (
+                """WHERE status IN ('queued','running','cancelling') OR id IN (
+              SELECT id FROM jobs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 50)"""
+                if compact
+                else ""
+            )
+            rows = db.execute(
+                "SELECT * FROM jobs "
+                + scope
+                + """ ORDER BY
                 CASE WHEN status IN ('running','cancelling') THEN 0
                      WHEN status='queued' THEN 1 ELSE 2 END,
-                CASE WHEN status='queued' THEN position END,finished_at DESC""")
+                CASE WHEN status='queued' THEN position END,finished_at DESC"""
+            )
             return {
                 "paused": bool(paused),
                 "revision": revision,

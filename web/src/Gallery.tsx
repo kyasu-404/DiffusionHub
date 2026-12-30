@@ -1,0 +1,616 @@
+import { useEffect, useState, useRef } from "react";
+import { useTranslation } from "react-i18next";
+import PhotoSwipe from "photoswipe";
+import "photoswipe/style.css";
+import {
+  Heart,
+  Trash2,
+  Undo2,
+  ArrowLeftRight,
+  Maximize2,
+  Download,
+  ChevronLeft,
+  ChevronRight,
+  RefreshCw,
+  Plus,
+  X,
+  Search,
+  Images,
+} from "lucide-react";
+import type { Submission, Template } from "./Generation";
+import "./gallery.css";
+
+type Item = {
+  id: string;
+  mode: string;
+  created: string;
+  model: string;
+  model_version: string | null;
+  engine_version: string | null;
+  duration_ms: number | null;
+  engine_ms: number | null;
+  bytes: number;
+  recipe: string | null;
+  requested: Submission["settings"] | null;
+  steps: number | null;
+  size: [number, number];
+  confirmed: Partial<Submission["settings"]> & {
+    width: number;
+    height: number;
+    seed: number | null;
+  };
+  favorite: boolean;
+  collections: number[];
+} & Pick<Submission, "prompt" | "seed" | "profile" | "components" | "loras">;
+type Page = {
+  items: Item[];
+  total: number;
+  collections: { id: number; name: string }[];
+};
+const base = "/api/gallery/";
+const url = (r: Item, kind = "png") => base + r.id + "/" + kind;
+const seed = (r: Item) => r.confirmed.seed ?? r.seed;
+const pageSize = 24;
+
+function Compare({ pair, close }: { pair: Item[]; close: () => void }) {
+  const { t } = useTranslation();
+  const [cut, set] = useState(50);
+  return (
+    <section className="card comparison">
+      <div className="heading">
+        <h2>
+          <ArrowLeftRight />
+          {t("compare")}
+        </h2>
+        <button className="icon" title={t("close")} onClick={close}>
+          <X />
+        </button>
+      </div>
+      <div className="split">
+        {pair.map((r, i) => (
+          <img
+            key={r.id}
+            src={url(r)}
+            alt={r.prompt}
+            style={i ? { clipPath: "inset(0 0 0 " + cut + "%)" } : undefined}
+          />
+        ))}
+        <i style={{ left: cut + "%" }}>
+          <ArrowLeftRight />
+        </i>
+        <input
+          type="range"
+          aria-label={t("compare")}
+          value={cut}
+          onChange={(e) => set(+e.target.value)}
+        />
+      </div>
+      <div className="heading">
+        {pair.map((r) => (
+          <small key={r.id}>
+            {r.model} · {seed(r)}
+          </small>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+export function Gallery({
+  mode,
+  profiles,
+  apply,
+  busy,
+  error,
+}: {
+  mode: string;
+  profiles: Template[];
+  apply: (data: Submission, run: boolean) => Promise<void>;
+  busy: boolean;
+  error: string;
+}) {
+  const { t, i18n } = useTranslation();
+  const [scope, setScope] = useState(mode === "mock" ? "mock" : "external");
+  const [filters, setFilters] = useState({
+    q: "",
+    profile: "",
+    collection: "",
+    view: "all",
+  });
+  const [page, setPage] = useState(1);
+  const [revision, reload] = useState(0);
+  const [result, set] = useState<Page>();
+  const [selected, select] = useState("");
+  const [pair, pick] = useState<Item[]>([]);
+  const [problem, fail] = useState("");
+  const [name, rename] = useState("");
+  const detail = useRef<HTMLElement>(null);
+  const top = useRef<HTMLDivElement>(null);
+  const lightbox = useRef<PhotoSwipe | null>(null);
+  useEffect(() => () => lightbox.current?.destroy(), []);
+  const trash = filters.view === "trash";
+  function change(patch: Partial<typeof filters>) {
+    if (patch.view) set(undefined);
+    setPage(1);
+    setFilters({ ...filters, ...patch });
+    select("");
+  }
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({
+      mode: scope,
+      q: filters.q,
+      profile: filters.profile,
+      favorite: String(filters.view === "favorites"),
+      trash: String(trash),
+      page: String(page),
+      limit: String(pageSize),
+    });
+    if (filters.collection) params.set("collection", filters.collection);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(base.slice(0, -1) + "?" + params, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw Error();
+        const data: Page = await res.json();
+        if (controller.signal.aborted) return;
+        if (page > 1 && !data.items.length) {
+          setPage(page - 1);
+          return;
+        }
+        set(data);
+        fail("");
+      } catch {
+        if (!controller.signal.aborted) fail("failed");
+      }
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [scope, filters, page, revision, trash]);
+  async function edit(item: Item, patch: Record<string, unknown>) {
+    try {
+      const res = await fetch(base + item.id, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw Error();
+      if ("trash" in patch) pick([]);
+      reload((v) => v + 1);
+    } catch {
+      fail("commandError");
+    }
+  }
+  function zoom(item: Item) {
+    const viewer = new PhotoSwipe({
+      dataSource: [
+        {
+          src: url(item),
+          width: item.confirmed.width,
+          height: item.confirmed.height,
+          alt: item.prompt,
+        },
+      ],
+      zoom: true,
+      showHideAnimationType: "none",
+      closeTitle: t("close"),
+      zoomTitle: t("zoom"),
+      errorMsg: t("invalidImage"),
+      secondaryZoomLevel: (level) => Math.min(3, level.initial * 2.5),
+      maxZoomLevel: 5,
+    });
+    lightbox.current = viewer;
+    viewer.init();
+  }
+  const items = result?.items ?? [];
+  const current = items.find((r) => r.id === selected) ?? items[0];
+  const groups = result?.collections ?? [];
+  function compare(r: Item) {
+    const next = pair.some((x) => x.id === r.id)
+      ? pair.filter((x) => x.id !== r.id)
+      : [...pair.slice(-1), r];
+    pick(next);
+    if (next.length === 2)
+      requestAnimationFrame(() =>
+        document.querySelector(".comparison")?.scrollIntoView(),
+      );
+  }
+  function actions(r: Item) {
+    const p = profiles.find((x) => x.id === r.profile && mode === r.mode);
+    if (!p) return <small className="warning">{t("wrongProfile")}</small>;
+    const missing = Object.entries(r.components)
+      .filter(([k, v]) => !p.slots.find((s) => s.id === k)?.choices.includes(v))
+      .map(([, v]) => v);
+    for (const l of r.loras)
+      if (!p.loras.includes(l.path)) missing.push(l.path);
+    const remap =
+      missing.length > 0 ||
+      p.slots.some((s) => s.required && !r.components[s.id]) ||
+      (p.needsLora && !r.loras.length) ||
+      (!!r.recipe && p.recipe !== r.recipe);
+    const draft: Submission = {
+      profile: r.profile,
+      prompt: r.prompt,
+      seed: seed(r),
+      count: 1,
+      components: Object.fromEntries(
+        Object.entries(r.components).filter(([id]) =>
+          p.slots.some((slot) => slot.id === id),
+        ),
+      ),
+      loras: r.loras,
+      settings: r.requested ?? {
+        ...p.initial.settings,
+        width: r.size[0],
+        height: r.size[1],
+        steps: r.steps ?? p.initial.settings.steps,
+      },
+    };
+    return (
+      <>
+        {remap && (
+          <small className="warning">
+            {t("remap")} {missing.join(", ")}
+          </small>
+        )}
+        {!r.requested && <small>{t("legacy")}</small>}
+        <button className="primary" onClick={() => apply(draft, false)}>
+          {remap ? t("mapFiles") : t("restoreSettings")}
+        </button>
+        {!remap && r.requested && (
+          <>
+            <button disabled={busy} onClick={() => apply(draft, true)}>
+              {t("sameSeed")}
+            </button>
+            <button
+              disabled={busy}
+              onClick={() => apply({ ...draft, seed: null }, true)}
+            >
+              {t("newSeed")}
+            </button>
+          </>
+        )}
+      </>
+    );
+  }
+  function details(r: Item) {
+    const s = r.requested,
+      a = r.confirmed;
+    const values = (o: Partial<Submission["settings"]>) =>
+      [
+        o.width + " × " + o.height,
+        o.steps != null ? t("steps") + " " + o.steps : null,
+        o.cfg != null ? "CFG " + o.cfg : null,
+        o.sampler,
+        o.scheduler,
+        o.clip_skip != null ? "CLIP " + o.clip_skip : null,
+        o.flow_shift != null ? "Flow " + o.flow_shift : null,
+        o.vae_tiling ? "VAE tiling" : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    return (
+      <aside className="card info" key={r.id} ref={detail}>
+        <button
+          className="link backToGrid"
+          onClick={() =>
+            document
+              .querySelector<HTMLButtonElement>(".selected .tile")
+              ?.focus()
+          }
+        >
+          <ChevronLeft />
+          {t("gallery")}
+        </button>
+        <div className="heading">
+          <h2>{r.model}</h2>
+          <button
+            className="icon"
+            title={t(trash ? "untrash" : "toTrash")}
+            onClick={() => edit(r, { trash: !trash })}
+          >
+            {trash ? <Undo2 /> : <Trash2 />}
+          </button>
+        </div>
+        <small>
+          {new Date(r.created).toLocaleString(i18n.language)} ·{" "}
+          {Math.ceil(r.bytes / 1024)} KiB
+        </small>
+        <p>{r.prompt}</p>
+        {s?.negative_prompt && (
+          <p>
+            <b>{t("negative")}</b> {s.negative_prompt}
+          </p>
+        )}
+        <div className="facts">
+          <b>{t("requested")}</b>
+          <p>
+            Seed {r.seed} ·{" "}
+            {values(
+              s ?? {
+                width: r.size[0],
+                height: r.size[1],
+                steps: r.steps ?? undefined,
+              },
+            )}
+          </p>
+          <small>{[r.model, r.recipe].filter(Boolean).join(" · ")}</small>
+          {Object.entries(r.components).map(([k, v]) => (
+            <small key={k}>
+              {t("slot_" + k, { defaultValue: k })} · {v}
+            </small>
+          ))}
+          {r.loras.map((l) => (
+            <small key={l.path}>
+              LoRA · {l.path} × {l.multiplier}
+            </small>
+          ))}
+          <b>{t("confirmed")}</b>
+          <p>
+            {a.seed != null ? "Seed " + a.seed + " · " : ""}
+            {values(a)}
+          </p>
+          <small>
+            {t("duration")}{" "}
+            {r.duration_ms == null ? "—" : r.duration_ms + " ms"}
+            {r.engine_ms != null &&
+              " · " + t("engineTime") + " " + r.engine_ms + " ms"}
+          </small>
+          <small>
+            {t("version")} · {r.engine_version ?? t("unknownVersion")}
+          </small>
+        </div>
+        <div className="galleryButtons">
+          <button onClick={() => zoom(r)}>
+            <Maximize2 />
+            {t("zoom")}
+          </button>
+          <a href={url(r)} download={r.id + ".png"}>
+            <Download />
+            PNG
+          </a>
+          <a href={url(r, "json")} download={r.id + ".json"}>
+            JSON
+          </a>
+          <a href={url(r, "clean")} download={r.id + "-clean.png"}>
+            {t("clean")}
+          </a>
+        </div>
+        {!trash && (
+          <>
+            <div className="galleryButtons">{actions(r)}</div>
+            <label htmlFor="collectionName">{t("collections")}</label>
+            <div className="galleryButtons">
+              {groups
+                .filter((g) => r.collections.includes(g.id))
+                .map((g) => (
+                  <button key={g.id} onClick={() => edit(r, { remove: g.id })}>
+                    {g.name}
+                    <X />
+                  </button>
+                ))}
+            </div>
+            <form
+              className="addGroup"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (name.trim()) {
+                  void edit(r, { collection: name.trim() });
+                  rename("");
+                }
+              }}
+            >
+              <input
+                id="collectionName"
+                list="groups"
+                placeholder={t("groupName")}
+                maxLength={64}
+                value={name}
+                onChange={(e) => rename(e.target.value)}
+              />
+              <datalist id="groups">
+                {groups.map((g) => (
+                  <option key={g.id} value={g.name} />
+                ))}
+              </datalist>
+              <button title={t("add")} disabled={!name.trim()}>
+                <Plus />
+              </button>
+            </form>
+          </>
+        )}
+      </aside>
+    );
+  }
+  return (
+    <div className="library" ref={top}>
+      <div className="heading">
+        <h2>
+          <Images />
+          {t("gallery")} · {result?.total ?? "…"}
+        </h2>
+        <button
+          className="icon"
+          onClick={() => reload((v) => v + 1)}
+          title={t("recheckGallery")}
+        >
+          <RefreshCw />
+        </button>
+      </div>
+      <div className="filters">
+        <label>
+          <Search />
+          <input
+            type="search"
+            maxLength={200}
+            aria-label={t("search")}
+            placeholder={t("search")}
+            value={filters.q}
+            onChange={(e) => change({ q: e.target.value })}
+          />
+        </label>
+        <select
+          aria-label={t("source")}
+          value={scope}
+          onChange={(e) => {
+            setScope(e.target.value);
+            set(undefined);
+            change({ profile: "", collection: "" });
+            pick([]);
+          }}
+        >
+          <option value="external">sd-server</option>
+          <option value="mock">DEMO</option>
+        </select>
+        <select
+          aria-label={t("filter")}
+          value={filters.view}
+          onChange={(e) => {
+            change({ view: e.target.value });
+            pick([]);
+          }}
+        >
+          {["all", "favorites", "trash"].map((v) => (
+            <option key={v} value={v}>
+              {t(v)}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label={t("profile")}
+          value={filters.profile}
+          onChange={(e) => change({ profile: e.target.value })}
+        >
+          <option value="">{t("allModels")}</option>
+          {Object.entries({
+            qwen: "Qwen-Image 2.1",
+            wai: "WAI Illustrious v8",
+            janku: "Janku v5",
+            dmd2: "SDXL · DMD2",
+          }).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label={t("collections")}
+          value={filters.collection}
+          onChange={(e) => change({ collection: e.target.value })}
+        >
+          <option value="">{t("collections")}</option>
+          {groups.map((g) => (
+            <option value={g.id} key={g.id}>
+              {g.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      {(problem || error) && (
+        <p role="alert" className="warning">
+          {t(problem || error, { n: "—", max: "—" })}
+        </p>
+      )}
+      {pair.length === 2 ? (
+        <Compare pair={pair} close={() => pick([])} />
+      ) : (
+        pair.length === 1 && (
+          <button className="link" onClick={() => pick([])}>
+            {t("selectSecond")}
+            <X />
+          </button>
+        )
+      )}
+      {result && !items.length && <p className="card">{t("noResults")}</p>}
+      {current && (
+        <div className="browse">
+          <section>
+            <div className="tiles">
+              {items.map((r) => (
+                <article
+                  key={r.id}
+                  className={current.id === r.id ? "selected" : ""}
+                >
+                  <button
+                    className="tile"
+                    onClick={() => {
+                      select(r.id);
+                      rename("");
+                      if (matchMedia("(max-width: 850px)").matches)
+                        requestAnimationFrame(() =>
+                          detail.current?.scrollIntoView(),
+                        );
+                    }}
+                  >
+                    <img
+                      src={url(r, "thumb")}
+                      loading="lazy"
+                      alt={r.prompt}
+                      onError={(e) => {
+                        e.currentTarget.alt = t("invalidImage");
+                      }}
+                    />
+                    <strong>{r.model}</strong>
+                    <small>Seed {seed(r)}</small>
+                  </button>
+                  <button
+                    className="heart"
+                    title={t("favorites")}
+                    aria-pressed={r.favorite}
+                    onClick={() => edit(r, { favorite: !r.favorite })}
+                  >
+                    <Heart />
+                  </button>
+                  <button
+                    className="enlarge"
+                    title={t("zoom")}
+                    onClick={() => zoom(r)}
+                  >
+                    <Maximize2 />
+                  </button>
+                  <button
+                    className="choosePair"
+                    title={t("compare")}
+                    aria-pressed={pair.some((x) => x.id === r.id)}
+                    onClick={() => compare(r)}
+                  >
+                    <ArrowLeftRight />
+                  </button>
+                </article>
+              ))}
+            </div>
+            <div className="pages">
+              <button
+                className="icon"
+                title={t("previous")}
+                disabled={page === 1}
+                onClick={() => {
+                  setPage(page - 1);
+                  top.current?.scrollIntoView();
+                }}
+              >
+                <ChevronLeft />
+              </button>
+              {page} / {Math.ceil((result?.total ?? 0) / pageSize)}
+              <button
+                className="icon"
+                title={t("next")}
+                disabled={page * pageSize >= (result?.total ?? 0)}
+                onClick={() => {
+                  setPage(page + 1);
+                  top.current?.scrollIntoView();
+                }}
+              >
+                <ChevronRight />
+              </button>
+            </div>
+          </section>
+          {details(current)}
+        </div>
+      )}
+    </div>
+  );
+}
