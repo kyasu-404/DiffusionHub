@@ -295,3 +295,20 @@ def test_full_database_rolls_back_whole_batch(monkeypatch):
             assert rows(c) == []
         assert len(post(c, "full", **request).json()["ids"]) == 16
         assert len(rows(c)) == 16
+
+
+def test_fixed_seed_batch_snapshot():
+    with TestClient(main.app) as c:
+        post(c, action="pause")
+        item = c.get("/api/config").json()["templates"][0]
+        data = item["initial"]
+        data["settings"].update(width=832, height=1152, flow_shift=2.5)
+        ids = post(c, **PARAMS, **data, seed=2**32 - 1, count=3).json()["ids"]
+        snapshots = [wait(c, i, "queued")["snapshot"] for i in ids]
+        assert [s["seed"] for s in snapshots] == [2**32 - 1, 0, 1]
+        assert all(
+            s["settings"] == data["settings"]
+            and s["loras"] == data["loras"]
+            and s["size"] == [832, 1152]
+            for s in snapshots
+        )

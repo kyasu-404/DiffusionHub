@@ -7,23 +7,40 @@ from threading import Event
 from typing import Protocol
 
 from PIL import Image, ImageDraw, ImageFont
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .profiles import RECIPES, Adapter, Settings
 
 PROFILES = {
     "qwen": ("Qwen-Image 2.1", "GGUF · LoRA", "7456d9", "ffbc99"),
     "wai": ("WAI Illustrious v8", "SDXL", "ad4980", "ffd491"),
+    "dmd2": ("SDXL · DMD2", "Experimental", "6856a5", "f9be8e"),
     "janku": ("Janku v5", "SDXL", "16668d", "92f1dd"),
 }
 
 
 class Request(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     prompt: str = Field(min_length=1, max_length=2000)
     profile: str
+    settings: Settings | None = None
+    components: dict[str, str] = Field(default_factory=dict, max_length=16)
+    loras: tuple[Adapter, ...] = Field(default=(), max_length=8)
+    seed: int | None = Field(default=None, ge=0, lt=2**32, strict=True)
     count: int = Field(default=1, ge=1, le=16, strict=True)
+
+    @model_validator(mode="after")
+    def check_options(self):
+        if not self.settings and (
+            self.components or self.loras or self.profile == "dmd2"
+        ):
+            raise ValueError("settings required")
+        return self
 
 
 class Snapshot(BaseModel):
+    settings: Settings | None = None
+    loras: tuple[Adapter, ...] = ()
     model_config = ConfigDict(frozen=True)
     mode: str
     model: str
@@ -53,6 +70,30 @@ def snapshot(prompt: str, profile: str, seed: int) -> str:
         profile=profile,
         prompt=prompt,
         seed=seed,
+    ).model_dump_json()
+
+
+def configured_snapshot(request: Request, seed: int, mode: str, target: str | None):
+    settings = request.settings
+    name, fmt, top, bottom = PROFILES[request.profile]
+    first = request.loras[0] if request.loras else None
+    return Snapshot(
+        mode=mode,
+        profile=request.profile,
+        prompt=request.prompt,
+        seed=seed,
+        model=name,
+        format=fmt,
+        size=(settings.width, settings.height),
+        steps=settings.steps,
+        lora=first.path if first else None,
+        multiplier=first.multiplier if first else 1,
+        palette=(top, bottom) if mode == "mock" else None,
+        recipe=RECIPES[request.profile],
+        target=target,
+        components=tuple(request.components.items()),
+        settings=settings,
+        loras=request.loras,
     ).model_dump_json()
 
 
@@ -117,7 +158,7 @@ def landscape(request: Snapshot) -> bytes:
     rng = random.Random(f"{seed}/{request.prompt}")
     top, bottom = request.palette
     start, end = bytes.fromhex(top), bytes.fromhex(bottom)
-    image = Image.new("RGB", request.size)
+    image = Image.new("RGB", (1024, 1024))
     draw = ImageDraw.Draw(image)
     for y in range(1024):
         t = min(y / 660, 1)
@@ -126,7 +167,11 @@ def landscape(request: Snapshot) -> bytes:
     for _ in range(160):
         x, y = rng.randrange(1024), rng.randrange(360)
         draw.circle((x, y), rng.choice([1, 1, 2]), "#fff8de")
-    draw.circle((rng.randrange(300, 724), 366), 145, "#fff6ce")
+    width, height = request.size
+    x = rng.randrange(300, 724)
+    radius = 145 * min(width, height)
+    rx, ry = radius / width, radius / height
+    draw.ellipse((x - rx, 366 - ry, x + rx, 366 + ry), "#fff6ce")
     for layer, shade in enumerate(["#ac82b9", "#7861a4", "#493e80", "#282655"]):
         base = 480 + layer * 115
         ridge = []
@@ -145,10 +190,24 @@ def landscape(request: Snapshot) -> bytes:
                         shade,
                     )
         draw.polygon([*ridge, (1024, 1024), (0, 1024)], shade)
-    draw.rounded_rectangle((36, 36, 286, 130), 18, "#221d46")
-    draw.text((64, 46), "DEMO", font=ImageFont.load_default(size=64), fill="white")
+    w, h = request.size
+    image = image.resize((w, h), Image.Resampling.LANCZOS)
+    draw = ImageDraw.Draw(image)
+    scale = min(w, h) / 1024
+    draw.rounded_rectangle(
+        tuple(i * scale for i in (36, 36, 286, 130)), 18 * scale, "#221d46"
+    )
     draw.text(
-        (48, 924), f"Seed {seed}", font=ImageFont.load_default(size=46), fill="white"
+        (64 * scale, 46 * scale),
+        "DEMO",
+        font=ImageFont.load_default(size=64 * scale),
+        fill="white",
+    )
+    draw.text(
+        (48 * scale, h - 100 * scale),
+        f"Seed {seed}",
+        font=ImageFont.load_default(size=46 * scale),
+        fill="white",
     )
     output = BytesIO()
     image.save(output, "PNG")

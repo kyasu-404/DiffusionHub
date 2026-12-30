@@ -66,7 +66,7 @@ def public(row, compact=False):
                 k: data[k]
                 for k in ("id", "status", "progress", "error", "stage", "can_cancel")
             },
-            **{k: params[k] for k in ("model", "prompt", "seed", "mode")},
+            **{k: params[k] for k in ("model", "prompt", "seed", "mode", "size")},
         }
     return {
         **data,

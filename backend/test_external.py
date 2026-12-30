@@ -376,3 +376,99 @@ def test_qwen_explicit_selection_on_empty_server(server, monkeypatch):
             and body["sample_params"]["sample_steps"] == 4
         )
         assert body["lora"][0]["path"] == "fast.safetensors"
+
+
+def test_catalog_submission_without_preset(server, monkeypatch):
+    monkeypatch.delenv("DIFFUSIONHUB_PROFILES")
+    server.recipes[0].update(
+        disabled_features=["negative_prompt", "clip_skip"], size_multiple=64
+    )
+    server.caps.update(samplers=["euler"], limits={"max_generation_pixels": 1024**2})
+    with TestClient(main.app) as c:
+        config = c.get("/api/config").json()
+        item = next(p for p in config["templates"] if p["id"] == "wai")
+        assert item["initial"]["components"] == {} and not item["negative"]
+        options = item["initial"]["settings"]
+        params = PARAMS | {"settings": options, "components": PROFILE["models"]}
+        for patch in (
+            {"sampler": "absent"},
+            {"width": 800},
+            {"height": 1152},
+            {"negative_prompt": "x"},
+            {"clip_skip": 2},
+        ):
+            assert (
+                post(c, **(params | {"settings": options | patch})).status_code == 422
+            )
+        for patch in (
+            {"profile": "dmd2"},
+            {"components": {"model": "/tmp/local"}},
+            {"components": {"vae": PROFILE["models"]["model"]}},
+        ):
+            assert post(c, **(params | patch)).status_code == 422
+        post(c, action="pause")
+        job = post(c, "valid", **params).json()["id"]
+        server.files.clear()
+        assert post(c, "valid", **params).json()["id"] == job
+        post(c, action="resume")
+        assert wait(c, job, "failed")["error"] == "selection"
+        assert not submissions(server)
+
+
+def test_qwen_gguf_and_projector(server, api):
+    server.recipes.extend(
+        [
+            {
+                "id": "qwen-image-21-turbo",
+                "slots": [],
+                "defaults": {"steps": 8, "cfg_scale": 9},
+            },
+            {
+                "id": "qwen-image-21",
+                "slots": [
+                    {
+                        "id": k,
+                        "required": k in ("diffusion_model", "llm"),
+                        "categories": [k],
+                    }
+                    for k in ["diffusion_model", "llm", "llm_vision", "vae", "tae"]
+                ],
+                "required_any": [["vae", "tae"]],
+                "defaults": {"steps": 20, "cfg_scale": 1},
+            },
+        ]
+    )
+    components = {
+        "diffusion_model": "base.gguf",
+        "llm": "text.gguf",
+        "llm_vision": "projector",
+        "vae": "decoder",
+    }
+    server.files.extend({"id": v, "category": k} for k, v in components.items())
+    server.files.append({"id": "other", "category": "diffusion_model"})
+    item = next(
+        p for p in api.get("/api/config").json()["templates"] if p["id"] == "qwen"
+    )
+    options = item["initial"]["settings"]
+    assert (
+        options["steps"] == 4 and options["cfg"] == 1 and not item["initial"]["loras"]
+    )
+    params = {
+        "profile": "qwen",
+        "prompt": "test",
+        "settings": options,
+        "loras": [{"path": "fast.safetensors", "multiplier": 1}],
+    }
+    for bad in (
+        components | {"diffusion_model": "other"},
+        {k: v for k, v in components.items() if k != "llm_vision"},
+        {k: v for k, v in components.items() if k != "vae"},
+    ):
+        assert post(api, components=bad, **params).status_code == 422
+    server.phase = "completed"
+    job = post(api, components=components, **params).json()["id"]
+    wait(api, job, "done")
+    assert submissions(server)[0]["model"] == {
+        "models": components,
+        "recipe": "qwen-image-21",
+    }

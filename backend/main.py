@@ -13,8 +13,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from .engine import PROFILES, Engine, Mock, Request, snapshot
+from .engine import PROFILES, Engine, Mock, Request, configured_snapshot, snapshot
 from .external import External
+from .profiles import demo_templates, validate
 from .sdcpp import EngineError
 from .store import Store, enqueue, finish, public
 from .worker import Worker
@@ -76,6 +77,7 @@ def config():
         "mode": MODE if MODE in ("mock", "external", "managed") else "unknown",
         "available": False,
         "profiles": [],
+        "templates": [],
         "problem": app.state.problem,
         "cancel": False,
         "queueEnabled": engine is not None,
@@ -86,17 +88,20 @@ def config():
     cancel = True
     if isinstance(engine, External):
         try:
-            cancel, errors = engine.discover(engine.profiles)
+            cancel, templates, errors = engine.catalog(engine.profiles)
+            response["templates"] = list(templates.values())
         except EngineError as exc:
             response["problem"] = exc.code
             return response
         profiles = [name for name in engine.profiles if name not in errors]
-        if errors:
-            response["problem"] = next(iter(errors.values()))
-        elif not profiles:
-            response["problem"] = "settingsMissing"
+        if not profiles and engine.profiles:
+            response["problem"] = errors.get(next(iter(engine.profiles)))
+        elif not templates:
+            response["problem"] = "selection"
+    else:
+        response["templates"] = demo_templates(PROFILES)
     response.update(
-        available=bool(profiles),
+        available=bool(response["templates"]),
         cancel=cancel,
         profiles=[
             {
@@ -149,21 +154,64 @@ async def unavailable(request, exc):
 @app.post("/api/jobs", status_code=202)
 def create(request: Request, key: Key):
     engine = app.state.engine
-    if (
-        request.profile not in PROFILES
-        or isinstance(engine, External)
-        and request.profile not in engine.profiles
-    ):
+    if request.profile not in PROFILES:
         raise HTTPException(422, "Unknown profile")
+    if request.settings and engine:
+        # Discovery may block on the network. Never hold a SQLite writer lock here.
+        with app.state.store.connect() as db:
+            prior = db.execute(
+                "SELECT payload,response FROM commands WHERE key=?", (key,)
+            ).fetchone()
+            if prior:
+                if prior["payload"] != request.model_dump_json():
+                    raise HTTPException(409, "Key already used")
+                return json.loads(prior["response"])
+        try:
+            if isinstance(engine, External):
+                _, templates, _ = engine.catalog(engine.profiles)
+            else:
+                templates = {p["id"]: p for p in demo_templates(PROFILES)}
+            if request.profile not in templates:
+                raise EngineError("selection")
+            validate(
+                templates[request.profile],
+                request.settings,
+                request.components,
+                request.loras,
+            )
+        except EngineError as exc:
+            raise HTTPException(422, exc.code) from None
+    elif isinstance(engine, External) and request.profile not in engine.profiles:
+        raise HTTPException(422, "selection")
 
     def submit(db):
         make_snapshot = engine.snapshot if isinstance(engine, External) else snapshot
-        seeds = random.SystemRandom().sample(range(2**32), request.count)
+        seeds = (
+            random.SystemRandom().sample(range(2**32), request.count)
+            if request.seed is None
+            else [(request.seed + i) % 2**32 for i in range(request.count)]
+        )
+        if request.settings:
+            return enqueue(
+                db,
+                [
+                    configured_snapshot(
+                        request, seed, MODE, getattr(engine, "target", None)
+                    )
+                    for seed in seeds
+                ],
+            )
         return enqueue(
             db, [make_snapshot(request.prompt, request.profile, seed) for seed in seeds]
         )
 
-    return command(key, request.model_dump_json(), submit)
+    return command(
+        key,
+        request.model_dump_json(exclude_unset=False)
+        if request.settings or request.seed is not None
+        else request.model_dump_json(include={"prompt", "profile", "count"}),
+        submit,
+    )
 
 
 class Action(BaseModel):

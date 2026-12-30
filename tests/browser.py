@@ -16,10 +16,67 @@ URL = "http://127.0.0.1:15173"
 def client(browser, width):
     page = browser.new_page(viewport={"width": width, "height": 844})
     page.goto(URL)
-    page.locator("form").get_by_text("Janku v5").wait_for()
+    page.locator("#model").wait_for()
     expect(page.get_by_text("Пауза", exact=True)).to_be_enabled()
     assert page.evaluate("document.body.scrollWidth") <= width
     return page
+
+
+def layout(browser):
+    from pathlib import Path
+
+    output = os.getenv("DIFFUSIONHUB_SCREENSHOTS")
+    if output:
+        Path(output).mkdir(parents=True, exist_ok=True)
+    for width, height, scale in [(1366, 768, 1), (390, 844, 1), (2048, 1152, 1.25)]:
+        page = browser.new_page(
+            viewport={"width": width, "height": height}, device_scale_factor=scale
+        )
+        page.goto(URL)
+        page.locator("#model").wait_for()
+        page.evaluate("document.fonts.ready")
+        if scale > 1:
+            page.get_by_title("Светлая тема").click()
+            expect(page.locator("html")).to_have_attribute("data-theme", "light")
+        page.locator("#model").focus()
+        page.keyboard.press("Tab")
+        assert page.evaluate('document.activeElement.matches(":focus-visible")')
+        page.locator("#prompt").fill(
+            "Тихое озеро в горах, сосновый лес и тёплый свет на закате"
+        )
+        page.locator("#seed").fill("483702")
+        page.locator("#width").fill("1344")
+        page.locator("#height").fill("768")
+        page.locator("#negative").fill("размытие, шум")
+        if width == 1366:
+            page.locator("#prompt").press("Control+Enter")
+            expect(page.locator(".resultbar")).to_contain_text("483702", timeout=8000)
+        expect(page.locator(".canvas img")).to_be_visible(timeout=7000)
+        page.locator(".canvas img").evaluate("img=>img.decode()")
+        assert page.locator(".canvas img").evaluate(
+            "img=>img.naturalWidth===1344 && img.naturalHeight===768"
+        )
+        page.evaluate("window.scrollTo(0,0)")
+        assert page.evaluate("document.body.scrollWidth") <= width
+        expect(page.locator(".generate")).to_be_in_viewport(ratio=1)
+        if height >= 768:
+            expect(page.locator("summary").last).to_be_in_viewport(ratio=1)
+            assert page.locator("summary").last.evaluate(
+                "el=>el.getBoundingClientRect().bottom<=document.querySelector('.launch').getBoundingClientRect().top+1"
+            )
+        if output:
+            page.screenshot(path=f"{output}/{width}.png")
+            if width == 390:
+                page.screenshot(path=f"{output}/390-full.png", full_page=True)
+        page.locator("summary").first.click()
+        page.locator("summary").last.click()
+        assert page.evaluate("document.body.scrollWidth") <= width
+        page.get_by_text("Сбросить", exact=True).click()
+        expect(page.locator("#width")).to_have_value("1024")
+        expect(page.locator("#seed")).to_have_value("")
+        expect(page.locator("#prompt")).not_to_have_value("")
+        page.close()
+        print("layout OK", width, height, scale)
 
 
 def exercise(browser, restart):
@@ -28,9 +85,9 @@ def exercise(browser, restart):
         "Use an empty test directory"
     )
     second = client(browser, 375)
-    first.locator("textarea").fill("Синий лес")
-    first.get_by_text("Janku v5").click()
-    first.locator("select").select_option("3")
+    first.locator("#model").select_option("janku")
+    first.locator("#prompt").fill("Синий лес")
+    first.locator("#count").select_option("3")
     first.get_by_text("Сгенерировать").dblclick()
     for page in [first, second]:
         expect(page.locator("[data-job]")).to_have_count(3)
@@ -65,7 +122,7 @@ def exercise(browser, restart):
     restart(mobile)
     expect(mobile.get_by_text("Пауза", exact=True)).to_be_enabled(timeout=10000)
     expect(mobile.locator('[data-status="done"]')).to_have_count(3)
-    mobile.locator("textarea").fill("Закат")
+    mobile.locator("#prompt").fill("Закат")
     mobile.get_by_text("Сгенерировать").click()
     mobile.wait_for_selector('progress:not([value="0"])')
     assert mobile.locator("progress").bounding_box()["y"] < 844
@@ -141,6 +198,7 @@ with tempfile.TemporaryDirectory() as root:
                     page.locator(".banner button").click()
 
             exercise(browser, restart)
+            layout(browser)
             browser.close()
     finally:
         for process in reversed(servers):

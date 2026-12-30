@@ -7,6 +7,7 @@ import time
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .engine import PROFILES, Cancelled, Execution, Snapshot, Suspended
+from .profiles import ACCELERATED, RECIPES, native_settings, template, validate
 from .sdcpp import Client, EngineError, png, require
 
 
@@ -78,6 +79,10 @@ class External:
         return cls(client, profiles)
 
     def discover(self, profiles):
+        cancel, _, errors = self.catalog(profiles)
+        return cancel, errors
+
+    def catalog(self, profiles):
         caps = self.client.capabilities()
         try:
             require(caps["generation_model_selection"] is True)
@@ -102,27 +107,34 @@ class External:
                 features.get(flag) is True
                 for flag in ("cancel_queued", "cancel_generating")
             )
-            limits = caps.get("limits", {})
-            require(
-                limits.get("max_generation_pixels", 1024**2) >= 1024**2
-                and all(
-                    limits.get("max_" + side, 1024)
-                    >= 1024
-                    >= limits.get("min_" + side, 0)
-                    for side in ("width", "height")
-                )
-            )
             recipes = {r["id"]: r for r in self.client.recipes()["recipes"]}
             files = {f["id"]: f["category"] for f in self.client.model_files()["files"]}
             errors = {}
-            for name, profile in profiles.items():
+            templates = {}
+            for name in dict.fromkeys([*profiles, *PROFILES]):
+                profile = profiles.get(name)
+                recipe = recipes.get(RECIPES[name])
+                if not recipe or "video_frames" in recipe.get("defaults", {}):
+                    errors[name] = "selection"
+                    continue
+                if profile and profile.recipe != RECIPES[name]:
+                    errors[name] = "selection"
+                    profile = None
+                item = template(
+                    name, PROFILES[name][0], recipe, files, caps, features, profile
+                )
+                templates[name] = item
+                if not profile:
+                    continue
                 problem = check_profile(profile, recipes, files, caps)
-                if profile.lora and features.get("lora") is False:
+                if (name in ACCELERATED and not profile.lora) or (
+                    profile.lora and profile.lora not in item["loras"]
+                ):
                     problem = "missingLora"
                 if problem:
                     errors[name] = problem
-            return cancel, errors
-        except (TypeError, KeyError, AttributeError):
+            return cancel, templates, errors
+        except (TypeError, KeyError, AttributeError, ValueError):
             raise EngineError("incompatible") from None
 
     def snapshot(self, prompt, profile, seed):
@@ -158,9 +170,16 @@ class External:
             lora=request.lora,
             multiplier=request.multiplier,
         )
-        cancel, errors = self.discover({request.profile: profile})
-        if errors:
+        cancel, templates, errors = self.catalog({request.profile: profile})
+        if request.profile in errors:
             raise EngineError(errors[request.profile])
+        if request.settings:
+            validate(
+                templates[request.profile],
+                request.settings,
+                profile.models,
+                request.loras,
+            )
         run.progress(-1, "submitting", cancel)
         if run.cancelled():
             raise Cancelled
@@ -184,6 +203,12 @@ class External:
             if profile.lora
             else [],
         }
+        if request.settings:
+            body.update(native_settings(request.settings))
+            body["lora"] = [
+                {**entry.model_dump(), "is_high_noise": False}
+                for entry in request.loras
+            ]
         deadline = time.time() + self.duration
         job, created = self.client.submit(body)
         run.accepted(job, created, deadline)

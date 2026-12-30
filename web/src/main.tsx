@@ -1,21 +1,20 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useTranslation } from "react-i18next";
 import {
   Layers,
   FlaskConical,
   Server,
-  SlidersHorizontal,
-  Sparkles,
+  Sun,
+  Moon,
   Image as ImageIcon,
   Download,
-  Check,
-  Lightbulb,
+  Maximize2,
+  X,
+  Sparkles,
   LoaderCircle,
-  Globe,
-  Star,
 } from "lucide-react";
-import { Button } from "./components/ui/button";
+import { Generation, type Template } from "./Generation";
 import { Queue, useQueue } from "./Queue";
 import { Art } from "./Art";
 import "./i18n";
@@ -24,48 +23,43 @@ import "./style.css";
 
 type Config = {
   mode: string;
+  templates: Template[];
   available: boolean;
-  profiles: {
-    id: string;
-    name: string;
-    format: string;
-    steps: number | null;
-  }[];
-  problem: string | null;
-  cancel: boolean;
   queueEnabled: boolean;
+  cancel: boolean;
+  problem: string | null;
 };
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch("/api/" + path, {
-    ...init,
-    signal: AbortSignal.timeout(35000),
-  });
-  if (!response.ok) throw Error(String(response.status));
-  return response.json();
-}
+
 function App() {
   const { t, i18n } = useTranslation();
-  const probing = useRef(false);
+  const [dark, setDark] = useState(
+    () => localStorage.getItem("theme") !== "light",
+  );
   const [config, setConfig] = useState<Config>();
   const [offline, setOffline] = useState(false);
-  const [prompt, setPrompt] = useState("");
-  const [profile, setProfile] = useState("qwen");
-  const result = useRef<HTMLElement>(null);
+  const [selected, select] = useState("");
+  const [failed, setFailed] = useState("");
   const queue = useQueue();
-  const { job, busy } = queue;
-  const [count, setCount] = useState(1);
-  const [error, setError] = useState(false);
-  useEffect(() => setError(false), [job?.id]);
+  const { job } = queue;
+  const probing = useRef(false);
+  const result = useRef<HTMLElement>(null);
+  const viewer = useRef<HTMLDialogElement>(null);
+  const profile =
+    config?.templates.find((item) => item.id === selected) ??
+    config?.templates[0];
+  const mode = config?.mode ?? "";
   async function connect() {
     if (probing.current) return;
     probing.current = true;
     try {
-      const current = await api<Config>("config");
+      const response = await fetch("/api/config", {
+        signal: AbortSignal.timeout(35000),
+      });
+      if (!response.ok) throw Error();
+      const current: Config = await response.json();
       setConfig(current);
-      setProfile((prev) =>
-        current.profiles.some((p) => p.id === prev)
-          ? prev
-          : (current.profiles[0]?.id ?? ""),
+      select(
+        (prev) => prev || localStorage.getItem("model." + current.mode) || "",
       );
       setOffline(false);
     } catch {
@@ -79,44 +73,59 @@ function App() {
     const timer = setInterval(connect, 15000);
     return () => clearInterval(timer);
   }, []);
-  const ready =
-    config?.available && !offline && queue.state && !queue.disconnected;
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    localStorage.setItem("theme", dark ? "dark" : "light");
+  }, [dark]);
   function show() {
-    if (window.matchMedia("(max-width: 850px)").matches)
-      result.current?.scrollIntoView({ block: "start" });
+    if (window.matchMedia("(max-width: 850px)").matches) {
+      result.current?.focus({ preventScroll: true });
+      result.current?.scrollIntoView();
+    }
   }
-  function generate() {
-    if (!ready || busy || !prompt.trim()) return;
-    show();
-    void queue.send({ prompt, profile, count });
-  }
+  const disabled =
+    !config?.queueEnabled ||
+    offline ||
+    !queue.state ||
+    queue.disconnected ||
+    queue.busy;
   const src = "/api/jobs/" + job?.id + "/image";
+  const size = job?.size;
+  const done = job?.status === "done" && failed !== job.id;
+  const themeLabel = t(dark ? "light" : "dark");
+  const active = job?.status === "running" || job?.status === "cancelling";
   return (
     <>
       <header>
-        <div className="wrap flex items-center justify-between">
-          <div className="brand flex items-center gap-2.5">
+        <div className="wrap">
+          <h1>
             <span>
-              <Layers size={24} />
+              <Layers />
             </span>
             DiffusionHub
-          </div>
-          <div className="flex items-center gap-3 sm:gap-6">
+          </h1>
+          <div className="actions">
             <span className="connection">
               <i
-                style={{
-                  background: offline ? "#e46565" : config ? "#23b77c" : "#aaa",
-                }}
+                className={
+                  offline || !config || queue.disconnected ? "offline" : ""
+                }
               />
-              <span className="hidden sm:inline">
-                {t(offline ? "offline" : config ? "online" : "loading")}
+              <span>
+                {t(
+                  offline || queue.disconnected
+                    ? "offline"
+                    : config
+                      ? "online"
+                      : "loading",
+                )}
               </span>
             </span>
             <div className="langs">
-              <Globe size={16} />
               {["ru", "en"].map((l) => (
                 <button
                   key={l}
+                  lang={l}
                   aria-pressed={i18n.language === l}
                   onClick={() => i18n.changeLanguage(l)}
                 >
@@ -124,196 +133,161 @@ function App() {
                 </button>
               ))}
             </div>
+            <button
+              className="icon"
+              aria-label={themeLabel}
+              title={themeLabel}
+              onClick={() => setDark(!dark)}
+            >
+              {dark ? <Sun /> : <Moon />}
+            </button>
           </div>
         </div>
       </header>
       <main className="wrap">
         <div role="status" className="banner">
-          {config?.mode === "external" ? (
-            <Server size={21} />
-          ) : (
-            <FlaskConical size={21} />
-          )}
+          {mode === "external" ? <Server /> : <FlaskConical />}
           <div>
-            {config?.mode === "mock" ? (
+            {mode === "mock" ? (
               <>
-                <strong>{t("mock")}</strong> {t("info")}
+                <b>{t("mock")}</b> {t("info")}
               </>
-            ) : config?.mode === "external" ? (
+            ) : mode === "external" ? (
               <>
-                <strong>sd-server</strong> {t("externalInfo")}
-                {config.available && !config.cancel && (
-                  <div>{t("noCancel")}</div>
-                )}
+                <b>sd-server</b> {t("externalInfo")}{" "}
+                {config?.available && !config.cancel && t("noCancel")}
               </>
             ) : config ? (
-              <strong>{t("unavailable", { mode: config.mode })}</strong>
+              t("unavailable", { mode })
             ) : (
               !offline && t("loading")
             )}
-            {config?.problem && (
-              <div className="text-red-800">{t(config.problem)}</div>
+            {config?.problem && !config.available && (
+              <span className="warning"> {t(config.problem)}</span>
             )}
             {offline && (
-              <span>
+              <>
                 {" "}
                 {t("failed")}{" "}
-                <button className="underline" onClick={connect}>
+                <button className="link" onClick={connect}>
                   {t("retry")}
                 </button>
-              </span>
+              </>
             )}
           </div>
         </div>
-        {(queue.error || queue.disconnected) && (
-          <div className="notice" role="alert">
-            {t(queue.disconnected ? "reconnecting" : queue.error)}
+        {queue.disconnected && (
+          <div role="alert" className="warning">
+            {t("reconnecting")}
           </div>
         )}
         <div className="panels">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void generate();
-            }}
-          >
-            <h2>
-              <SlidersHorizontal />
-              {t("settings")}
-            </h2>
-            <div className="flex items-center justify-between mb-2.5 mt-6">
-              <label htmlFor="prompt">{t("prompt")}</label>
-              <button
-                type="button"
-                className="example"
-                disabled={busy}
-                onClick={() => setPrompt(t("example"))}
-              >
-                <Lightbulb size={15} />
-                {t("sample")}
-              </button>
-            </div>
-            <div className="editor">
-              <textarea
-                id="prompt"
-                required
-                disabled={busy}
-                maxLength={2000}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder={t("hint")}
-              />
-              <small>{prompt.length} / 2000</small>
-            </div>
-            {config?.available && (
-              <>
-                <fieldset disabled={busy} className="grid gap-2.5 mt-6">
-                  <legend className="mb-3">{t("profile")}</legend>
-                  {config?.profiles.map((p) => (
-                    <label key={p.id} className="profile">
-                      <Art name={p.id} />
-                      <span>
-                        {p.name}
-                        <small>
-                          {p.format}
-                          {p.steps && " · " + t("stepCount", { n: p.steps })}
-                        </small>
-                      </span>
-                      <input
-                        type="radio"
-                        name="profile"
-                        value={p.id}
-                        checked={profile === p.id}
-                        onChange={() => setProfile(p.id)}
-                      />
-                      <b>
-                        <Check size={13} strokeWidth={3} />
-                      </b>
-                    </label>
-                  ))}
-                </fieldset>
-                <label className="series">
-                  {t("series")}
-                  <select
-                    value={count}
-                    onChange={(e) => setCount(Number(e.target.value))}
-                  >
-                    {Array.from({ length: 16 }, (_, i) => (
-                      <option key={i + 1}>{i + 1}</option>
-                    ))}
-                  </select>
-                </label>
-                <Button
-                  className="generate"
-                  disabled={!ready || busy || !prompt.trim()}
-                >
-                  {busy ? (
-                    <LoaderCircle className="animate-spin" />
-                  ) : (
-                    <Sparkles />
-                  )}
-                  {t(busy ? "working" : "start")}
-                </Button>
-              </>
-            )}
-          </form>
-          <section ref={result}>
-            <div className="flex items-center justify-between mb-5">
-              <h2>
-                <ImageIcon />
-                {t("result")}
-              </h2>
-              <span className="format">1024 × 1024 · PNG</span>
-            </div>
-            <div className="canvas" aria-live="polite">
-              {error ? (
-                <p role="alert">{t("error")}</p>
-              ) : job && job.status !== "done" ? (
-                <div className="w-2/3">
-                  <LoaderCircle
-                    className="animate-spin mx-auto mb-4 text-violet-600"
-                    size={32}
-                  />
-                  <strong>
-                    {t(
-                      job.status === "running" && job.stage
-                        ? "phase_" + job.stage
-                        : "state_" + job.status,
-                    )}{" "}
-                    {job.progress >= 0 && job.progress + "%"}
-                  </strong>
-                  <progress
-                    className="block w-full mt-4"
-                    max={100}
-                    value={job.progress < 0 ? undefined : job.progress}
-                  />
-                </div>
-              ) : job?.status === "done" ? (
-                <img
-                  src={src}
-                  alt={t(job.mode === "mock" ? "alt" : "result")}
-                  onError={() => setError(true)}
-                />
+          {config && profile ? (
+            <Generation
+              key={mode + profile.id}
+              mode={mode}
+              profile={profile}
+              profiles={config.templates}
+              choose={(id) => {
+                queue.clearError();
+                select(id);
+                localStorage.setItem("model." + mode, id);
+              }}
+              refresh={() => {
+                queue.clearError();
+                void connect();
+              }}
+              lastSeed={job?.seed}
+              error={queue.error}
+              disabled={disabled || !config.available}
+              submit={async (payload) => {
+                if (await queue.send(payload)) show();
+              }}
+            />
+          ) : (
+            <div className="card fallback">
+              {config ? (
+                <button className="link" onClick={connect}>
+                  {t("recheck")}
+                </button>
               ) : (
-                <div>
-                  <div className="art">
-                    <div>
-                      <Art name="empty" />
-                    </div>
-                    <Sparkles />
-                    <Star />
-                  </div>
-                  <h3>{t("empty")}</h3>
-                  <p>{t("help")}</p>
-                </div>
+                t("loading")
               )}
             </div>
-            {job?.status === "done" && !error && (
-              <div className="flex items-center justify-between mt-4 text-sm">
-                <strong>
-                  {job.mode === "mock" ? "DEMO · " : ""}Seed {job.seed}
-                </strong>
-                <Button asChild className="bg-violet-600 text-white">
+          )}
+          <section
+            className="display"
+            ref={result}
+            tabIndex={-1}
+            aria-label={t("result")}
+          >
+            <div className="card preview">
+              <div className="heading">
+                <h2>
+                  <ImageIcon />
+                  {t("result")}
+                </h2>
+                <div className="actions">
+                  {job && <small>{size?.join(" × ")} · PNG</small>}
+                  {done && (
+                    <button
+                      className="icon"
+                      title={t("zoom")}
+                      aria-label={t("zoom")}
+                      onClick={() => viewer.current?.showModal()}
+                    >
+                      <Maximize2 />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="canvas" aria-live="polite">
+                {job && failed === job.id ? (
+                  <p role="alert">{t("error")}</p>
+                ) : job && active ? (
+                  <div className="progress">
+                    <LoaderCircle className="animate-spin" />
+                    <strong>
+                      {t(
+                        job.status === "running" && job.stage
+                          ? "phase_" + job.stage
+                          : "state_" + job.status,
+                      )}{" "}
+                      {job.progress >= 0 && job.progress + "%"}
+                    </strong>
+                    <progress
+                      max={100}
+                      value={job.progress < 0 ? undefined : job.progress}
+                    />
+                    <small>
+                      {job.model} · Seed {job.seed}
+                    </small>
+                  </div>
+                ) : job && done ? (
+                  <img
+                    key={job.id}
+                    src={src}
+                    alt={t(job.mode === "mock" ? "alt" : "result")}
+                    onError={() => setFailed(job.id)}
+                  />
+                ) : (
+                  <div>
+                    <div className="art">
+                      <div>
+                        <Art name="empty" />
+                      </div>
+                      <Sparkles />
+                    </div>
+                    <h3>{t("empty")}</h3>
+                    <p>{t("help")}</p>
+                  </div>
+                )}
+              </div>
+              {done && job && (
+                <div className="heading resultbar">
+                  <span>
+                    {job.mode === "mock" ? "DEMO · " : ""}Seed {job.seed}
+                  </span>
                   <a
                     href={src}
                     download={
@@ -321,25 +295,42 @@ function App() {
                       job.seed +
                       ".png"
                     }
+                    className="link"
                   >
                     <Download />
                     {t("save")}
                   </a>
-                </Button>
-              </div>
-            )}
-            <Queue
-              queue={queue}
-              mode={config?.mode}
-              cancel={!!config?.cancel}
-              disabled={
-                !config?.queueEnabled || offline || queue.disconnected || busy
-              }
-              show={show}
-            />
+                </div>
+              )}
+            </div>
+            <div className="card">
+              <Queue
+                queue={queue}
+                mode={mode}
+                cancel={!!config?.cancel}
+                disabled={disabled}
+                show={show}
+              />
+            </div>
           </section>
         </div>
       </main>
+      <dialog
+        ref={viewer}
+        aria-label={t("result")}
+        onClick={(e) => {
+          if (e.target === viewer.current) viewer.current.close();
+        }}
+      >
+        <button
+          className="icon"
+          aria-label={t("close")}
+          onClick={() => viewer.current?.close()}
+        >
+          <X />
+        </button>
+        {done && <div style={{ backgroundImage: "url(" + src + ")" }} />}
+      </dialog>
     </>
   );
 }

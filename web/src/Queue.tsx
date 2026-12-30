@@ -10,7 +10,9 @@ import {
   X,
 } from "lucide-react";
 
+import type { Submission } from "./Generation";
 type Job = {
+  size: [number, number];
   id: string;
   status:
     | "running"
@@ -35,7 +37,7 @@ type Command =
       action: "pause" | "resume" | "cancel" | "retry" | "up" | "down";
       id?: string;
     }
-  | { prompt: string; profile: string; count: number };
+  | Submission;
 
 export function useQueue() {
   const [state, setState] = useState<State>();
@@ -97,11 +99,16 @@ export function useQueue() {
             "Idempotency-Key": key,
           },
           body,
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(38000),
         },
       );
       if (response.ok || response.status < 500) sessionStorage.removeItem(slot);
       if (!response.ok) {
+        if (response.status === 422) {
+          const { detail } = await response.json();
+          setError(typeof detail === "string" ? detail : "checkForm");
+          return false;
+        }
         setError(
           response.status === 507
             ? "space"
@@ -112,6 +119,7 @@ export function useQueue() {
         return;
       }
       if (!("action" in command) || command.action === "retry") select("");
+      return true;
     } catch {
       setError("commandError");
     } finally {
@@ -130,7 +138,17 @@ export function useQueue() {
     jobs.find((j) => j.id === selected) ??
     active ??
     jobs.find((j) => j.status === "done");
-  return { state, send, job, active, select, busy, error, disconnected };
+  return {
+    state,
+    send,
+    job,
+    active,
+    select,
+    busy,
+    error,
+    disconnected,
+    clearError: () => setError(""),
+  };
 }
 
 export function Queue({
