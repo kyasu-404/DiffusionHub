@@ -1,7 +1,9 @@
 import random
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from io import BytesIO
+from threading import Event
 from typing import Protocol
 
 from PIL import Image, ImageDraw, ImageFont
@@ -29,7 +31,11 @@ class Snapshot(BaseModel):
     lora: str | None
     steps: int | None
     size: tuple[int, int] = (1024, 1024)
-    palette: tuple[str, str]
+    palette: tuple[str, str] | None = None
+    recipe: str | None = None
+    components: tuple[tuple[str, str], ...] = ()
+    multiplier: float = 1.0
+    target: str | None = None
     profile: str
     prompt: str
     seed: int
@@ -57,19 +63,37 @@ class Cancelled(Exception):
 Progress = Callable[[int], None]
 
 
-class Engine(Protocol):
-    def recover(self, engine_id: str) -> bytes | None: ...
+class Suspended(Exception):
+    """Leave the active job intact for a subsequent process."""
 
-    def generate(
-        self,
-        engine_id: str,
-        request: Snapshot,
-        progress: Progress,
-        cancelled: Callable[[], bool],
-    ) -> bytes: ...
+
+@dataclass
+class Execution:
+    request: Snapshot
+    recovering: bool
+    engine_id: str | None
+    created: int | None
+    deadline: float | None
+    stop: Event
+    cancelled: Callable[[], bool]
+    progress: Callable[..., None]
+    accepted: Callable[[str, int, float], None]
+
+
+class Engine(Protocol):
+    mode: str
+
+    def execute(self, run: Execution) -> bytes | None: ...
 
 
 class Mock:
+    mode = "mock"
+
+    def execute(self, run: Execution):
+        if run.recovering:
+            return self.recover(run.engine_id) if run.engine_id else None
+        return self.generate(run.engine_id, run.request, run.progress, run.cancelled)
+
     def recover(self, engine_id: str) -> None:
         return None
 

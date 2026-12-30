@@ -24,7 +24,10 @@ type Job = {
   progress: number;
   model: string;
   prompt: string;
-  error: "space" | "engine" | null;
+  error: string | null;
+  stage: string | null;
+  can_cancel: number;
+  mode: string;
 };
 type State = { paused: boolean; jobs: Job[] };
 type Command =
@@ -133,10 +136,14 @@ export function useQueue() {
 export function Queue({
   queue,
   disabled,
+  mode,
+  cancel,
   show,
 }: {
   queue: ReturnType<typeof useQueue>;
   disabled: boolean;
+  mode?: string;
+  cancel: boolean;
   show: () => void;
 }) {
   const { t } = useTranslation();
@@ -214,11 +221,16 @@ export function Queue({
               >
                 <strong className="block truncate">{j.prompt}</strong>
                 <small>
+                  {j.mode === "mock" ? "DEMO · " : ""}
                   {j.model} · Seed {j.seed}
                 </small>
                 <span>
-                  {t("state_" + j.status)}
-                  {running && " " + j.progress + "%"}
+                  {t(
+                    running && j.stage
+                      ? "phase_" + j.stage
+                      : "state_" + j.status,
+                  )}
+                  {running && j.progress >= 0 && " " + j.progress + "%"}
                   {j.error && " · " + t(j.error)}
                 </span>
               </button>
@@ -230,8 +242,10 @@ export function Queue({
                   </>
                 )}
                 {queued || running
-                  ? control("cancel", <X />)
-                  : j.status !== "cancelling" &&
+                  ? (queued || (cancel && !!j.can_cancel)) &&
+                    control("cancel", <X />)
+                  : j.mode === mode &&
+                    j.status !== "cancelling" &&
                     control("retry", <RotateCcw />)}
               </div>
             </li>

@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from PIL import Image
 
-from .engine import Cancelled, Engine, Snapshot
+from .engine import Cancelled, Engine, Execution, Snapshot, Suspended
+from .sdcpp import EngineError
 from .store import Store, finish
 
 log = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ class Worker:
                     """UPDATE jobs SET status='running',engine_id=?
                     WHERE id=(SELECT id FROM jobs WHERE status='queued' ORDER BY position LIMIT 1)
                     RETURNING *""",
-                    (uuid4().hex,),
+                    (uuid4().hex if self.engine.mode == "mock" else None,),
                 ).fetchone()
                 if not row:
                     return False
@@ -85,24 +86,41 @@ class Worker:
         path = self.store.image(job)
         error = None
         try:
-            if recovering:
-                status = self.recover(row, path)
-            else:
-                png = self.engine.generate(
-                    row["engine_id"],
-                    Snapshot.model_validate_json(row["snapshot"]),
-                    lambda value: self.progress(job, value),
-                    lambda: self.cancelled(job),
-                )
-                save(path, png)
+            request = Snapshot.model_validate_json(row["snapshot"])
+            if request.mode != self.engine.mode:
+                raise EngineError("wrongMode", uncertain=True)
+            if recovering and self.recover_file(path):
                 status = "done"
+            else:
+                run = Execution(
+                    request,
+                    recovering,
+                    row["engine_id"],
+                    row["remote_created"],
+                    row["deadline"],
+                    self.stop,
+                    lambda: self.cancelled(job),
+                    lambda *args: self.progress(job, *args),
+                    lambda *args: self.accepted(job, *args),
+                )
+                png = self.engine.execute(run)
+                if png is None:
+                    status = "review"
+                else:
+                    save(path, png)
+                    status = "done"
+        except Suspended:
+            return False
+        except EngineError as exc:
+            status = "review" if exc.uncertain else "failed"
+            error = exc.code
         except Cancelled:
             status = "cancelled"
         except sqlite3.Error:
             raise
         except Exception as exc:
             log.exception("Job %s failed", job)
-            if path.exists() or recovering:
+            if path.exists() or recovering or self.engine.mode == "external":
                 status = "review"
             else:
                 status = "failed"
@@ -113,28 +131,32 @@ class Worker:
             )
         # This transaction may fail after rename. The next step checks disk first.
         with self.store.connect(write=True) as db:
+            if status == "review" and self.engine.mode == "external":
+                db.execute("UPDATE queue SET paused=1")
             finish(db, job, status, error)
         return True
 
-    def recover(self, row, path):
+    def recover_file(self, path):
         if path.exists():
             verify(path)
-            return "done"
+            return True
         temp = path.with_suffix(".tmp")
         if temp.exists():
             try:
                 publish(path)
-                return "done"
+                return True
             except (OSError, ValueError, SyntaxError):
                 if path.exists():
                     raise
                 temp.unlink(missing_ok=True)
-        if row["engine_id"]:
-            png = self.engine.recover(row["engine_id"])
-            if png is not None:
-                save(path, png)
-                return "done"
-        return "review"
+        return False
+
+    def accepted(self, job, remote, created, deadline):
+        with self.store.connect(write=True) as db:
+            db.execute(
+                "UPDATE jobs SET engine_id=?,remote_created=?,deadline=? WHERE id=?",
+                (remote, created, deadline, job),
+            )
 
     def cancelled(self, job):
         with self.store.connect() as db:
@@ -143,6 +165,10 @@ class Worker:
                 == "cancelling"
             )
 
-    def progress(self, job, value):
+    def progress(self, job, value, stage=None, can_cancel=None):
         with self.store.connect(write=True) as db:
-            db.execute("UPDATE jobs SET progress=? WHERE id=?", (value, job))
+            db.execute(
+                """UPDATE jobs SET progress=?,stage=?,can_cancel=coalesce(?,can_cancel)
+                WHERE id=? AND (progress!=? OR stage IS NOT ? OR can_cancel!=coalesce(?,can_cancel))""",
+                (value, stage, can_cancel, job, value, stage, can_cancel),
+            )

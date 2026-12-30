@@ -22,6 +22,7 @@ PARAMS = {"profile": "qwen", "prompt": "Звёзды"}
 
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
+    monkeypatch.delenv("DIFFUSIONHUB_URL", raising=False)
     monkeypatch.setattr(main, "DATABASE", tmp_path / "hub.sqlite3")
     monkeypatch.setattr(main, "MODE", "mock")
 

@@ -59,10 +59,14 @@ class Store:
 def public(row, compact=False):
     data = dict(row)
     params = json.loads(data.pop("snapshot"))
+    params.pop("target", None)
     if compact:
         return {
-            **{k: data[k] for k in ("id", "status", "progress", "error")},
-            **{k: params[k] for k in ("model", "prompt", "seed")},
+            **{
+                k: data[k]
+                for k in ("id", "status", "progress", "error", "stage", "can_cancel")
+            },
+            **{k: params[k] for k in ("model", "prompt", "seed", "mode")},
         }
     return {
         **data,

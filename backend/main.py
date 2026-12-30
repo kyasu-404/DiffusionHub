@@ -14,6 +14,8 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from .engine import PROFILES, Engine, Mock, Request, snapshot
+from .external import External
+from .sdcpp import EngineError
 from .store import Store, enqueue, finish, public
 from .worker import Worker
 
@@ -37,8 +39,24 @@ async def startup(app: FastAPI):
         store.migrate()
         app.state.store = store
         worker = None
-        if MODE in ENGINES:
-            worker = Worker(store, ENGINES[MODE])
+        engine = ENGINES.get(MODE)
+        app.state.problem = None
+        if MODE == "external":
+            try:
+                engine = External.from_env()
+            except (KeyError, ValueError):
+                app.state.problem = "settingsMissing"
+        with store.connect() as db:
+            if db.execute(
+                """SELECT 1 FROM jobs WHERE status IN ('queued','running','cancelling')
+                AND json_extract(snapshot,'$.mode')!=? LIMIT 1""",
+                (MODE,),
+            ).fetchone():
+                engine = None
+                app.state.problem = "wrongMode"
+        app.state.engine = engine
+        if engine is not None:
+            worker = Worker(store, engine)
             worker.thread.start()
         try:
             yield
@@ -53,22 +71,59 @@ app = FastAPI(lifespan=startup, docs_url=None, redoc_url=None)
 
 @app.get("/api/config")
 def config():
-    return {
-        "mode": MODE,
-        "available": MODE in ENGINES,
-        "profiles": [
-            {"id": key, "name": value[0], "format": value[1]}
-            for key, value in PROFILES.items()
-        ],
+    engine = app.state.engine
+    response = {
+        "mode": MODE if MODE in ("mock", "external", "managed") else "unknown",
+        "available": False,
+        "profiles": [],
+        "problem": app.state.problem,
+        "cancel": False,
+        "queueEnabled": engine is not None,
     }
+    if not engine:
+        return response
+    profiles = PROFILES
+    cancel = True
+    if isinstance(engine, External):
+        try:
+            cancel, errors = engine.discover(engine.profiles)
+        except EngineError as exc:
+            response["problem"] = exc.code
+            return response
+        profiles = [name for name in engine.profiles if name not in errors]
+        if errors:
+            response["problem"] = next(iter(errors.values()))
+        elif not profiles:
+            response["problem"] = "settingsMissing"
+    response.update(
+        available=bool(profiles),
+        cancel=cancel,
+        profiles=[
+            {
+                "id": name,
+                "name": PROFILES[name][0],
+                "format": PROFILES[name][1]
+                if MODE == "mock"
+                else engine.profiles[name].recipe,
+                "steps": (4 if name == "qwen" else None)
+                if MODE == "mock"
+                else engine.profiles[name].steps,
+            }
+            for name in profiles
+        ],
+    )
+    return response
 
 
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
 
 
 def command(key, payload, apply):
-    if MODE not in ENGINES:
-        raise HTTPException(503, f"Engine unavailable: {MODE}")
+    if not app.state.engine:
+        raise HTTPException(
+            503,
+            f"Engine unavailable: {MODE if MODE in ('mock', 'external', 'managed') else 'invalid'}",
+        )
     with app.state.store.connect(write=True) as db:
         previous = db.execute(
             "SELECT payload,response FROM commands WHERE key=?", (key,)
@@ -93,13 +148,19 @@ async def unavailable(request, exc):
 
 @app.post("/api/jobs", status_code=202)
 def create(request: Request, key: Key):
-    if request.profile not in PROFILES:
+    engine = app.state.engine
+    if (
+        request.profile not in PROFILES
+        or isinstance(engine, External)
+        and request.profile not in engine.profiles
+    ):
         raise HTTPException(422, "Unknown profile")
 
     def submit(db):
+        make_snapshot = engine.snapshot if isinstance(engine, External) else snapshot
         seeds = random.SystemRandom().sample(range(2**32), request.count)
         return enqueue(
-            db, [snapshot(request.prompt, request.profile, seed) for seed in seeds]
+            db, [make_snapshot(request.prompt, request.profile, seed) for seed in seeds]
         )
 
     return command(key, request.model_dump_json(), submit)
@@ -130,8 +191,12 @@ def change(request: Action, key: Key):
         row = lookup(db, job)
         state = row["status"]
         if action == "retry" and state in ("done", "failed", "cancelled", "review"):
+            if json.loads(row["snapshot"])["mode"] != MODE:
+                raise HTTPException(409, "wrongMode")
             return enqueue(db, [row["snapshot"]])
         if action == "cancel" and state in ("queued", "running", "cancelling"):
+            if state == "running" and not row["can_cancel"]:
+                raise HTTPException(409, "cancelUnsupported")
             if state == "queued":
                 finish(db, job, "cancelled")
             else:

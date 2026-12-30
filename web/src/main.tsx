@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import {
   Layers,
   FlaskConical,
+  Server,
   SlidersHorizontal,
   Sparkles,
   Image as ImageIcon,
@@ -24,18 +25,27 @@ import "./style.css";
 type Config = {
   mode: string;
   available: boolean;
-  profiles: { id: string; name: string; format: string }[];
+  profiles: {
+    id: string;
+    name: string;
+    format: string;
+    steps: number | null;
+  }[];
+  problem: string | null;
+  cancel: boolean;
+  queueEnabled: boolean;
 };
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch("/api/" + path, {
     ...init,
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(35000),
   });
   if (!response.ok) throw Error(String(response.status));
   return response.json();
 }
 function App() {
   const { t, i18n } = useTranslation();
+  const probing = useRef(false);
   const [config, setConfig] = useState<Config>();
   const [offline, setOffline] = useState(false);
   const [prompt, setPrompt] = useState("");
@@ -47,11 +57,21 @@ function App() {
   const [error, setError] = useState(false);
   useEffect(() => setError(false), [job?.id]);
   async function connect() {
+    if (probing.current) return;
+    probing.current = true;
     try {
-      setConfig(await api<Config>("config"));
+      const current = await api<Config>("config");
+      setConfig(current);
+      setProfile((prev) =>
+        current.profiles.some((p) => p.id === prev)
+          ? prev
+          : (current.profiles[0]?.id ?? ""),
+      );
       setOffline(false);
     } catch {
       setOffline(true);
+    } finally {
+      probing.current = false;
     }
   }
   useEffect(() => {
@@ -109,16 +129,30 @@ function App() {
       </header>
       <main className="wrap">
         <div role="status" className="banner">
-          <FlaskConical size={21} />
+          {config?.mode === "external" ? (
+            <Server size={21} />
+          ) : (
+            <FlaskConical size={21} />
+          )}
           <div>
             {config?.mode === "mock" ? (
               <>
                 <strong>{t("mock")}</strong> {t("info")}
               </>
+            ) : config?.mode === "external" ? (
+              <>
+                <strong>sd-server</strong> {t("externalInfo")}
+                {config.available && !config.cancel && (
+                  <div>{t("noCancel")}</div>
+                )}
+              </>
             ) : config ? (
               <strong>{t("unavailable", { mode: config.mode })}</strong>
             ) : (
               !offline && t("loading")
+            )}
+            {config?.problem && (
+              <div className="text-red-800">{t(config.problem)}</div>
             )}
             {offline && (
               <span>
@@ -171,49 +205,57 @@ function App() {
               />
               <small>{prompt.length} / 2000</small>
             </div>
-            <fieldset disabled={busy} className="grid gap-2.5 mt-6">
-              <legend className="mb-3">{t("profile")}</legend>
-              {config?.profiles.map((p) => (
-                <label key={p.id} className="profile">
-                  <Art name={p.id} />
-                  <span>
-                    {p.name}
-                    <small>
-                      {p.format}
-                      {p.id === "qwen" && " · " + t("steps")}
-                    </small>
-                  </span>
-                  <input
-                    type="radio"
-                    name="profile"
-                    value={p.id}
-                    checked={profile === p.id}
-                    onChange={() => setProfile(p.id)}
-                  />
-                  <b>
-                    <Check size={13} strokeWidth={3} />
-                  </b>
+            {config?.available && (
+              <>
+                <fieldset disabled={busy} className="grid gap-2.5 mt-6">
+                  <legend className="mb-3">{t("profile")}</legend>
+                  {config?.profiles.map((p) => (
+                    <label key={p.id} className="profile">
+                      <Art name={p.id} />
+                      <span>
+                        {p.name}
+                        <small>
+                          {p.format}
+                          {p.steps && " · " + t("stepCount", { n: p.steps })}
+                        </small>
+                      </span>
+                      <input
+                        type="radio"
+                        name="profile"
+                        value={p.id}
+                        checked={profile === p.id}
+                        onChange={() => setProfile(p.id)}
+                      />
+                      <b>
+                        <Check size={13} strokeWidth={3} />
+                      </b>
+                    </label>
+                  ))}
+                </fieldset>
+                <label className="series">
+                  {t("series")}
+                  <select
+                    value={count}
+                    onChange={(e) => setCount(Number(e.target.value))}
+                  >
+                    {Array.from({ length: 16 }, (_, i) => (
+                      <option key={i + 1}>{i + 1}</option>
+                    ))}
+                  </select>
                 </label>
-              ))}
-            </fieldset>
-            <label className="series">
-              {t("series")}
-              <select
-                value={count}
-                onChange={(e) => setCount(Number(e.target.value))}
-              >
-                {Array.from({ length: 16 }, (_, i) => (
-                  <option key={i + 1}>{i + 1}</option>
-                ))}
-              </select>
-            </label>
-            <Button
-              className="generate"
-              disabled={!ready || busy || !prompt.trim()}
-            >
-              {busy ? <LoaderCircle className="animate-spin" /> : <Sparkles />}
-              {t(busy ? "working" : "start")}
-            </Button>
+                <Button
+                  className="generate"
+                  disabled={!ready || busy || !prompt.trim()}
+                >
+                  {busy ? (
+                    <LoaderCircle className="animate-spin" />
+                  ) : (
+                    <Sparkles />
+                  )}
+                  {t(busy ? "working" : "start")}
+                </Button>
+              </>
+            )}
           </form>
           <section ref={result}>
             <div className="flex items-center justify-between mb-5">
@@ -233,16 +275,25 @@ function App() {
                     size={32}
                   />
                   <strong>
-                    {t("state_" + job.status)} {job?.progress ?? 0}%
+                    {t(
+                      job.status === "running" && job.stage
+                        ? "phase_" + job.stage
+                        : "state_" + job.status,
+                    )}{" "}
+                    {job.progress >= 0 && job.progress + "%"}
                   </strong>
                   <progress
                     className="block w-full mt-4"
                     max={100}
-                    value={job?.progress ?? 0}
+                    value={job.progress < 0 ? undefined : job.progress}
                   />
                 </div>
               ) : job?.status === "done" ? (
-                <img src={src} alt={t("alt")} onError={() => setError(true)} />
+                <img
+                  src={src}
+                  alt={t(job.mode === "mock" ? "alt" : "result")}
+                  onError={() => setError(true)}
+                />
               ) : (
                 <div>
                   <div className="art">
@@ -259,16 +310,33 @@ function App() {
             </div>
             {job?.status === "done" && !error && (
               <div className="flex items-center justify-between mt-4 text-sm">
-                <strong>Seed {job.seed}</strong>
+                <strong>
+                  {job.mode === "mock" ? "DEMO · " : ""}Seed {job.seed}
+                </strong>
                 <Button asChild className="bg-violet-600 text-white">
-                  <a href={src} download={"demo-" + job.seed + ".png"}>
+                  <a
+                    href={src}
+                    download={
+                      (job.mode === "mock" ? "demo-" : "image-") +
+                      job.seed +
+                      ".png"
+                    }
+                  >
                     <Download />
                     {t("save")}
                   </a>
                 </Button>
               </div>
             )}
-            <Queue queue={queue} disabled={!ready || busy} show={show} />
+            <Queue
+              queue={queue}
+              mode={config?.mode}
+              cancel={!!config?.cancel}
+              disabled={
+                !config?.queueEnabled || offline || queue.disconnected || busy
+              }
+              show={show}
+            />
           </section>
         </div>
       </main>
