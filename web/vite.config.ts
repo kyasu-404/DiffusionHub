@@ -6,6 +6,8 @@ export default defineConfig({
   server: {
     host: "127.0.0.1",
     strictPort: true,
-    proxy: { "/api": "http://127.0.0.1:8000" },
+    proxy: {
+      "/api": process.env.DIFFUSIONHUB_TEST_API ?? "http://127.0.0.1:8000",
+    },
   },
 });

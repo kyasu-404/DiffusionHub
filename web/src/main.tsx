@@ -15,6 +15,7 @@ import {
   Star,
 } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { Queue, useQueue } from "./Queue";
 import { Art } from "./Art";
 import "./i18n";
 import "@fontsource-variable/manrope";
@@ -24,12 +25,6 @@ type Config = {
   mode: string;
   available: boolean;
   profiles: { id: string; name: string; format: string }[];
-};
-type Job = {
-  id: string;
-  status: "running" | "done" | "failed";
-  progress: number;
-  seed: number;
 };
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch("/api/" + path, {
@@ -46,9 +41,11 @@ function App() {
   const [prompt, setPrompt] = useState("");
   const [profile, setProfile] = useState("qwen");
   const result = useRef<HTMLElement>(null);
-  const [busy, setBusy] = useState(false);
-  const [job, setJob] = useState<Job>();
+  const queue = useQueue();
+  const { job, busy } = queue;
+  const [count, setCount] = useState(1);
   const [error, setError] = useState(false);
+  useEffect(() => setError(false), [job?.id]);
   async function connect() {
     try {
       setConfig(await api<Config>("config"));
@@ -62,34 +59,16 @@ function App() {
     const timer = setInterval(connect, 15000);
     return () => clearInterval(timer);
   }, []);
-  const ready = config?.available && !offline;
-  async function generate() {
-    if (!ready || busy || !prompt.trim()) return;
-    setBusy(true);
-    if (window.matchMedia("(max-width: 850px)").matches) {
+  const ready =
+    config?.available && !offline && queue.state && !queue.disconnected;
+  function show() {
+    if (window.matchMedia("(max-width: 850px)").matches)
       result.current?.scrollIntoView({ block: "start" });
-    }
-    setError(false);
-    setJob(undefined);
-    try {
-      const { id } = await api<{ id: string }>("jobs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile, prompt }),
-      });
-      while (true) {
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        const current = await api<Job>("jobs/" + id);
-        setJob(current);
-        if (current.status === "failed") throw Error();
-        if (current.status === "done") break;
-      }
-    } catch {
-      setError(true);
-      void connect();
-    } finally {
-      setBusy(false);
-    }
+  }
+  function generate() {
+    if (!ready || busy || !prompt.trim()) return;
+    show();
+    void queue.send({ prompt, profile, count });
   }
   const src = "/api/jobs/" + job?.id + "/image";
   return (
@@ -152,6 +131,11 @@ function App() {
             )}
           </div>
         </div>
+        {(queue.error || queue.disconnected) && (
+          <div className="notice" role="alert">
+            {t(queue.disconnected ? "reconnecting" : queue.error)}
+          </div>
+        )}
         <div className="panels">
           <form
             onSubmit={(e) => {
@@ -212,6 +196,17 @@ function App() {
                 </label>
               ))}
             </fieldset>
+            <label className="series">
+              {t("series")}
+              <select
+                value={count}
+                onChange={(e) => setCount(Number(e.target.value))}
+              >
+                {Array.from({ length: 16 }, (_, i) => (
+                  <option key={i + 1}>{i + 1}</option>
+                ))}
+              </select>
+            </label>
             <Button
               className="generate"
               disabled={!ready || busy || !prompt.trim()}
@@ -231,14 +226,14 @@ function App() {
             <div className="canvas" aria-live="polite">
               {error ? (
                 <p role="alert">{t("error")}</p>
-              ) : busy ? (
+              ) : job && job.status !== "done" ? (
                 <div className="w-2/3">
                   <LoaderCircle
                     className="animate-spin mx-auto mb-4 text-violet-600"
                     size={32}
                   />
                   <strong>
-                    {t("working")} {job?.progress ?? 0}%
+                    {t("state_" + job.status)} {job?.progress ?? 0}%
                   </strong>
                   <progress
                     className="block w-full mt-4"
@@ -273,6 +268,7 @@ function App() {
                 </Button>
               </div>
             )}
+            <Queue queue={queue} disabled={!ready || busy} show={show} />
           </section>
         </div>
       </main>

@@ -1,0 +1,94 @@
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from .engine import snapshot
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = path
+        self.images = path.parent / (path.stem + "-images")
+
+    @contextmanager
+    def connect(self, write=False):
+        db = sqlite3.connect(self.path)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+        finally:
+            db.close()
+
+    def migrate(self):
+        self.images.mkdir(exist_ok=True)
+        with self.connect() as db:
+            db.create_function("legacy_snapshot", 3, snapshot)
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            for file in sorted(Path(__file__).with_name("migrations").glob("*.sql")):
+                number = int(file.stem)
+                if number > version:
+                    db.executescript(
+                        f"BEGIN;\n{file.read_text()}\nPRAGMA user_version={number}; COMMIT;"
+                    )
+
+    def state(self, last=None, *, compact=False):
+        with self.connect() as db:
+            paused, revision = db.execute(
+                "SELECT paused,revision FROM queue"
+            ).fetchone()
+            if revision == last:
+                return None
+            rows = db.execute("""SELECT * FROM jobs ORDER BY
+                CASE WHEN status IN ('running','cancelling') THEN 0
+                     WHEN status='queued' THEN 1 ELSE 2 END,
+                CASE WHEN status='queued' THEN position END,finished_at DESC""")
+            return {
+                "paused": bool(paused),
+                "revision": revision,
+                "jobs": [public(row, compact) for row in rows],
+            }
+
+    def image(self, job):
+        return self.images / (job + ".png")
+
+
+def public(row, compact=False):
+    data = dict(row)
+    params = json.loads(data.pop("snapshot"))
+    if compact:
+        return {
+            **{k: data[k] for k in ("id", "status", "progress", "error")},
+            **{k: params[k] for k in ("model", "prompt", "seed")},
+        }
+    return {
+        **data,
+        "snapshot": params,
+        **{k: params[k] for k in ("profile", "prompt", "seed")},
+    }
+
+
+def enqueue(db, snapshots):
+    position = db.execute("SELECT coalesce(max(position),0) FROM jobs").fetchone()[0]
+    ids = []
+    for item in snapshots:
+        position += 1
+        job = uuid4().hex
+        db.execute(
+            "INSERT INTO jobs(id,snapshot,status,position) VALUES(?,?,'queued',?)",
+            (job, item, position),
+        )
+        ids.append(job)
+    return {"id": ids[0], "ids": ids}
+
+
+def finish(db, job, status, error=None):
+    db.execute(
+        """UPDATE jobs SET status=?,error=?,
+        progress=CASE WHEN ?='done' THEN 100 ELSE progress END,
+        finished_at=(SELECT revision+1 FROM queue) WHERE id=?""",
+        (status, error, status, job),
+    )

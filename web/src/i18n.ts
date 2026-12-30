@@ -1,6 +1,29 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 const ru = {
+  series: "Изображений в серии",
+  queue: "Очередь",
+  pause: "Пауза",
+  resume: "Продолжить",
+  pausing: "Пауза после текущего задания",
+  paused: "Очередь на паузе",
+  emptyQueue: "Заданий пока нет",
+  up: "Выше",
+  down: "Ниже",
+  cancel: "Отменить",
+  state_queued: "В очереди",
+  state_running: "Генерация",
+  state_cancelling: "Отмена запрошена",
+  state_cancelled: "Отменено",
+  state_done: "Готово",
+  state_failed: "Ошибка",
+  state_review: "Требует проверки",
+  space: "Нет места на диске",
+  engine: "Сбой движка",
+  conflict: "Состояние задания изменилось",
+  commandError: "Не удалось подтвердить команду. Повторите попытку.",
+  reconnecting: "Восстанавливаем соединение с очередью…",
+  confirmReview: "Результат неизвестен. Создать новое задание с тем же seed?",
   online: "Сервер доступен",
   offline: "Нет связи",
   loading: "Подключение…",
@@ -27,6 +50,29 @@ const ru = {
   alt: "Тестовый пейзаж DEMO",
 };
 const en: Record<keyof typeof ru, string> = {
+  series: "Images per batch",
+  queue: "Queue",
+  pause: "Pause",
+  resume: "Resume",
+  pausing: "Pausing after the current job",
+  paused: "Queue paused",
+  emptyQueue: "No jobs yet",
+  up: "Move up",
+  down: "Move down",
+  cancel: "Cancel",
+  state_queued: "Queued",
+  state_running: "Generating",
+  state_cancelling: "Cancellation requested",
+  state_cancelled: "Cancelled",
+  state_done: "Done",
+  state_failed: "Failed",
+  state_review: "Needs review",
+  space: "Disk full",
+  engine: "Engine failure",
+  conflict: "Job state changed",
+  commandError: "Command not confirmed. Try again.",
+  reconnecting: "Reconnecting to the queue…",
+  confirmReview: "Unknown result. Create a new job with the same seed?",
   online: "Server online",
   offline: "Offline",
   loading: "Connecting…",
@@ -55,11 +101,9 @@ i18n.on("languageChanged", (lng) => {
   document.documentElement.lang = lng;
   localStorage.setItem("language", lng);
 });
-void i18n
-  .use(initReactI18next)
-  .init({
-    resources: { ru: { translation: ru }, en: { translation: en } },
-    lng: localStorage.getItem("language") || "ru",
-    fallbackLng: "ru",
-    interpolation: { escapeValue: false },
-  });
+void i18n.use(initReactI18next).init({
+  resources: { ru: { translation: ru }, en: { translation: en } },
+  lng: localStorage.getItem("language") || "ru",
+  fallbackLng: "ru",
+  interpolation: { escapeValue: false },
+});

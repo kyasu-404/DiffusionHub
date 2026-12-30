@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 uv sync --locked
 npm --prefix web ci --no-audit --no-fund
-.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --reload --reload-dir backend &
+.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --reload --reload-dir backend --timeout-graceful-shutdown 3 &
 api=$!
 trap 'kill "$api" "${ui:-}" 2>/dev/null || true' EXIT
 web/node_modules/.bin/vite web &

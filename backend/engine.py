@@ -18,28 +18,82 @@ class Request(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     prompt: str = Field(min_length=1, max_length=2000)
     profile: str
+    count: int = Field(default=1, ge=1, le=16, strict=True)
+
+
+class Snapshot(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    mode: str
+    model: str
+    format: str
+    lora: str | None
+    steps: int | None
+    size: tuple[int, int] = (1024, 1024)
+    palette: tuple[str, str]
+    profile: str
+    prompt: str
+    seed: int
+
+
+def snapshot(prompt: str, profile: str, seed: int) -> str:
+    model, fmt, top, bottom = PROFILES[profile]
+    return Snapshot(
+        mode="mock",
+        model=model,
+        format=fmt,
+        lora="demo-4-step" if profile == "qwen" else None,
+        steps=4 if profile == "qwen" else None,
+        palette=(top, bottom),
+        profile=profile,
+        prompt=prompt,
+        seed=seed,
+    ).model_dump_json()
+
+
+class Cancelled(Exception):
+    """The engine has stopped work on this job."""
 
 
 Progress = Callable[[int], None]
 
 
 class Engine(Protocol):
-    def generate(self, request: Request, seed: int, progress: Progress) -> bytes: ...
+    def recover(self, engine_id: str) -> bytes | None: ...
+
+    def generate(
+        self,
+        engine_id: str,
+        request: Snapshot,
+        progress: Progress,
+        cancelled: Callable[[], bool],
+    ) -> bytes: ...
 
 
 class Mock:
-    def generate(self, request: Request, seed: int, progress: Progress) -> bytes:
+    def recover(self, engine_id: str) -> None:
+        return None
+
+    def generate(
+        self,
+        engine_id: str,
+        request: Snapshot,
+        progress: Progress,
+        cancelled: Callable[[], bool],
+    ) -> bytes:
         for i in range(1, 11):
             time.sleep(0.35)
+            if cancelled():
+                raise Cancelled
             progress(i * 9)
-        return landscape(request, seed)
+        return landscape(request)
 
 
-def landscape(request: Request, seed: int) -> bytes:
+def landscape(request: Snapshot) -> bytes:
+    seed = request.seed
     rng = random.Random(f"{seed}/{request.prompt}")
-    _, _, top, bottom = PROFILES[request.profile]
+    top, bottom = request.palette
     start, end = bytes.fromhex(top), bytes.fromhex(bottom)
-    image = Image.new("RGB", (1024, 1024))
+    image = Image.new("RGB", request.size)
     draw = ImageDraw.Draw(image)
     for y in range(1024):
         t = min(y / 660, 1)
