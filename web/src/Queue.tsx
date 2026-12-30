@@ -1,3 +1,4 @@
+import { api, lock } from "./api";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -69,6 +70,7 @@ export function useQueue() {
         setState(JSON.parse(event.data));
         setDisconnected(false);
       };
+      source.addEventListener("revoked", lock);
       source.onerror = reconnect;
     }
     open();
@@ -90,7 +92,7 @@ export function useQueue() {
         sessionStorage.getItem(slot) ??
         crypto.getRandomValues(new Uint32Array(4)).join("-");
       sessionStorage.setItem(slot, key);
-      const response = await fetch(
+      const response = await api(
         "action" in command ? "/api/queue" : "/api/jobs",
         {
           method: "POST",

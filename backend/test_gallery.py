@@ -4,8 +4,9 @@ from io import BytesIO
 from uuid import uuid4
 
 import pytest
-from fastapi.testclient import TestClient
 from PIL import Image, PngImagePlugin
+
+from tests.local import local_client
 
 from . import history, main
 from .engine import Snapshot
@@ -73,7 +74,7 @@ def test_rebuild_files(store):
         "demo": 1,
         "invalid": 1,
     }
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         assert c.get("/api/queue").json()["jobs"] == []
         for text in ["ТЁПЛЫЙ", "город", "adapter", "3", "models/base"]:
             assert c.get("/api/gallery", params={"q": text}).json()["total"] == 1
@@ -90,7 +91,7 @@ def test_rebuild_files(store):
         c.patch(uri, json={"collection": "Другие"})
         c.patch(uri, json={"trash": True})
         assert c.get("/api/gallery").json()["total"] == 0
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         hits = c.get("/api/gallery?trash=true&favorite=true&collection=1").json()
         assert len(hits["items"][0]["collections"]) == 2
         c.patch(uri, json={"trash": False, "remove": 1})
@@ -119,7 +120,7 @@ def test_untrusted_files(store, tmp_path):
     assert history.restore(store)["invalid"] == 1
     with store.connect(write=True) as db:
         history.index(db, record, False)
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         uri = "/api/gallery/" + record.id
         assert c.get(uri + "/png").status_code == 404
         assert c.get(uri + "/thumb").status_code == 404
@@ -174,7 +175,7 @@ def test_restore_command(store, tmp_path):
         env={**os.environ, "DIFFUSIONHUB_DATA": str(tmp_path)},
         check=True,
     )
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         assert c.get("/api/gallery").json()["items"][0]["id"] == external.id
         assert c.get("/api/gallery?mode=mock").json()["total"] == 0
 
@@ -187,7 +188,7 @@ def test_backfill_existing_jobs(store):
         job = enqueue(db, [snapshot("старое", "janku", 42)])["id"]
         finish(db, job, "done")
     Image.new("RGB", (256, 256), "white").save(store.image(job))
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         assert c.get("/api/gallery?mode=mock").json()["items"][0]["seed"] == 42
         assert c.get("/api/gallery").json()["total"] == 0
         assert store.image(job).with_suffix(".json").is_file()

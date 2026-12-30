@@ -138,7 +138,8 @@ def test_gallery(tmp_path, monkeypatch):
             expect(tiles).to_have_count(12)
             with desktop.expect_response("**/api/jobs") as sent:
                 desktop.get_by_text("Повторить с тем же seed").click()
-            job = sent.value.json()["id"]
+            assert sent.value.status == 202
+            job = desktop.locator("[data-job]").first.get_attribute("data-job")
             expect(desktop.locator(".canvas img")).to_be_visible(timeout=9000)
             before = desktop.request.get(url + "/api/jobs/" + job + "/image").body()
             desktop.close()

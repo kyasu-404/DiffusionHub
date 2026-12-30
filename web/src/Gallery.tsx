@@ -1,3 +1,4 @@
+import { api } from "./api";
 import { useEffect, useState, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import PhotoSwipe from "photoswipe";
@@ -97,6 +98,7 @@ function Compare({ pair, close }: { pair: Item[]; close: () => void }) {
 }
 
 export function Gallery({
+  onSelect,
   mode,
   profiles,
   apply,
@@ -104,6 +106,7 @@ export function Gallery({
   error,
 }: {
   mode: string;
+  onSelect: (id?: string) => void;
   profiles: Template[];
   apply: (data: Submission, run: boolean) => Promise<void>;
   busy: boolean;
@@ -149,7 +152,7 @@ export function Gallery({
     if (filters.collection) params.set("collection", filters.collection);
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch(base.slice(0, -1) + "?" + params, {
+        const res = await api(base.slice(0, -1) + "?" + params, {
           signal: controller.signal,
         });
         if (!res.ok) throw Error();
@@ -172,7 +175,7 @@ export function Gallery({
   }, [scope, filters, page, revision, trash]);
   async function edit(item: Item, patch: Record<string, unknown>) {
     try {
-      const res = await fetch(base + item.id, {
+      const res = await api(base + item.id, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
@@ -207,6 +210,7 @@ export function Gallery({
   }
   const items = result?.items ?? [];
   const current = items.find((r) => r.id === selected) ?? items[0];
+  useEffect(() => onSelect(current?.id), [current?.id, onSelect]);
   const groups = result?.collections ?? [];
   function compare(r: Item) {
     const next = pair.some((x) => x.id === r.id)

@@ -10,8 +10,9 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
-from fastapi.testclient import TestClient
 from PIL import Image
+
+from tests.local import local_client
 
 from . import main, worker
 from .engine import Cancelled, Mock, Snapshot, landscape, snapshot
@@ -45,7 +46,7 @@ def wait(client, job, state):
 
 
 def test_generation():
-    with TestClient(main.app) as client:
+    with local_client(main.app) as client:
         for invalid in [{"prompt": " "}, {"profile": "other"}, {"count": 17}]:
             assert post(client, **(PARAMS | invalid)).status_code == 422
         assert client.post("/api/jobs", json=PARAMS).status_code == 422
@@ -58,7 +59,7 @@ def test_generation():
             and row["seed"] >= 0
             and row["prompt"] == PARAMS["prompt"]
         )
-    with TestClient(main.app) as client:
+    with local_client(main.app) as client:
         assert post(client, "once", **PARAMS).json() == response.json()
         result = client.get(f"/api/jobs/{job}/image")
         assert result.headers["content-type"] == "image/png"
@@ -70,7 +71,7 @@ def test_generation():
 @pytest.mark.parametrize("mode", ["external", "managed", "invalid"])
 def test_unavailable(monkeypatch, mode):
     monkeypatch.setattr(main, "MODE", mode)
-    with TestClient(main.app) as client:
+    with local_client(main.app) as client:
         assert not client.get("/api/config").json()["available"]
         response = post(client, **PARAMS)
         assert response.status_code == 503 and mode in response.json()["detail"]
@@ -108,7 +109,7 @@ def rows(client):
 
 
 def test_concurrent_batch_pause_cancel_restart_retry(engine):
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         with ThreadPoolExecutor(4) as pool:
             responses = list(
                 pool.map(
@@ -136,7 +137,7 @@ def test_concurrent_batch_pause_cancel_restart_retry(engine):
         engine.release.set()
         wait(c, a, "cancelled")
         assert c.get(f"/api/jobs/{a}/image").status_code == 404
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         assert c.get("/api/queue").json()["paused"]
         assert [j["id"] for j in rows(c)][:2] == [d, b]
         post(c, action="cancel", id=b)
@@ -174,7 +175,7 @@ def test_failure_does_not_drop_neighbors(engine, monkeypatch, failure):
             return png
 
         monkeypatch.setattr(engine, "generate", fail_once)
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         a, b, d = post(c, **PARAMS, count=3).json()["ids"]
         assert wait(c, a, "failed")["error"] == failure
         wait(c, b, "done")
@@ -198,11 +199,11 @@ def child(code):
 
 
 def test_second_process_rejected(engine):
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         job = post(c, **PARAMS).json()["id"]
         wait(c, job, "running")
         process = child(
-            "from fastapi.testclient import TestClient; from backend.main import app; TestClient(app).__enter__()"
+            "from tests.local import local_client; from backend.main import app; local_client(app).__enter__()"
         )
         assert process.returncode != 0 and b"already running" in process.stderr
         engine.release.set()
@@ -215,7 +216,7 @@ def test_process_crash(engine, crash):
     # Exit the entire process from the worker without cleanup or SQLite finalization.
     code = """
 import os,time
-from fastapi.testclient import TestClient
+from tests.local import local_client
 from backend import main,worker
 from backend.engine import landscape
 def generate(self,engine_id,request,progress,cancelled):
@@ -232,7 +233,7 @@ if crash=='partial':
     worker.publish=interrupted
 if crash=='temp':
     worker.publish=lambda *args:os._exit(42)
-with TestClient(main.app) as c:
+with local_client(main.app) as c:
     c.post('/api/jobs',json={'prompt':'test','profile':'wai','count':3},headers={'Idempotency-Key':'crash'})
     time.sleep(6)
 """
@@ -245,7 +246,7 @@ with TestClient(main.app) as c:
         engine.result = landscape(Snapshot(**first["snapshot"]))
     engine.release.set()
     for _ in range(2):
-        with TestClient(main.app) as c:
+        with local_client(main.app) as c:
             wait(c, third["id"], "done")
             wait(
                 c, first["id"], "review" if crash in ("unknown", "partial") else "done"
@@ -275,7 +276,7 @@ def test_migrate_v1():
             "INSERT INTO jobs(id,prompt,profile,seed,status,progress,png) VALUES(?,'old','wai',12,?,0,?)",
             [("old", "done", png), ("lost", "running", None)],
         )
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         assert c.get("/api/jobs/old/image").content == png
         assert c.get("/api/jobs/lost").json()["status"] == "review"
 
@@ -289,7 +290,7 @@ def test_full_database_rolls_back_whole_batch(monkeypatch):
         db.execute(f"PRAGMA max_page_count={pages}")
         return db
 
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         post(c, action="pause")
         request = {"profile": "wai", "prompt": "z" * 1800, "count": 16}
         with monkeypatch.context() as patch:
@@ -301,7 +302,7 @@ def test_full_database_rolls_back_whole_batch(monkeypatch):
 
 
 def test_fixed_seed_batch_snapshot():
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         post(c, action="pause")
         item = c.get("/api/config").json()["templates"][0]
         data = item["initial"]

@@ -1,0 +1,8 @@
+CREATE TABLE owner(id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL);
+CREATE TABLE sessions(
+    id TEXT PRIMARY KEY, digest TEXT NOT NULL UNIQUE, csrf TEXT NOT NULL,
+    created INTEGER NOT NULL, expires INTEGER NOT NULL, remembered INTEGER NOT NULL,
+    device TEXT NOT NULL
+);
+CREATE TABLE login_attempts(ip TEXT NOT NULL, attempted INTEGER NOT NULL);
+CREATE TABLE job_peaks(job_id TEXT PRIMARY KEY REFERENCES jobs(id), metrics TEXT NOT NULL);

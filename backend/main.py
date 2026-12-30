@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi import Request as HTTPRequest
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from . import gallery, history
+from . import auth, gallery, history, monitor
 from .engine import PROFILES, Engine, Mock, Request, configured_snapshot, snapshot
 from .external import External
 from .profiles import demo_templates, validate
@@ -58,8 +59,11 @@ async def startup(app: FastAPI):
                 engine = None
                 app.state.problem = "wrongMode"
         app.state.engine = engine
+        collector = monitor.Collector(store)
+        app.state.collector = collector
+        collector.thread.start()
         if engine is not None:
-            worker = Worker(store, engine)
+            worker = Worker(store, engine, collector.wake)
             worker.thread.start()
         try:
             yield
@@ -67,12 +71,31 @@ async def startup(app: FastAPI):
             if worker:
                 worker.stop.set()
                 await asyncio.to_thread(worker.thread.join)
+            collector.stop.set()
+            collector.wake.set()
+            await asyncio.to_thread(collector.thread.join)
 
 
-app = FastAPI(lifespan=startup, docs_url=None, redoc_url=None)
+app = FastAPI(lifespan=startup, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+app.add_middleware(auth.Access)
+app.include_router(auth.router)
 app.include_router(gallery.router)
+
+
+@app.get("/api/monitor")
+def metrics(history: bool = False, job: str = "", since: float = 0):
+    samples = app.state.collector.snapshot(history)
+    if since:
+        samples = [sample for sample in samples if sample["at"] > since]
+    if not job:
+        return {"samples": samples, "peaks": {}}
+    with app.state.store.connect() as db:
+        row = db.execute(
+            "SELECT metrics FROM job_peaks WHERE job_id=?", (job,)
+        ).fetchone()
+    return {"samples": samples, "peaks": json.loads(row[0]) if row else {}}
 
 
 @app.get("/api/config")
@@ -279,12 +302,17 @@ def queue():
 
 
 @app.get("/api/events")
-async def events():
+async def events(request: HTTPRequest):
     async def stream():
         last = None
         idle = 0
         while True:
             state = await run_in_threadpool(app.state.store.state, last, compact=True)
+            if (state or idle >= 10) and not await run_in_threadpool(
+                auth.valid, request
+            ):
+                yield "event: revoked\ndata: {}\n\n"
+                return
             if state:
                 last = state["revision"]
                 yield f"id: {last}\ndata: {json.dumps(state, ensure_ascii=False)}\n\n"
@@ -305,7 +333,12 @@ async def events():
 @app.get("/api/jobs/{job}")
 def status(job: str):
     with app.state.store.connect() as db:
-        return public(lookup(db, job))
+        item = public(lookup(db, job))
+        peaks = db.execute(
+            "SELECT metrics FROM job_peaks WHERE job_id=?", (job,)
+        ).fetchone()
+        item["peaks"] = json.loads(peaks[0]) if peaks else {}
+        return item
 
 
 @app.get("/api/jobs/{job}/image")

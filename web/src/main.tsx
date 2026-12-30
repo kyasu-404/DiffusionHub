@@ -1,3 +1,4 @@
+import { api } from "./api";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useTranslation } from "react-i18next";
@@ -32,7 +33,10 @@ type Config = {
   problem: string | null;
 };
 
-function App() {
+import { Gate, Account } from "./Owner";
+import { Monitor } from "./Monitor";
+import "./owner.css";
+function App({ configured }: { configured: boolean }) {
   const { t, i18n } = useTranslation();
   const [dark, setDark] = useState(
     () => localStorage.getItem("theme") !== "light",
@@ -43,6 +47,8 @@ function App() {
   const [failed, setFailed] = useState("");
   const queue = useQueue();
   const { job } = queue;
+  const [galleryJob, setGalleryJob] = useState<string>();
+  const [panel, setPanel] = useState("");
   const [gallery, setGallery] = useState(location.hash === "#gallery");
   useEffect(() => {
     function navigate() {
@@ -63,7 +69,7 @@ function App() {
     if (probing.current) return;
     probing.current = true;
     try {
-      const response = await fetch("/api/config", {
+      const response = await api("/api/config", {
         signal: AbortSignal.timeout(35000),
       });
       if (!response.ok) throw Error();
@@ -107,7 +113,11 @@ function App() {
   const active = job?.status === "running" || job?.status === "cancelling";
   return (
     <>
-      <header>
+      <header
+        onKeyDown={(e) => {
+          if (e.key === "Escape") setPanel("");
+        }}
+      >
         <div className="wrap">
           <h1>
             <span>
@@ -127,22 +137,17 @@ function App() {
                 {t(gallery ? "generation" : "gallery")}
               </span>
             </a>
-            <span className="connection">
-              <i
-                className={
-                  offline || !config || queue.disconnected ? "offline" : ""
-                }
-              />
-              <span>
-                {t(
-                  offline || queue.disconnected
-                    ? "offline"
-                    : config
-                      ? "online"
-                      : "loading",
-                )}
-              </span>
-            </span>
+            <Monitor
+              job={gallery ? galleryJob : job?.id}
+              open={panel === "monitor"}
+              expand={(open) => setPanel(open ? "monitor" : "")}
+              online={!offline && !!config && !queue.disconnected}
+            />
+            <Account
+              configured={configured}
+              open={panel === "account"}
+              toggle={(open) => setPanel(open ? "account" : "")}
+            />
             <div className="langs">
               {["ru", "en"].map((l) => (
                 <button
@@ -166,7 +171,7 @@ function App() {
           </div>
         </div>
       </header>
-      <main className="wrap">
+      <main className="wrap" onPointerDown={() => setPanel("")}>
         <div role="status" className="banner">
           {mode === "external" ? <Server /> : <FlaskConical />}
           <div>
@@ -205,6 +210,7 @@ function App() {
         )}
         {gallery ? (
           <Gallery
+            onSelect={setGalleryJob}
             key={mode}
             mode={mode}
             profiles={config?.templates ?? []}
@@ -387,4 +393,6 @@ function App() {
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <Gate>{(configured) => <App configured={configured} />}</Gate>,
+);

@@ -9,8 +9,9 @@ from threading import Thread
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 from PIL import Image
+
+from tests.local import local_client
 
 from . import main, sdcpp
 from .test_api import post, wait
@@ -164,7 +165,7 @@ def server(tmp_path, monkeypatch):
 
 @pytest.fixture
 def api(server):
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         main.app.state.engine.interval = 0.04
         yield c
 
@@ -190,7 +191,7 @@ def test_discovery_execution_and_reconnect(server, monkeypatch):
         "DIFFUSIONHUB_PROFILES",
         json.dumps({"wai": PROFILE | {"lora": "fast.safetensors", "multiplier": 0.8}}),
     )
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         engine = main.app.state.engine
         engine.interval = 0.04
         assert engine.client.refresh() == {"errors": []}
@@ -233,7 +234,7 @@ def test_discovery_execution_and_reconnect(server, monkeypatch):
                 server.secret not in response.text and server.url not in response.text
             )
     server.phase = "completed"
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         wait(c, job, "done")
         assert post(c, "same", **PARAMS).json()["id"] == job
         assert len(submissions(server)) == 1
@@ -326,12 +327,12 @@ def test_short_timeout_and_path_validation(server):
 
 
 def test_changed_target_cannot_receive_recovered_id(server, monkeypatch):
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         job = post(c, **PARAMS).json()["id"]
         until(lambda: c.get("/api/jobs/" + job).json()["stage"] == "preparing")
     before = len(server.requests)
     monkeypatch.setenv("DIFFUSIONHUB_URL", server.url.replace("127.0.0.1", "localhost"))
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         assert wait(c, job, "review")["error"] == "targetChanged"
         assert len(server.requests) == before
 
@@ -363,7 +364,7 @@ def test_qwen_explicit_selection_on_empty_server(server, monkeypatch):
         "lora": "fast.safetensors",
     }
     monkeypatch.setenv("DIFFUSIONHUB_PROFILES", json.dumps({"qwen": selection}))
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         server.caps["loras"] = []
         assert c.get("/api/config").json()["problem"] == "missingLora"
         server.caps["loras"] = [{"path": "fast.safetensors"}]
@@ -385,7 +386,7 @@ def test_catalog_submission_without_preset(server, monkeypatch):
         disabled_features=["negative_prompt", "clip_skip"], size_multiple=64
     )
     server.caps.update(samplers=["euler"], limits={"max_generation_pixels": 1024**2})
-    with TestClient(main.app) as c:
+    with local_client(main.app) as c:
         config = c.get("/api/config").json()
         item = next(p for p in config["templates"] if p["id"] == "wai")
         assert item["initial"]["components"] == {} and not item["negative"]
@@ -473,3 +474,24 @@ def test_qwen_gguf_and_projector(server, api):
         "models": components,
         "recipe": "qwen-image-21",
     }
+
+
+def test_key_never_returned_or_logged(server, api, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    responses = [api.get("/api/config")]
+    server.phase = "failed"
+    key = post(api, **PARAMS).json()["id"]
+    wait(api, key, "failed")
+    server.errors["capabilities"] = 401
+    for route in [
+        "/api/config",
+        "/api/queue",
+        "/api/jobs/" + key,
+        "/api/gallery",
+        "/api/monitor",
+    ]:
+        responses.append(api.get(route))
+    assert all(server.secret not in r.text for r in responses)
+    assert server.secret not in caplog.text

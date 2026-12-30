@@ -53,7 +53,8 @@ def save(path, png):
 
 
 class Worker:
-    def __init__(self, store: Store, engine: Engine):
+    def __init__(self, store: Store, engine: Engine, monitor_wake=None):
+        self.monitor_wake = monitor_wake
         self.store = store
         self.engine = engine
         self.stop = Event()
@@ -86,6 +87,8 @@ class Worker:
                 ).fetchone()
                 if not row:
                     return False
+        if self.monitor_wake:
+            self.monitor_wake.set()
         job = row["id"]
         path = self.store.image(job)
         started = time.monotonic()
