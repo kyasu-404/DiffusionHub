@@ -1,0 +1,37 @@
+name: Isolated Vulkan builds
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 240
+    env:
+      VK_DRIVER_FILES: /dev/null
+      VK_ICD_FILENAMES: /dev/null
+    steps:
+      - name: Build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3 build-essential cmake ninja-build libvulkan-dev glslc spirv-headers
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify pins and expected patch matrix
+        run: python3 engine/build.py audit "$RUNNER_TEMP/audit"
+      - name: Build clean engines before experimental GGML
+        shell: bash
+        run: |
+          set -eu
+          for variant in current historical vega; do
+            out="$RUNNER_TEMP/$variant"
+            python3 engine/build.py "$variant" "$out" --smoke
+            (cd "$out" && sha256sum -c SHA256SUMS)
+            engine/run.sh "$out/build/bin/sd-cli" --help
+            if [ "$variant" = current ]; then
+              engine/run.sh "$out/build/bin/sd-server" --help
+            else
+              engine/check-conv.sh "$out/src" "$out/build"
+            fi
+          done

@@ -1,0 +1,150 @@
+{
+  "current": {
+    "url": "https://github.com/leejet/stable-diffusion.cpp.git",
+    "commit": "400a53052b71177602590abfb33f8a39829d7d0a",
+    "ls_tree_rz_sha256": "7f7918673df79e223cab40ced6e1497ea36911dcc0fcda96db69339607af8500",
+    "license_sha256": "b53fa08f515cb5a6fff7b9fd8fcd0961a4b80df29d74372d25e1f9171aa042ee",
+    "submodules": {
+      "ggml": {
+        "url": "https://github.com/leejet/ggml.git",
+        "commit": "1b15aef807daf06dd5b1818970f53a1f1855fc73",
+        "ls_tree_rz_sha256": "897c255d426fdcd98ce3d6144b76c3fded6196ae530c0e98c326ff9b354d7dde",
+        "license_sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+      },
+      "examples/server/frontend": {
+        "url": "https://github.com/leejet/sdcpp-webui.git",
+        "commit": "9e1a84d48956296d3e6241ce2ab9a1fe274c40e1"
+      },
+      "thirdparty/libwebp": {
+        "url": "https://github.com/webmproject/libwebp.git",
+        "commit": "0c9546f7efc61eac7f79ae115c3f99c91c21c443"
+      },
+      "thirdparty/libwebm": {
+        "url": "https://github.com/webmproject/libwebm.git",
+        "commit": "5bf12267eea773a32fcf4949de52b0add158a8d5"
+      },
+      "thirdparty/cutlass": {
+        "url": "https://github.com/NVIDIA/cutlass.git",
+        "commit": "ad7b2f5e84fcfa124cb02b91d5bd26d238c0459e"
+      },
+      "thirdparty/opus": {
+        "url": "https://github.com/xiph/opus.git",
+        "commit": "22244de5a79bd1d6d623c32e72bf1954b56235be"
+      }
+    },
+    "shaderc_sources": {
+      "shaderc": {
+        "url": "https://codeload.github.com/google/shaderc/tar.gz/b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc",
+        "sha256": "b0f73c2f50df5f24e78fae6d04f1e95131c65ea3ea13fd8998a317a5d632a51f"
+      },
+      "glslang": {
+        "url": "https://codeload.github.com/KhronosGroup/glslang/tar.gz/e1b562a8bed273a02f30b59b66a5d499793cede5",
+        "sha256": "907174a24713c6202c146f164bf81783f1fbc79c8cb821a30f18f159eb980312"
+      },
+      "spirv-tools": {
+        "url": "https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/ef96ed763b43b59b33b31b362f09a02b729fa1c9",
+        "sha256": "82c62146083fd558735a3171cf97cfc47903ca7d368482e87f94bd44883c0f00"
+      },
+      "spirv-headers": {
+        "url": "https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/04fd3caa1e8267e4d95c806cad901181728e1006",
+        "sha256": "392f4801409aad9c4f1b77745f179952fd6264e4c8bd0fc1bc45dfa6807bf6d0"
+      }
+    }
+  },
+  "historical": {
+    "url": "https://github.com/leejet/stable-diffusion.cpp.git",
+    "commit": "4c870cc60cd466427e4802d35a15b681ba9e4e90",
+    "ls_tree_rz_sha256": "419140120f376fbd5a75fbc911f3ab6a6de26b411e17294a3af84f9a9082315e",
+    "license_sha256": "b53fa08f515cb5a6fff7b9fd8fcd0961a4b80df29d74372d25e1f9171aa042ee",
+    "submodules": {
+      "ggml": {
+        "url": "https://github.com/leejet/ggml.git",
+        "commit": "a5915eb0e47adef21c3f25b889a008925ea838c2",
+        "ls_tree_rz_sha256": "e2f6c28425003ad046253b8eca25cb09d2de65ab560676c48de5275e861388bd",
+        "license_sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
+        "submodules": {}
+      },
+      "examples/server/frontend": {
+        "url": "https://github.com/leejet/sdcpp-webui.git",
+        "commit": "34e5ad6edcaf827b7fe1e9ffa55ee86cd2fc43d2"
+      },
+      "thirdparty/libwebp": {
+        "url": "https://github.com/webmproject/libwebp.git",
+        "commit": "0c9546f7efc61eac7f79ae115c3f99c91c21c443"
+      },
+      "thirdparty/libwebm": {
+        "url": "https://github.com/webmproject/libwebm.git",
+        "commit": "5bf12267eea773a32fcf4949de52b0add158a8d5"
+      }
+    }
+  },
+  "reference": {
+    "url": "https://github.com/ayanoby/vega-igpu-diffusion.git",
+    "commit": "19d8d0f7bc4564591d0fa9df042e3054740c1ed8",
+    "ls_tree_rz_sha256": "3df7ae889fcb8bc88a5aef535a29d884d86c09f3ed9841c9bfffa17753f45714",
+    "license_sha256": "ef648c6cae63ecae5d2d04463d7ee0a153104e1a4e1c12a6c02fa0267f539d1f",
+    "originals": {
+      "ggml-vega.patch": "c452529cf48b0218c18f4e6dc85c01bcabba0803141ec413be54eb0e16c1821d",
+      "sd-cpp.patch": "853a2616cef1e99d7fdfef0128a33c1fe088617cbd855a0d5e31caa8bc0c7707"
+    }
+  },
+  "reviewed": {
+    "conv.patch": "ee6bc6be047ce9ee8a1cefdae123bb1fdb03df3af77cc933f757c13256a1ee17",
+    "fa64.patch": "fe26aae92d42e4f93db6ae678d50bf3e3670166370e365b08ef0a16b706e5b5d",
+    "im2col.patch": "f9026b30aeb5de7b4e93f2c7782e7a3d09ba32adc3241224ef9eaa6c773048f9",
+    "tiles.patch": "b08b7af019efa2a54c38fd6d23c6aae059d6e7853bcc572cf11e3876dcc3c53b"
+  },
+  "build": {
+    "generator": "Ninja",
+    "common": [
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DSD_SERVER_BUILD_FRONTEND=OFF",
+      "-DSD_WEBP=OFF",
+      "-DSD_WEBM=OFF",
+      "-DSD_OPENSSL=OFF",
+      "-DGGML_NATIVE=OFF",
+      "-DGGML_CCACHE=OFF"
+    ],
+    "cpu": [
+      "-DSD_VULKAN=OFF"
+    ],
+    "vulkan": [
+      "-DSD_VULKAN=ON"
+    ],
+    "smoke": [
+      "-DCMAKE_C_FLAGS_RELEASE=-O0 -DNDEBUG",
+      "-DCMAKE_CXX_FLAGS_RELEASE=-O0 -DNDEBUG"
+    ],
+    "targets": {
+      "current": [
+        "sd-cli",
+        "sd-server"
+      ],
+      "historical": [
+        "sd-cli"
+      ]
+    },
+    "jobs": 2
+  },
+  "cloud_smoke": {
+    "compiler": "GCC 14.2.0",
+    "cmake": "4.5.2",
+    "sdk_debs_sha256": {
+      "glslc_2025.2-1_amd64.deb": "e05374965709159303041b104d4a26022d6ac5eb8296450364d66ae864a20367",
+      "libshaderc1_2025.2-1_amd64.deb": "2a67c8f784c65e1aa0d251819c020917405b490fbb543c6a73a52a631e476463",
+      "libvulkan-dev_1.4.309.0-1_amd64.deb": "8d329d465e16168afff58b1bd0dd6db46aac2cc3f56054a481b25a04e90b345a",
+      "spirv-headers_1.6.1+1.4.309.0-1_all.deb": "dc18db866d63680351c40ac6b6bece34cb52da64a7799ce1cc4f16f6bff4d064"
+    },
+    "ninja": "1.13.2.git.kitware.jobserver-pipe-1"
+  },
+  "runtime": {
+    "unset": [
+      "SD_VK_TILE",
+      "SD_VK_F16_ACT"
+    ],
+    "env": {
+      "GGML_VK_DISABLE_F16": "1",
+      "GGML_VK_DISABLE_COOPMAT2": "1"
+    }
+  }
+}

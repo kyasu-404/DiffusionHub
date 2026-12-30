@@ -1,0 +1,72 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index dc6eeb6..515bb2f 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1247,6 +1247,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+ 
+     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
+ 
++    if (device->architecture == AMD_GCN && hsk == 64 && hsv == 64 && n_rows >= 64) {
++        result.block_rows     = 16;
++        result.block_cols     = 32;
++        result.workgroup_size = 128;
++        result.row_split      = 4;
++        result.d_split        = 4;
++    }
++
+     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
+ 
+     if (!reduce_block_rows && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
+@@ -8347,8 +8355,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
+     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k_type_eff, v_type_eff, f32acc);
+     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
+ 
++    // max_gqa comes from the 512-row parameters, but the kernel runs with the parameters for gqa_ratio rows,
++    // whose block can be smaller; packing more rows than that block holds gives wrong results.
+     if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+-        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
++        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1 &&
++        get_fa_tuning_params(ctx->device, HSK, HSV, qk_ratio, KV, k_type_eff, v_type_eff, f32acc).block_rows >= qk_ratio) {
+         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
+         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
+         // and change addressing calculations to index Q's dimension 2.
+diff --git a/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 2c5e859..6cd6a41 100644
+--- a/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -32,6 +32,8 @@ const uint32_t rows_per_thread = Br / row_split;
+ const uint32_t cols_per_iter = WorkGroupSize / D_split / row_split;
+ const uint32_t cols_per_thread = Bc / cols_per_iter;
+ const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
++// With row_split > 1 a row group can be smaller than a subgroup, so shuffles must not cross into the next row group
++const uint32_t row_reduce_size = SubGroupSize < WorkGroupSize / row_split ? SubGroupSize : WorkGroupSize / row_split;
+ 
+ 
+ layout (binding = 0) readonly buffer Q {float data_q[];};
+@@ -553,7 +555,7 @@ void main() {
+ 
+         // Compute max across the row
+         if (SubGroupSize > 0) {
+-            [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
++            [[unroll]] for (uint s = D_split; s < row_reduce_size; s *= 2) {
+                 rowmaxf = max(rowmaxf, subgroupShuffleXor(rowmaxf, s));
+             }
+             if (row_split == 1) {
+@@ -592,7 +594,7 @@ void main() {
+ 
+         // Compute sum across the row
+         if (SubGroupSize > 0) {
+-            [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
++            [[unroll]] for (uint s = D_split; s < row_reduce_size; s *= 2) {
+                 Lf[r] += subgroupShuffleXor(Lf[r], s);
+             }
+             if (row_split == 1) {
+@@ -623,7 +625,7 @@ void main() {
+             Of[r][d] = FLOAT_TYPE(eMf) * Of[r][d];
+ 
+             if (SubGroupSize > 0) {
+-                [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
++                [[unroll]] for (uint s = D_split; s < row_reduce_size; s *= 2) {
+                     if (!OLD_AMD_WINDOWS) {
+                         Of[r][d] += subgroupShuffleXor(Of[r][d], s);
+                     } else {

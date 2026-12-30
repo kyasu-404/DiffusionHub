@@ -1,6 +1,6 @@
 # DiffusionHub
 
-Локальный интерфейс для генерации изображений. По умолчанию работает симулятор **mock**. Режим **external** подключается к уже запущенному [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). [Настройка, контракт и ограничения](docs/ENGINE.md).
+Локальный интерфейс для генерации изображений. По умолчанию работает симулятор **mock**. Режим **external** подключается к уже запущенному [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). [Настройка, контракт и ограничения](docs/ENGINE.md). [Сборки и проверка патчей Vega](docs/PATCHES.md).
 
 ## Запуск разработки
 
