@@ -73,7 +73,13 @@ def snapshot(prompt: str, profile: str, seed: int) -> str:
     ).model_dump_json()
 
 
-def configured_snapshot(request: Request, seed: int, mode: str, target: str | None):
+def configured_snapshot(
+    request: Request,
+    seed: int,
+    mode: str,
+    target: str | None,
+    recipe: str | None = None,
+):
     settings = request.settings
     name, fmt, top, bottom = PROFILES[request.profile]
     first = request.loras[0] if request.loras else None
@@ -89,7 +95,7 @@ def configured_snapshot(request: Request, seed: int, mode: str, target: str | No
         lora=first.path if first else None,
         multiplier=first.multiplier if first else 1,
         palette=(top, bottom) if mode == "mock" else None,
-        recipe=RECIPES[request.profile],
+        recipe=recipe or RECIPES[request.profile],
         target=target,
         components=tuple(request.components.items()),
         settings=settings,

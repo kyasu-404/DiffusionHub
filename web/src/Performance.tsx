@@ -1,0 +1,682 @@
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import {
+  Activity,
+  ArrowLeftRight,
+  Download,
+  FlaskConical,
+  Gauge,
+  Play,
+  RefreshCw,
+  Square,
+  Thermometer,
+} from "lucide-react";
+import { api } from "./api";
+import "./performance.css";
+
+type StatBlock = {
+  median: number;
+  min: number;
+  max: number;
+  spread: number;
+  count: number;
+} | null;
+
+type VariantSummary = {
+  variant: string;
+  completed_measured: number;
+  total_runs: number;
+  failed_runs: number;
+  cold: Record<string, number | string | null> | null;
+  measured: Record<string, StatBlock>;
+  sample_image_id: string | null;
+  speedup_vs_baseline: number | null;
+};
+
+type BenchRun = {
+  id: string;
+  variant: string;
+  phase: "cold" | "warmup" | "measured";
+  iteration: number;
+  order_index: number;
+  status: "done" | "failed" | "cancelled" | "overheat";
+  total_ms: number | null;
+  load_ms: number | null;
+  text_ms: number | null;
+  sample_ms: number | null;
+  vae_ms: number | null;
+  save_ms: number | null;
+  ram_peak: number | null;
+  gtt_peak: number | null;
+  swap_peak: number | null;
+  temp_peak: number | null;
+  image_id: string | null;
+  image_sha256: string | null;
+  ssim: number | null;
+  psnr: number | null;
+  error: string | null;
+};
+
+type BenchRecord = {
+  id: string;
+  created_at: string;
+  series: "existing" | "ab" | "sweep";
+  status: "running" | "done" | "cancelled" | "aborted" | "failed";
+  fixture: boolean;
+  fast: boolean;
+  profile: "wai" | "janku" | "qwen";
+  title: string;
+  config?: Record<string, unknown>;
+  metadata?: {
+    seed?: number;
+    resolution?: [number, number];
+    steps?: number;
+    max_temp_c?: number;
+    driver?: { pci?: string; vulkan_driver?: string; gpu_name?: string };
+    revisions?: Record<string, { version?: string; build?: string }>;
+    model_hashes?: Record<string, string>;
+  };
+  summary: {
+    baseline?: string;
+    variants?: Record<string, VariantSummary>;
+  };
+  error: string | null;
+  runs?: BenchRun[];
+  progress?: {
+    completed: number;
+    total: number;
+    current_variant: string | null;
+    current_phase: string | null;
+  };
+};
+
+type SweepOption = {
+  label_ru: string;
+  label_en: string;
+  variants: { id: string; label: string }[];
+};
+
+type Plan = {
+  generations: number;
+  cold: number;
+  warmup: number;
+  measured: number;
+  per_generation_s: number;
+  estimated_seconds: number;
+  variants: { id: string; label: string }[];
+};
+
+function fmtMs(v: number | null | undefined) {
+  if (typeof v !== "number") return "—";
+  return v >= 1000 ? (v / 1000).toFixed(2) + " s" : Math.round(v) + " ms";
+}
+
+function fmtBytes(v: number | null | undefined) {
+  if (typeof v !== "number") return "—";
+  return (v / 2 ** 30).toFixed(2) + " GiB";
+}
+
+function fmtTemp(v: number | null | undefined) {
+  if (typeof v !== "number") return "—";
+  return v.toFixed(1) + " °C";
+}
+
+function fmtDuration(sec: number) {
+  if (sec < 60) return Math.round(sec) + " s";
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  if (m < 60) return `${m} min ${s} s`;
+  const h = Math.floor(m / 60);
+  return `${h} h ${m % 60} min`;
+}
+
+function fmtStat(block: StatBlock | undefined, kind: "ms" | "bytes" | "temp" | "ssim" | "psnr") {
+  if (!block) return "—";
+  if (kind === "ms") {
+    return `${fmtMs(block.median)}${block.count > 1 ? ` (±${fmtMs(block.spread)})` : ""}`;
+  }
+  if (kind === "bytes") return fmtBytes(block.median);
+  if (kind === "temp") return fmtTemp(block.median);
+  if (kind === "ssim") return block.median.toFixed(4);
+  return block.median.toFixed(2) + " dB";
+}
+
+export function Performance() {
+  const { t, i18n } = useTranslation();
+  const [series, setSeries] = useState<"existing" | "ab" | "sweep">("ab");
+  const [profile, setProfile] = useState<"wai" | "janku" | "qwen">("wai");
+  const [sweepParam, setSweepParam] = useState("flash_attn");
+  const [fast, setFast] = useState(true);
+  const [repeats, setRepeats] = useState(3);
+  const [width, setWidth] = useState(1024);
+  const [height, setHeight] = useState(1024);
+  const [steps, setSteps] = useState(4);
+  const [seed, setSeed] = useState(424242);
+  const [maxTemp, setMaxTemp] = useState(90);
+  const [fixture, setFixture] = useState(true);
+  const [confirmReal, setConfirmReal] = useState(false);
+
+  const [sweeps, setSweeps] = useState<Record<string, Record<string, SweepOption>>>({});
+  const [realAvailable, setRealAvailable] = useState(false);
+  const [runs, setRuns] = useState<BenchRecord[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [detail, setDetail] = useState<BenchRecord | null>(null);
+  const [active, setActive] = useState<BenchRecord["progress"] & { id?: string } | null>(null);
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [cut, setCut] = useState(50);
+
+  const profileSweeps = sweeps[profile] ?? {};
+  const validSweep =
+    sweepParam in profileSweeps ? sweepParam : Object.keys(profileSweeps)[0] ?? "";
+
+  async function refreshList() {
+    try {
+      const r = await api("/api/benchmarks");
+      if (!r.ok) throw Error();
+      const data = await r.json();
+      setRuns(data.runs ?? []);
+      setSweeps(data.sweeps ?? {});
+      setActive(data.active ?? null);
+      setRealAvailable(!!data.real_available);
+      if (!selectedId && data.runs?.length) setSelectedId(data.runs[0].id);
+    } catch {
+      setError("failed");
+    }
+  }
+
+  async function loadDetail(id: string) {
+    if (!id) {
+      setDetail(null);
+      return;
+    }
+    try {
+      const r = await api("/api/benchmarks/" + id);
+      if (!r.ok) throw Error();
+      setDetail(await r.json());
+    } catch {
+      setError("failed");
+    }
+  }
+
+  useEffect(() => {
+    void refreshList();
+  }, []);
+
+  useEffect(() => {
+    void loadDetail(selectedId);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!active && detail?.status !== "running") return;
+    const timer = window.setInterval(() => {
+      void refreshList();
+      if (selectedId) void loadDetail(selectedId);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [active, detail?.status, selectedId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadPlan() {
+      try {
+        const r = await api("/api/benchmarks/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            series,
+            profile,
+            sweep_param: series === "sweep" ? validSweep || null : null,
+            fast,
+            repeats: fast ? 1 : Math.max(3, repeats),
+            width,
+            height,
+            steps,
+            seed,
+            max_temp_c: maxTemp,
+            fixture,
+          }),
+          signal: controller.signal,
+        });
+        if (r.ok) setPlan(await r.json());
+      } catch {
+        /* ignore aborted */
+      }
+    }
+    void loadPlan();
+    return () => controller.abort();
+  }, [series, profile, validSweep, fast, repeats, width, height, steps, seed, maxTemp, fixture]);
+
+  async function startRun() {
+    setBusy(true);
+    setError("");
+    try {
+      const r = await api("/api/benchmarks/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          series,
+          profile,
+          sweep_param: series === "sweep" ? validSweep || null : null,
+          fast,
+          repeats: fast ? 1 : Math.max(3, repeats),
+          width,
+          height,
+          steps,
+          seed,
+          max_temp_c: maxTemp,
+          fixture,
+          confirm: fixture || confirmReal,
+        }),
+      });
+      if (!r.ok) {
+        const body = await r.json().catch(() => ({}));
+        setError(typeof body.detail === "string" ? body.detail : "commandError");
+        return;
+      }
+      const started = await r.json();
+      setSelectedId(started.id);
+      await refreshList();
+      await loadDetail(started.id);
+    } catch {
+      setError("commandError");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelRun(id: string) {
+    await api(`/api/benchmarks/${id}/cancel`, { method: "POST" });
+    await refreshList();
+    await loadDetail(id);
+  }
+
+  const variants = detail?.summary?.variants ? Object.values(detail.summary.variants) : [];
+  const comparePair = variants.filter((v) => v.sample_image_id).slice(0, 2);
+
+  return (
+    <div className="perf">
+      <div className="perfGrid">
+        <section className="card perfForm">
+          <div className="heading">
+            <h2>
+              <Gauge />
+              {t("performance")}
+            </h2>
+            <button
+              className="icon"
+              title={t("recheck")}
+              aria-label={t("recheck")}
+              onClick={() => void refreshList()}
+            >
+              <RefreshCw />
+            </button>
+          </div>
+          <label>
+            {t("benchSeries")}
+            <select
+              id="bench-series"
+              value={series}
+              onChange={(e) => setSeries(e.target.value as "existing" | "ab" | "sweep")}
+            >
+              <option value="existing">{t("series_existing")}</option>
+              <option value="ab">{t("series_ab")}</option>
+              <option value="sweep">{t("series_sweep")}</option>
+            </select>
+          </label>
+          <div className="pair">
+            <label>
+              {t("profile")}
+              <select
+                id="bench-profile"
+                value={profile}
+                onChange={(e) => setProfile(e.target.value as "wai" | "janku" | "qwen")}
+              >
+                <option value="wai">WAI Illustrious v8</option>
+                <option value="janku">Janku v5</option>
+                <option value="qwen">Qwen-Image 2.1</option>
+              </select>
+            </label>
+            {series === "sweep" && (
+              <label>
+                {t("sweepParam")}
+                <select
+                  id="bench-sweep"
+                  value={validSweep}
+                  onChange={(e) => setSweepParam(e.target.value)}
+                >
+                  {Object.entries(profileSweeps).map(([key, opt]) => (
+                    <option key={key} value={key}>
+                      {i18n.language === "ru" ? opt.label_ru : opt.label_en}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+          <div className="perfDims">
+            <label>
+              {t("width")}
+              <input
+                type="number"
+                min={256}
+                max={2048}
+                step={64}
+                value={width}
+                onChange={(e) => setWidth(e.target.valueAsNumber || 1024)}
+              />
+            </label>
+            <label>
+              {t("height")}
+              <input
+                type="number"
+                min={256}
+                max={2048}
+                step={64}
+                value={height}
+                onChange={(e) => setHeight(e.target.valueAsNumber || 1024)}
+              />
+            </label>
+            <label>
+              {t("steps")}
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={steps}
+                onChange={(e) => setSteps(e.target.valueAsNumber || 4)}
+              />
+            </label>
+            <label>
+              Seed
+              <input
+                type="number"
+                min={0}
+                max={4294967295}
+                value={seed}
+                onChange={(e) => setSeed(e.target.valueAsNumber || 424242)}
+              />
+            </label>
+          </div>
+          <div className="pair">
+            <label>
+              {t("repeats")}
+              <input
+                type="number"
+                min={3}
+                max={20}
+                disabled={fast}
+                value={repeats}
+                onChange={(e) => setRepeats(Math.max(3, e.target.valueAsNumber || 3))}
+              />
+            </label>
+            <label>
+              <Thermometer size={14} className="inline mr-1" />
+              {t("maxTemp")} (°C)
+              <input
+                type="number"
+                min={40}
+                max={115}
+                value={maxTemp}
+                onChange={(e) => setMaxTemp(e.target.valueAsNumber || 90)}
+              />
+            </label>
+          </div>
+          <label className="checkRow">
+            <input
+              type="checkbox"
+              checked={fast}
+              onChange={(e) => setFast(e.target.checked)}
+            />
+            {t("fastPair")}
+          </label>
+          <label className="checkRow">
+            <input
+              type="checkbox"
+              checked={fixture}
+              onChange={(e) => {
+                setFixture(e.target.checked);
+                if (e.target.checked) setConfirmReal(false);
+              }}
+            />
+            {t("fixtureMode")}
+          </label>
+          {!fixture && (
+            <label className="checkRow warning">
+              <input
+                type="checkbox"
+                checked={confirmReal}
+                onChange={(e) => setConfirmReal(e.target.checked)}
+              />
+              {t("confirmRealBench")}
+            </label>
+          )}
+          {!fixture && !realAvailable && series === "existing" && (
+            <small className="warning">{t("realEngineUnavailable")}</small>
+          )}
+          {plan && (
+            <div className="planBox" role="status">
+              <div>
+                <b>{t("benchPlan")}</b>
+                <small>
+                  {t("benchGenerations", {
+                    n: plan.generations,
+                    cold: plan.cold,
+                    warmup: plan.warmup,
+                    measured: plan.measured,
+                  })}
+                </small>
+              </div>
+              <strong>~{fmtDuration(plan.estimated_seconds)}</strong>
+            </div>
+          )}
+          {error && (
+            <p role="alert" className="warning">
+              {t(error, { defaultValue: error })}
+            </p>
+          )}
+          <div className="perfActions">
+            {active ? (
+              <button
+                type="button"
+                className="generate"
+                onClick={() => active.id && void cancelRun(active.id)}
+              >
+                <Square />
+                {t("cancel")} ({active.completed}/{active.total})
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="generate"
+                disabled={busy || (!fixture && !confirmReal)}
+                onClick={() => void startRun()}
+              >
+                <Play />
+                {t("startBench")}
+              </button>
+            )}
+          </div>
+          <div className="benchHistory">
+            <h3>{t("benchHistory")}</h3>
+            {!runs.length && <small>{t("emptyQueue")}</small>}
+            <ul>
+              {runs.map((r) => (
+                <li
+                  key={r.id}
+                  aria-current={detail?.id === r.id}
+                  onClick={() => setSelectedId(r.id)}
+                >
+                  <button type="button" className="entry">
+                    <strong className="block truncate">{r.title}</strong>
+                    <small>
+                      {new Date(r.created_at).toLocaleString(i18n.language)}
+                    </small>
+                    <span>{t("bench_" + r.status, { defaultValue: r.status })}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </section>
+
+        <section className="perfResults">
+          {!detail ? (
+            <div className="card">
+              <p>{t("benchEmpty")}</p>
+            </div>
+          ) : (
+            <>
+              <div className="card">
+                <div className="heading">
+                  <h2>
+                    {detail.fixture ? <FlaskConical /> : <Activity />}
+                    {detail.title}
+                  </h2>
+                  <div className="actions">
+                    {detail.fixture && (
+                      <span className="fixtureBadge">{t("fixtureBadge")}</span>
+                    )}
+                    <a
+                      className="link"
+                      href={`/api/benchmarks/${detail.id}/export?format=csv`}
+                      download={`benchmark-${detail.id.slice(0, 8)}.csv`}
+                    >
+                      <Download />
+                      CSV
+                    </a>
+                    <a
+                      className="link"
+                      href={`/api/benchmarks/${detail.id}/export?format=json`}
+                      download={`benchmark-${detail.id.slice(0, 8)}.json`}
+                    >
+                      <Download />
+                      JSON
+                    </a>
+                  </div>
+                </div>
+                <div className="metaStrip">
+                  <span>
+                    {t("benchStatus")}:{" "}
+                    <b>{t("bench_" + detail.status, { defaultValue: detail.status })}</b>
+                    {detail.error ? ` (${t(detail.error, { defaultValue: detail.error })})` : ""}
+                  </span>
+                  {detail.metadata?.resolution && (
+                    <span>
+                      {detail.metadata.resolution.join("×")} · {t("steps")}{" "}
+                      {detail.metadata.steps} · Seed {detail.metadata.seed}
+                    </span>
+                  )}
+                  {detail.metadata?.driver?.gpu_name && (
+                    <span>
+                      {detail.metadata.driver.gpu_name} ·{" "}
+                      {detail.metadata.driver.vulkan_driver ?? ""}
+                    </span>
+                  )}
+                </div>
+
+                {variants.length > 0 && (
+                  <div className="tableWrap">
+                    <table className="benchTable">
+                      <thead>
+                        <tr>
+                          <th>{t("variant")}</th>
+                          <th>{t("coldRun")}</th>
+                          <th>{t("totalTime")}</th>
+                          <th>{t("stageLoad")}</th>
+                          <th>{t("stageText")}</th>
+                          <th>{t("stageSample")}</th>
+                          <th>{t("stageVae")}</th>
+                          <th>{t("stageSave")}</th>
+                          <th>RAM</th>
+                          <th>GTT</th>
+                          <th>Swap</th>
+                          <th>Temp</th>
+                          <th>SSIM / PSNR</th>
+                          <th>{t("speedup")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {variants.map((v) => (
+                          <tr key={v.variant}>
+                            <td>
+                              <b>{v.variant}</b>
+                              <small className="block">n={v.completed_measured}</small>
+                            </td>
+                            <td>{fmtMs(v.cold?.total_ms as number | null)}</td>
+                            <td>{fmtStat(v.measured.total_ms, "ms")}</td>
+                            <td>{fmtStat(v.measured.load_ms, "ms")}</td>
+                            <td>{fmtStat(v.measured.text_ms, "ms")}</td>
+                            <td>{fmtStat(v.measured.sample_ms, "ms")}</td>
+                            <td>{fmtStat(v.measured.vae_ms, "ms")}</td>
+                            <td>{fmtStat(v.measured.save_ms, "ms")}</td>
+                            <td>{fmtStat(v.measured.ram_peak, "bytes")}</td>
+                            <td>{fmtStat(v.measured.gtt_peak, "bytes")}</td>
+                            <td>{fmtStat(v.measured.swap_peak, "bytes")}</td>
+                            <td>{fmtStat(v.measured.temp_peak, "temp")}</td>
+                            <td>
+                              {fmtStat(v.measured.ssim, "ssim")} /{" "}
+                              {v.measured.psnr ? fmtStat(v.measured.psnr, "psnr") : "∞"}
+                            </td>
+                            <td>
+                              {v.speedup_vs_baseline != null
+                                ? v.speedup_vs_baseline.toFixed(2) + "×"
+                                : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {comparePair.length === 2 && (
+                <div className="card comparison">
+                  <div className="heading">
+                    <h2>
+                      <ArrowLeftRight />
+                      {t("compare")} ({comparePair[0].variant} vs {comparePair[1].variant})
+                    </h2>
+                    <small>
+                      SSIM {fmtStat(comparePair[1].measured.ssim, "ssim")} · PSNR{" "}
+                      {comparePair[1].measured.psnr
+                        ? fmtStat(comparePair[1].measured.psnr, "psnr")
+                        : "∞"}
+                    </small>
+                  </div>
+                  <div className="split">
+                    {comparePair.map((v, idx) => (
+                      <img
+                        key={v.variant}
+                        src={`/api/benchmarks/${detail.id}/image/${v.sample_image_id}`}
+                        alt={v.variant}
+                        style={
+                          idx ? { clipPath: `inset(0 0 0 ${cut}%)` } : undefined
+                        }
+                      />
+                    ))}
+                    <i style={{ left: `${cut}%` }}>
+                      <ArrowLeftRight />
+                    </i>
+                    <input
+                      type="range"
+                      aria-label={t("compare")}
+                      value={cut}
+                      onChange={(e) => setCut(Number(e.target.value))}
+                    />
+                  </div>
+                  <div className="heading">
+                    <small>{comparePair[0].variant}</small>
+                    <small>{comparePair[1].variant}</small>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

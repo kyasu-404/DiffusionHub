@@ -10,8 +10,16 @@ from .engine import snapshot
 class Store:
     def __init__(self, path: Path):
         self.path = path
-        self.thumbs = path.parent / (path.stem + "-thumbs")
-        self.images = path.parent / (path.stem + "-images")
+        if path.name == "database.sqlite3":
+            self.images = path.parent / "outputs"
+            self.thumbs = path.parent / "thumbnails"
+            self.trash = path.parent / "trash"
+            self.benchmarks = path.parent / "benchmarks"
+        else:
+            self.images = path.parent / (path.stem + "-images")
+            self.thumbs = path.parent / (path.stem + "-thumbs")
+            self.trash = path.parent / (path.stem + "-trash")
+            self.benchmarks = path.parent / (path.stem + "-benchmarks")
 
     @contextmanager
     def connect(self, write=False):
@@ -26,10 +34,10 @@ class Store:
             db.close()
 
     def migrate(self):
-        self.thumbs.mkdir(exist_ok=True)
-        if self.images.is_symlink() or self.thumbs.is_symlink():
-            raise ValueError("Invalid media directory")
-        self.images.mkdir(exist_ok=True)
+        for folder in (self.images, self.thumbs, self.trash, self.benchmarks):
+            if folder.is_symlink():
+                raise ValueError("Invalid media directory")
+            folder.mkdir(exist_ok=True, parents=True)
         with self.connect() as db:
             db.create_function("legacy_snapshot", 3, snapshot)
             version = db.execute("PRAGMA user_version").fetchone()[0]

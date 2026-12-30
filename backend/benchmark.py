@@ -1,0 +1,1944 @@
+"""Reproducible performance benchmarks, profiling, image divergence, API and CLI.
+
+Three strictly separated series:
+  1. existing: measures the currently configured engine as-is.
+  2. ab: compares clean (A) vs modified (B) builds of the SAME base revision
+     with identical weights and parameters.
+  3. sweep: changes exactly one parameter at a time (separate Qwen scenario).
+
+No external service is ever stopped by benchmark execution. Only one engine runs
+at a time. Real GPU benchmarks require explicit opt-in; no-GPU tests use
+explicitly marked fixtures.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import logging
+import math
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Event, Lock, Thread
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageMath, ImageStat
+from pydantic import BaseModel, ConfigDict, Field
+
+from . import history, monitor
+from .engine import PROFILES
+from .external import External
+from .profiles import Adapter, Settings, native_settings
+from .sdcpp import EngineError
+from .sdcpp import png as decode_sdcpp_png
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/api/benchmarks")
+
+SERIES_VALUES = ("existing", "ab", "sweep")
+BENCH_PROFILES = ("wai", "janku", "qwen")
+
+# Per-profile single-parameter sweeps (never mix SDXL-only TAESDXL into Qwen).
+SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
+    "wai": {
+        "flash_attn": {
+            "label_ru": "Flash Attention",
+            "label_en": "Flash Attention",
+            "variants": [
+                {"id": "fa_off", "label": "FA off", "params": {"flash_attn": False}},
+                {"id": "fa_on", "label": "FA on", "params": {"flash_attn": True}},
+            ],
+        },
+        "vae_type": {
+            "label_ru": "Обычный VAE vs TAESDXL",
+            "label_en": "Standard VAE vs TAESDXL",
+            "variants": [
+                {"id": "vae_std", "label": "VAE", "params": {"vae_type": "vae"}},
+                {
+                    "id": "vae_taesdxl",
+                    "label": "TAESDXL",
+                    "params": {"vae_type": "taesdxl"},
+                },
+            ],
+        },
+        "vae_tiling": {
+            "label_ru": "VAE tiling",
+            "label_en": "VAE tiling",
+            "variants": [
+                {
+                    "id": "tiling_off",
+                    "label": "Tiling off",
+                    "params": {"vae_tiling": False},
+                },
+                {
+                    "id": "tiling_on",
+                    "label": "Tiling on",
+                    "params": {"vae_tiling": True},
+                },
+            ],
+        },
+        "text_encoder_placement": {
+            "label_ru": "Текстовый энкодер (GPU vs CPU)",
+            "label_en": "Text encoder (GPU vs CPU)",
+            "variants": [
+                {"id": "te_gpu", "label": "CLIP GPU", "params": {"clip_on_cpu": False}},
+                {"id": "te_cpu", "label": "CLIP CPU", "params": {"clip_on_cpu": True}},
+            ],
+        },
+        "lora_variant": {
+            "label_ru": "Варианты LoRA",
+            "label_en": "LoRA variants",
+            "variants": [
+                {
+                    "id": "lora_none",
+                    "label": "No LoRA",
+                    "params": {"lora_mode": "none"},
+                },
+                {
+                    "id": "lora_accel",
+                    "label": "With LoRA",
+                    "params": {"lora_mode": "configured"},
+                },
+            ],
+        },
+    },
+    "qwen": {
+        "vae_tiling": {
+            "label_ru": "VAE tiling (Qwen)",
+            "label_en": "VAE tiling (Qwen)",
+            "variants": [
+                {
+                    "id": "tiling_off",
+                    "label": "Tiling off",
+                    "params": {"vae_tiling": False},
+                },
+                {
+                    "id": "tiling_on",
+                    "label": "Tiling on",
+                    "params": {"vae_tiling": True},
+                },
+            ],
+        },
+        "flash_attn": {
+            "label_ru": "Flash Attention (Qwen)",
+            "label_en": "Flash Attention (Qwen)",
+            "variants": [
+                {"id": "fa_off", "label": "FA off", "params": {"flash_attn": False}},
+                {"id": "fa_on", "label": "FA on", "params": {"flash_attn": True}},
+            ],
+        },
+        "text_encoder_placement": {
+            "label_ru": "LLM энкодер (GPU vs CPU)",
+            "label_en": "LLM encoder (GPU vs CPU)",
+            "variants": [
+                {"id": "te_gpu", "label": "LLM GPU", "params": {"clip_on_cpu": False}},
+                {"id": "te_cpu", "label": "LLM CPU", "params": {"clip_on_cpu": True}},
+            ],
+        },
+        "lora_variant": {
+            "label_ru": "Ускоряющая LoRA Qwen (4-step vs 8-step)",
+            "label_en": "Qwen acceleration LoRA (4-step vs 8-step)",
+            "variants": [
+                {
+                    "id": "lora_4step",
+                    "label": "4-step LoRA",
+                    "params": {"lora_mode": "qwen_4step"},
+                },
+                {
+                    "id": "lora_8step",
+                    "label": "8-step LoRA",
+                    "params": {"lora_mode": "qwen_8step"},
+                },
+            ],
+        },
+    },
+}
+SWEEP_OPTIONS["janku"] = SWEEP_OPTIONS["wai"]
+
+# Conservative historical duration baseline (seconds per 1024x1024 4-step generation)
+# Used ONLY for pre-run duration estimation, never reported as measured results.
+ESTIMATE_BASE_SECONDS = {"wai": 570.0, "janku": 570.0, "qwen": 450.0}
+
+METRIC_KEYS = (
+    "total_ms",
+    "load_ms",
+    "text_ms",
+    "sample_ms",
+    "vae_ms",
+    "save_ms",
+    "ram_peak",
+    "gtt_peak",
+    "swap_peak",
+    "temp_peak",
+    "ssim",
+    "psnr",
+)
+
+CSV_COLUMNS = (
+    "benchmark_id",
+    "series",
+    "profile",
+    "fixture",
+    "variant",
+    "phase",
+    "iteration",
+    "order_index",
+    "status",
+    "total_ms",
+    "load_ms",
+    "text_ms",
+    "sample_ms",
+    "vae_ms",
+    "save_ms",
+    "ram_peak",
+    "gtt_peak",
+    "swap_peak",
+    "temp_peak",
+    "ssim",
+    "psnr",
+    "image_sha256",
+    "error",
+)
+
+_HASH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def file_sha256(path: Path) -> str | None:
+    """Compute streamed SHA-256 of a regular file, cached by (path, size, mtime_ns)."""
+    try:
+        st = path.stat()
+        if not path.is_file():
+            return None
+        key = (str(path.resolve()), st.st_size, st.st_mtime_ns)
+        if key in _HASH_CACHE:
+            return _HASH_CACHE[key]
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while chunk := f.read(4 * 1024 * 1024):
+                h.update(chunk)
+        digest = h.hexdigest()
+        _HASH_CACHE[key] = digest
+        return digest
+    except OSError:
+        return None
+
+
+def compute_image_metrics(path_a: Path, path_b: Path) -> dict:
+    """Compute PSNR (dB) and windowed SSIM (Wang et al. 2004) between two PNGs.
+
+    Returns dict with keys: ssim (float|None), psnr (float|None), identical (bool),
+    and optional error. When images are bit-identical (MSE == 0), ssim=1.0,
+    psnr=None, identical=True.
+    """
+    try:
+        with (
+            Image.open(path_a, formats=["PNG"]) as im_a,
+            Image.open(path_b, formats=["PNG"]) as im_b,
+        ):
+            rgb_a = im_a.convert("RGB")
+            rgb_b = im_b.convert("RGB")
+            if rgb_a.size != rgb_b.size:
+                return {
+                    "ssim": None,
+                    "psnr": None,
+                    "identical": False,
+                    "error": "size_mismatch",
+                }
+            diff = ImageChops.difference(rgb_a, rgb_b)
+            rms = ImageStat.Stat(diff).rms
+            mse = sum(r * r for r in rms) / len(rms)
+            if mse == 0.0:
+                return {"ssim": 1.0, "psnr": None, "identical": True}
+            psnr = round(10.0 * math.log10((255.0 * 255.0) / mse), 4)
+
+            # Luminance 8x8 block SSIM using C-accelerated Pillow operations
+            x = rgb_a.convert("L").convert("F")
+            y = rgb_b.convert("L").convert("F")
+            w, h = x.size
+            bw = max(1, w // 8)
+            bh = max(1, h // 8)
+            box = Image.Resampling.BOX
+            mu_x = x.resize((bw, bh), box)
+            mu_y = y.resize((bw, bh), box)
+            xx = ImageMath.lambda_eval(lambda a: a["x"] * a["x"], x=x).resize(
+                (bw, bh), box
+            )
+            yy = ImageMath.lambda_eval(lambda a: a["y"] * a["y"], y=y).resize(
+                (bw, bh), box
+            )
+            xy = ImageMath.lambda_eval(lambda a: a["x"] * a["y"], x=x, y=y).resize(
+                (bw, bh), box
+            )
+            c1 = (0.01 * 255.0) ** 2
+            c2 = (0.03 * 255.0) ** 2
+            total_ssim = 0.0
+            n = bw * bh
+            for mx, my, ex2, ey2, exy in zip(
+                mu_x.get_flattened_data(),
+                mu_y.get_flattened_data(),
+                xx.get_flattened_data(),
+                yy.get_flattened_data(),
+                xy.get_flattened_data(),
+                strict=True,
+            ):
+                sx2 = max(0.0, ex2 - mx * mx)
+                sy2 = max(0.0, ey2 - my * my)
+                sxy = exy - mx * my
+                num = (2.0 * mx * my + c1) * (2.0 * sxy + c2)
+                den = (mx * mx + my * my + c1) * (sx2 + sy2 + c2)
+                total_ssim += num / den if den > 0 else 1.0
+            ssim = round(max(-1.0, min(1.0, total_ssim / n)), 6)
+            return {"ssim": ssim, "psnr": psnr, "identical": False}
+    except (OSError, ValueError, SyntaxError) as exc:
+        return {"ssim": None, "psnr": None, "identical": False, "error": str(exc)}
+
+
+def parse_sd_timings(log_text: str) -> dict:
+    """Parse stage timings (ms) and Vulkan device name from stable-diffusion.cpp logs.
+
+    Missing stages are always returned as None, never fabricated as 0.
+    """
+    load_total = 0.0
+    load_seen = False
+    text_total = 0.0
+    text_seen = False
+    sample_total = 0.0
+    sample_seen = False
+    vae_total = 0.0
+    vae_seen = False
+    save_total = 0.0
+    save_seen = False
+    vulkan_device = None
+
+    for line in log_text.splitlines():
+        if vulkan_device is None:
+            m_vk = re.search(r"ggml_vulkan:\s*0\s*=\s*(.+?)(?:\s*\(|$)", line)
+            if m_vk:
+                vulkan_device = m_vk.group(1).strip()
+
+        m_sec = re.search(
+            r"(?:taking|completed\s+in)\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)\b",
+            line,
+            re.IGNORECASE,
+        )
+        if not m_sec:
+            continue
+        val = float(m_sec.group(1))
+        ms = val if m_sec.group(2).lower() == "ms" else val * 1000.0
+        low = line.lower()
+        if any(
+            k in low
+            for k in (
+                "loading tensors completed",
+                "loading model",
+                "loading clip",
+                "loading vae",
+                "loading tae",
+                "loading llm",
+                "loading lora",
+                "init model",
+                "total loading",
+            )
+        ):
+            load_total += ms
+            load_seen = True
+        elif any(
+            k in low
+            for k in (
+                "get_learned_condition completed",
+                "conditioning completed",
+                "encode_prompt completed",
+                "encode prompt",
+                "text encoding",
+            )
+        ):
+            text_total += ms
+            text_seen = True
+        elif any(k in low for k in ("sampling completed", "sample completed")):
+            sample_total += ms
+            sample_seen = True
+        elif any(
+            k in low
+            for k in (
+                "decode_first_stage completed",
+                "vae_decode completed",
+                "decoding completed",
+                "vae decode",
+            )
+        ):
+            vae_total += ms
+            vae_seen = True
+        elif any(k in low for k in ("save result image", "saving image", "wrote png")):
+            save_total += ms
+            save_seen = True
+
+    return {
+        "load_ms": round(load_total, 2) if load_seen else None,
+        "text_ms": round(text_total, 2) if text_seen else None,
+        "sample_ms": round(sample_total, 2) if sample_seen else None,
+        "vae_ms": round(vae_total, 2) if vae_seen else None,
+        "save_ms": round(save_total, 2) if save_seen else None,
+        "vulkan_device": vulkan_device,
+    }
+
+
+def build_schedule(
+    variants: list[str], *, fast: bool = False, repeats: int = 3
+) -> list[dict]:
+    """Build deterministic execution order.
+
+    - Fast mode: single alternating pair (1 measured run per variant).
+    - Full mode: 1 cold run per variant (tracked separately), 1 warmup per variant,
+      then `max(3, repeats)` alternating A/B measured iterations.
+    """
+    if not variants:
+        raise ValueError("At least one variant is required")
+    schedule: list[dict] = []
+    if fast:
+        for idx, variant in enumerate(variants):
+            schedule.append(
+                {
+                    "variant": variant,
+                    "phase": "measured",
+                    "iteration": 1,
+                    "order_index": idx,
+                }
+            )
+        return schedule
+
+    n_repeats = max(3, int(repeats))
+    order = 0
+    for variant in variants:
+        schedule.append(
+            {
+                "variant": variant,
+                "phase": "cold",
+                "iteration": 0,
+                "order_index": order,
+            }
+        )
+        order += 1
+    for variant in variants:
+        schedule.append(
+            {
+                "variant": variant,
+                "phase": "warmup",
+                "iteration": 0,
+                "order_index": order,
+            }
+        )
+        order += 1
+    for it in range(1, n_repeats + 1):
+        for variant in variants:
+            schedule.append(
+                {
+                    "variant": variant,
+                    "phase": "measured",
+                    "iteration": it,
+                    "order_index": order,
+                }
+            )
+            order += 1
+    return schedule
+
+
+def estimate_plan(
+    series: str,
+    profile: str,
+    variants: list[dict],
+    *,
+    fast: bool = False,
+    repeats: int = 3,
+    fixture: bool = False,
+    width: int = 1024,
+    height: int = 1024,
+    steps: int = 4,
+) -> dict:
+    """Compute pre-run generation counts and estimated wall duration."""
+    names = [v["id"] for v in variants]
+    schedule = build_schedule(names, fast=fast, repeats=repeats)
+    if fixture:
+        per_gen = 0.25
+    else:
+        base = ESTIMATE_BASE_SECONDS.get(profile, 500.0)
+        area_scale = max(0.25, (width * height) / (1024.0 * 1024.0))
+        step_scale = max(0.25, steps / 4.0)
+        per_gen = round(base * area_scale * step_scale, 1)
+    cold = sum(1 for s in schedule if s["phase"] == "cold")
+    warmup = sum(1 for s in schedule if s["phase"] == "warmup")
+    measured = sum(1 for s in schedule if s["phase"] == "measured")
+    return {
+        "series": series,
+        "profile": profile,
+        "fixture": fixture,
+        "fast": fast,
+        "repeats": 1 if fast else max(3, int(repeats)),
+        "variants": variants,
+        "generations": len(schedule),
+        "cold": cold,
+        "warmup": warmup,
+        "measured": measured,
+        "per_generation_s": per_gen,
+        "estimated_seconds": round(len(schedule) * per_gen, 1),
+        "schedule": schedule,
+    }
+
+
+def _stat_block(values: list[float]) -> dict | None:
+    if not values:
+        return None
+    mn = min(values)
+    mx = max(values)
+    med = statistics.median(values)
+    return {
+        "median": round(med, 4),
+        "min": round(mn, 4),
+        "max": round(mx, 4),
+        "spread": round(mx - mn, 4),
+        "count": len(values),
+    }
+
+
+def summarize_runs(runs: list[dict], baseline_variant: str | None = None) -> dict:
+    """Aggregate benchmark iterations per variant.
+
+    Cold starts are stored separately from measured median/spread. Warmup runs
+    are excluded from statistics. Missing metrics (None) are ignored rather than
+    treated as zero.
+    """
+    variants_order = list(dict.fromkeys(r["variant"] for r in runs))
+    if baseline_variant is None and variants_order:
+        baseline_variant = variants_order[0]
+    by_variant: dict[str, dict] = {}
+    for v in variants_order:
+        v_runs = [r for r in runs if r["variant"] == v]
+        done_measured = [
+            r for r in v_runs if r["phase"] == "measured" and r["status"] == "done"
+        ]
+        cold_runs = [
+            r for r in v_runs if r["phase"] == "cold" and r["status"] == "done"
+        ]
+        cold = None
+        if cold_runs:
+            c = cold_runs[0]
+            cold = {k: c.get(k) for k in METRIC_KEYS}
+            cold["image_id"] = c.get("image_id")
+            cold["image_sha256"] = c.get("image_sha256")
+        metrics = {}
+        for k in METRIC_KEYS:
+            vals = [
+                float(r[k])
+                for r in done_measured
+                if r.get(k) is not None and math.isfinite(float(r[k]))
+            ]
+            metrics[k] = _stat_block(vals)
+        sample_image = next(
+            (r.get("image_id") for r in done_measured if r.get("image_id")),
+            cold["image_id"] if cold else None,
+        )
+        by_variant[v] = {
+            "variant": v,
+            "completed_measured": len(done_measured),
+            "total_runs": len(v_runs),
+            "failed_runs": sum(1 for r in v_runs if r["status"] != "done"),
+            "cold": cold,
+            "measured": metrics,
+            "sample_image_id": sample_image,
+        }
+
+    base_total = (
+        by_variant.get(baseline_variant, {}).get("measured", {}).get("total_ms")
+        if baseline_variant
+        else None
+    )
+    base_med = base_total["median"] if base_total else None
+    for v, info in by_variant.items():
+        var_total = info["measured"].get("total_ms")
+        var_med = var_total["median"] if var_total else None
+        if base_med and var_med and var_med > 0:
+            info["speedup_vs_baseline"] = round(base_med / var_med, 4)
+        else:
+            info["speedup_vs_baseline"] = None
+
+    return {
+        "baseline": baseline_variant,
+        "variants": by_variant,
+    }
+
+
+def check_ab_compatibility(variant_a: dict, variant_b: dict) -> None:
+    """Enforce that A/B build comparisons never mix revisions, weights or settings."""
+    if variant_a.get("base_commit") != variant_b.get("base_commit"):
+        raise ValueError("A/B variants must share the exact same base revision")
+    if variant_a.get("model_hashes") != variant_b.get("model_hashes"):
+        raise ValueError("A/B variants must use identical model weights")
+    for key in (
+        "width",
+        "height",
+        "steps",
+        "cfg",
+        "seed",
+        "sampler",
+        "scheduler",
+        "prompt",
+    ):
+        if variant_a.get(key) != variant_b.get(key):
+            raise ValueError(f"A/B parameter mismatch: {key}")
+
+
+def format_csv(record: dict) -> str:
+    """Export benchmark iterations as CSV with empty cells for missing metrics."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(CSV_COLUMNS)
+    for run in record.get("runs", []):
+        row = {
+            "benchmark_id": record["id"],
+            "series": record["series"],
+            "profile": record["profile"],
+            "fixture": int(bool(record.get("fixture"))),
+            **run,
+        }
+        writer.writerow(
+            "" if row.get(col) is None else str(row.get(col)) for col in CSV_COLUMNS
+        )
+    return buf.getvalue()
+
+
+def _sanitize_value(value):
+    if isinstance(value, str):
+        return history.safe(value)
+    if isinstance(value, list):
+        return [_sanitize_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_value(v) for k, v in value.items()}
+    return value
+
+
+def format_json(record: dict) -> str:
+    """Export full benchmark record as sanitized JSON without secrets."""
+    return json.dumps(_sanitize_value(record), ensure_ascii=False, indent=2)
+
+
+def detect_driver_info(sys_root: Path = Path("/sys")) -> dict:
+    """Collect non-sensitive GPU/Vulkan driver identification."""
+    pci, _dev = monitor.amd(sys_root)
+    info = {"pci": pci, "vulkan_driver": None, "gpu_name": None}
+    try:
+        env = dict(os.environ)
+        radeon = Path("/usr/share/vulkan/icd.d/radeon_icd.json")
+        if radeon.is_file() and "VK_DRIVER_FILES" not in env:
+            env["VK_DRIVER_FILES"] = str(radeon)
+        out = subprocess.check_output(
+            ["vulkaninfo", "--summary"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+        m_name = re.search(r"deviceName\s*=\s*(.+)", out)
+        m_drv = re.search(r"driverInfo\s*=\s*(.+)", out)
+        if m_name:
+            info["gpu_name"] = m_name.group(1).strip()
+        if m_drv:
+            info["vulkan_driver"] = m_drv.group(1).strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info
+
+
+def binary_version(binary: Path) -> str | None:
+    """Read sd-cli/sd-server version line safely via argv without shell."""
+    try:
+        proc = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        text = (proc.stdout or proc.stderr or "").strip()
+        return text.splitlines()[0] if text else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _fixture_png(
+    variant: str,
+    profile: str,
+    seed: int,
+    width: int,
+    height: int,
+    *,
+    delta: int = 0,
+) -> bytes:
+    """Create deterministic synthetic PNG explicitly stamped FIXTURE · NO GPU."""
+    # Keep fixture generation fast even at 1024x1024
+    w, h = max(64, min(width, 2048)), max(64, min(height, 2048))
+    palettes = {
+        "wai": (110, 62, 130),
+        "janku": (35, 96, 134),
+        "qwen": (78, 66, 175),
+    }
+    r0, g0, b0 = palettes.get(profile, (70, 80, 120))
+    r = max(0, min(255, r0 + delta))
+    g = max(0, min(255, g0 + (seed % 31)))
+    b = max(0, min(255, b0 + delta))
+    im = Image.new("RGB", (w, h), (r, g, b))
+    draw = ImageDraw.Draw(im)
+    step = max(32, min(w, h) // 16)
+    for x in range(0, w, step):
+        c = (min(255, r + (x // step) * 4), min(255, g + 18), min(255, b + 12))
+        draw.rectangle((x, h // 2, min(w, x + step - 2), h), fill=c)
+    scale = max(0.5, min(w, h) / 1024.0)
+    draw.rectangle((24, 24, int(520 * scale), int(120 * scale)), fill=(22, 18, 42))
+    draw.text(
+        (36, 36),
+        f"FIXTURE · {variant} · seed {seed}",
+        fill="white",
+        font=ImageFont.load_default(size=max(12, int(28 * scale))),
+    )
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def resolve_variants(
+    series: str,
+    profile: str,
+    sweep_param: str | None = None,
+    variants_override: list[dict] | None = None,
+) -> list[dict]:
+    if variants_override:
+        return variants_override
+    if series == "existing":
+        return [{"id": "existing", "label": "Existing config", "params": {}}]
+    if series == "ab":
+        return [
+            {
+                "id": "clean_a",
+                "label": "Clean A (historical)",
+                "params": {"build": "historical"},
+            },
+            {
+                "id": "patched_b",
+                "label": "Patched B (vega)",
+                "params": {"build": "vega"},
+            },
+        ]
+    if series == "sweep":
+        options = SWEEP_OPTIONS.get(profile, SWEEP_OPTIONS["wai"])
+        key = sweep_param or next(iter(options))
+        if key not in options:
+            raise ValueError(f"Unsupported sweep '{key}' for profile '{profile}'")
+        return list(options[key]["variants"])
+    raise ValueError(f"Unknown series: {series}")
+
+
+class BenchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    series: Literal["existing", "ab", "sweep"] = "existing"
+    profile: Literal["wai", "janku", "qwen"] = "wai"
+    sweep_param: str | None = None
+    fast: bool = True
+    repeats: int = Field(default=3, ge=1, le=20)
+    width: int = Field(default=1024, ge=256, le=2048)
+    height: int = Field(default=1024, ge=256, le=2048)
+    steps: int = Field(default=4, ge=1, le=100)
+    cfg: float = Field(default=1.0, ge=0, le=30)
+    seed: int = Field(default=424242, ge=0, lt=2**32)
+    sampler: str = ""
+    scheduler: str = ""
+    prompt: str = Field(
+        default="mountain lake at sunrise, crisp detail, natural light",
+        min_length=1,
+        max_length=1000,
+    )
+    negative_prompt: str = Field(default="", max_length=1000)
+    max_temp_c: float = Field(default=90.0, ge=40.0, le=115.0)
+    fixture: bool = False
+    confirm: bool = False
+    # Optional overrides for CLI / testing
+    components: dict[str, str] = Field(default_factory=dict)
+    loras: list[Adapter] = Field(default_factory=list)
+
+
+def _resolve_model_cli_args(
+    profile: str,
+    models_dir: Path,
+    req: BenchRequest,
+    variant_params: dict,
+) -> tuple[list[str], dict[str, str]]:
+    """Build deterministic sd-cli argv for wai/janku/qwen without mixing weights."""
+    args: list[str] = []
+    hashed_files: dict[str, Path] = {}
+    prompt = req.prompt
+
+    if profile in ("wai", "janku"):
+        unet = models_dir / "diffusion_models" / profile / "unet.safetensors"
+        clip_l = models_dir / "text_encoders" / profile / "clip_l.safetensors"
+        clip_g = models_dir / "text_encoders" / profile / "clip_g.safetensors"
+        vae = models_dir / "vae" / profile / "vae.safetensors"
+        for label, p in (
+            ("diffusion_model", unet),
+            ("clip_l", clip_l),
+            ("clip_g", clip_g),
+        ):
+            if not p.is_file():
+                raise ValueError(f"missingModel:{label}")
+            hashed_files[label] = p
+        args += [
+            "--diffusion-model",
+            str(unet),
+            "--clip_l",
+            str(clip_l),
+            "--clip_g",
+            str(clip_g),
+        ]
+        if variant_params.get("vae_type") == "taesdxl":
+            tae = next(
+                (p for p in (models_dir / "vae").glob("*taesdxl*") if p.is_file()),
+                None,
+            )
+            if not tae:
+                raise ValueError("missingTaesdxl")
+            args += ["--taesd", str(tae)]
+            hashed_files["tae"] = tae
+        else:
+            if not vae.is_file():
+                raise ValueError("missingModel:vae")
+            args += ["--vae", str(vae)]
+            hashed_files["vae"] = vae
+        if variant_params.get("lora_mode") == "configured":
+            lora_dir = models_dir / "loras"
+            lora_file = next(
+                (p for p in sorted(lora_dir.glob("*sdxl*")) if p.is_file()), None
+            )
+            if not lora_file:
+                raise ValueError("missingLora")
+            args += ["--lora-model-dir", str(lora_dir)]
+            prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
+            hashed_files["lora"] = lora_file
+    elif profile == "qwen":
+        diff = next(
+            (
+                p
+                for p in sorted((models_dir / "diffusion_models").glob("*qwen*.gguf"))
+                if p.is_file()
+            ),
+            None,
+        )
+        llm = next(
+            (
+                p
+                for p in sorted((models_dir / "text_encoders").glob("*Qwen3VL*.gguf"))
+                if p.is_file() and "mmproj" not in p.name.lower()
+            ),
+            None,
+        )
+        mmproj = next(
+            (
+                p
+                for p in sorted(
+                    (models_dir / "text_encoders").glob("*mmproj*Qwen3VL*.gguf")
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+        vae = next(
+            (p for p in sorted((models_dir / "vae").glob("*qwen*")) if p.is_file()),
+            None,
+        )
+        for label, p in (
+            ("diffusion_model", diff),
+            ("llm", llm),
+            ("llm_vision", mmproj),
+            ("vae", vae),
+        ):
+            if not p or not p.is_file():
+                raise ValueError(f"missingModel:{label}")
+            hashed_files[label] = p
+        args += [
+            "--diffusion-model",
+            str(diff),
+            "--llm",
+            str(llm),
+            "--llm_vision",
+            str(mmproj),
+            "--vae",
+            str(vae),
+        ]
+        lora_dir = models_dir / "loras"
+        lora_mode = variant_params.get("lora_mode", "qwen_4step")
+        if lora_mode != "none" and lora_dir.is_dir():
+            needle = "8step" if lora_mode == "qwen_8step" else "4step"
+            lora_file = next(
+                (p for p in sorted(lora_dir.glob(f"*{needle}*")) if p.is_file()),
+                None,
+            )
+            if lora_file:
+                args += ["--lora-model-dir", str(lora_dir)]
+                prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
+                hashed_files["lora"] = lora_file
+
+    args += [
+        "-p",
+        prompt,
+        "-W",
+        str(req.width),
+        "-H",
+        str(req.height),
+        "--steps",
+        str(req.steps),
+        "--cfg-scale",
+        str(req.cfg),
+        "-s",
+        str(req.seed),
+        "--threads",
+        str(int(os.getenv("DIFFUSIONHUB_THREADS", "6"))),
+    ]
+    if req.negative_prompt:
+        args += ["-n", req.negative_prompt]
+    if req.sampler:
+        args += ["--sampling-method", req.sampler]
+    if req.scheduler:
+        args += ["--scheduler", req.scheduler]
+    if variant_params.get("flash_attn"):
+        args.append("--diffusion-fa")
+    if variant_params.get("vae_tiling", True):
+        args.append("--vae-tiling")
+    if variant_params.get("clip_on_cpu"):
+        args.append("--clip-on-cpu")
+
+    hashes = {k: file_sha256(p) or "" for k, p in hashed_files.items()}
+    return args, hashes
+
+
+def _find_cli_binary(build_name: str) -> Path | None:
+    engines_dir = Path(
+        os.getenv("DIFFUSIONHUB_ENGINES_DIR", "/opt/diffusionhub/engines")
+    )
+    candidates = [
+        engines_dir / build_name / "bin" / "sd-cli",
+        engines_dir / build_name / "sd-cli",
+    ]
+    if build_name == "vanilla":
+        candidates.append(Path("/opt/stable-diffusion/bin/sd-cli"))
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _exec_cli_variant(
+    store,
+    req: BenchRequest,
+    variant: dict,
+    metadata: dict,
+    cancel: Event,
+) -> dict:
+    models_dir = Path(
+        os.getenv("DIFFUSIONHUB_MODELS_DIR", "/var/lib/stable-diffusion/models")
+    )
+    if not models_dir.is_dir():
+        return {"status": "failed", "error": "missingModelsDir"}
+    params = variant.get("params", {})
+    build = params.get("build", "vanilla")
+    if build == "historical":
+        binary = _find_cli_binary("experimental") or _find_cli_binary("historical")
+    else:
+        binary = _find_cli_binary(build)
+    if not binary:
+        return {"status": "failed", "error": f"missingBinary:{build}"}
+    try:
+        argv_args, hashes = _resolve_model_cli_args(
+            req.profile, models_dir, req, params
+        )
+    except ValueError as exc:
+        return {"status": "failed", "error": str(exc)}
+
+    metadata.setdefault("model_hashes", {}).update(hashes)
+    metadata.setdefault("revisions", {})[variant["id"]] = {
+        "version": binary_version(binary),
+        "binary_sha256": file_sha256(binary),
+        "build": build,
+    }
+    tmp_out = store.benchmarks / f"cli-{uuid4().hex}.png"
+    try:
+        return run_sd_cli_iteration(
+            binary,
+            argv_args,
+            tmp_out,
+            max_temp_c=req.max_temp_c,
+            cancel=cancel,
+        )
+    finally:
+        tmp_out.unlink(missing_ok=True)
+
+
+class Runner:
+    """Single-benchmark orchestrator attached to FastAPI app state or CLI."""
+
+    def __init__(self, store, collector=None, engine_getter=None):
+        self.store = store
+        self.collector = collector
+        self.engine_getter = engine_getter
+        self._lock = Lock()
+        self._active_id: str | None = None
+        self._cancel = Event()
+        self._thread: Thread | None = None
+        self._progress: dict = {}
+
+    @property
+    def active_id(self) -> str | None:
+        with self._lock:
+            return self._active_id
+
+    def progress(self) -> dict:
+        with self._lock:
+            return dict(self._progress)
+
+    def stop_all(self):
+        self._cancel.set()
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=15)
+
+    def cancel(self, bench_id: str) -> bool:
+        with self._lock:
+            if self._active_id != bench_id:
+                return False
+            self._cancel.set()
+            return True
+
+    def _queue_busy(self) -> bool:
+        with self.store.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM jobs WHERE status IN ('running','cancelling') LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def start(self, req: BenchRequest, *, fixture_faults: dict | None = None) -> dict:
+        if not req.fixture and not req.confirm:
+            raise ValueError("Real benchmark requires explicit confirmation")
+        variants = resolve_variants(req.series, req.profile, req.sweep_param)
+        plan = estimate_plan(
+            req.series,
+            req.profile,
+            variants,
+            fast=req.fast,
+            repeats=req.repeats,
+            fixture=req.fixture,
+            width=req.width,
+            height=req.height,
+            steps=req.steps,
+        )
+        with self._lock:
+            if self._active_id is not None:
+                raise RuntimeError("benchmarkRunning")
+            if not req.fixture and self._queue_busy():
+                raise RuntimeError("queueBusy")
+            bench_id = uuid4().hex
+            self._active_id = bench_id
+            self._cancel = Event()
+            self._progress = {
+                "id": bench_id,
+                "completed": 0,
+                "total": plan["generations"],
+                "current_variant": None,
+                "current_phase": None,
+            }
+
+        title = f"{req.series.upper()} · {PROFILES[req.profile][0]}"
+        if req.series == "sweep" and req.sweep_param:
+            title += f" · {req.sweep_param}"
+        if req.fixture:
+            title += " [FIXTURE]"
+        metadata = {
+            "seed": req.seed,
+            "resolution": [req.width, req.height],
+            "steps": req.steps,
+            "cfg": req.cfg,
+            "sampler": req.sampler or "auto",
+            "scheduler": req.scheduler or "auto",
+            "max_temp_c": req.max_temp_c,
+            "fixture": req.fixture,
+            "driver": {
+                "pci": "fixture",
+                "vulkan_driver": "FIXTURE (no GPU)",
+                "gpu_name": "FIXTURE",
+            }
+            if req.fixture
+            else detect_driver_info(),
+            "model_hashes": {},
+            "revisions": {},
+        }
+        now = datetime.now(UTC).isoformat()
+        with self.store.connect(write=True) as db:
+            db.execute(
+                """INSERT INTO benchmarks(
+                    id,created_at,series,status,fixture,fast,profile,title,config,metadata,summary
+                ) VALUES(?,?,?,'running',?,?,?,?,?,?,?)""",
+                (
+                    bench_id,
+                    now,
+                    req.series,
+                    int(req.fixture),
+                    int(req.fast),
+                    req.profile,
+                    title,
+                    req.model_dump_json(),
+                    json.dumps(metadata),
+                    "{}",
+                ),
+            )
+
+        thread = Thread(
+            target=self._run_worker,
+            args=(bench_id, req, plan, metadata, fixture_faults or {}),
+            name="diffusion-benchmark",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return {"id": bench_id, "plan": plan}
+
+    def run_sync(
+        self, req: BenchRequest, *, fixture_faults: dict | None = None
+    ) -> dict:
+        started = self.start(req, fixture_faults=fixture_faults)
+        if self._thread:
+            self._thread.join()
+        return self.get(started["id"])
+
+    def _run_worker(
+        self,
+        bench_id: str,
+        req: BenchRequest,
+        plan: dict,
+        metadata: dict,
+        faults: dict,
+    ):
+        final_status = "done"
+        final_error = None
+        baseline_variant = plan["variants"][0]["id"]
+        baseline_images: dict[tuple[str, int], Path] = {}
+        first_baseline_path: Path | None = None
+        variants_by_id = {v["id"]: v for v in plan["variants"]}
+
+        try:
+            for idx, step in enumerate(plan["schedule"]):
+                if self._cancel.is_set():
+                    final_status = "cancelled"
+                    break
+                if not req.fixture and self._queue_busy():
+                    final_status = "aborted"
+                    final_error = "queueBusy"
+                    break
+                variant = variants_by_id[step["variant"]]
+                with self._lock:
+                    self._progress.update(
+                        completed=idx,
+                        current_variant=variant["id"],
+                        current_phase=step["phase"],
+                    )
+                if req.fixture:
+                    result = self._exec_fixture(req, variant, step, faults=faults)
+                else:
+                    result = self._exec_real(req, variant, step, metadata)
+
+                img_id = None
+                img_sha = None
+                ssim = None
+                psnr = None
+                if result.get("png"):
+                    img_id = uuid4().hex
+                    img_path = self.store.benchmarks / f"{img_id}.png"
+                    history.atomic(img_path, result["png"])
+                    img_sha = hashlib.sha256(result["png"]).hexdigest()
+                    key = (step["phase"], step["iteration"])
+                    if variant["id"] == baseline_variant:
+                        baseline_images[key] = img_path
+                        if first_baseline_path is None:
+                            first_baseline_path = img_path
+                        ssim = 1.0
+                        psnr = None
+                    else:
+                        ref = baseline_images.get(key) or first_baseline_path
+                        if ref and ref.is_file():
+                            m = compute_image_metrics(ref, img_path)
+                            ssim = m["ssim"]
+                            psnr = m["psnr"]
+
+                run_id = uuid4().hex
+                with self.store.connect(write=True) as db:
+                    db.execute(
+                        """INSERT INTO benchmark_runs(
+                            id,benchmark_id,variant,phase,iteration,order_index,status,
+                            total_ms,load_ms,text_ms,sample_ms,vae_ms,save_ms,
+                            ram_peak,gtt_peak,swap_peak,temp_peak,
+                            image_id,image_sha256,ssim,psnr,error,raw_metrics
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            run_id,
+                            bench_id,
+                            variant["id"],
+                            step["phase"],
+                            step["iteration"],
+                            step["order_index"],
+                            result["status"],
+                            result.get("total_ms"),
+                            result.get("load_ms"),
+                            result.get("text_ms"),
+                            result.get("sample_ms"),
+                            result.get("vae_ms"),
+                            result.get("save_ms"),
+                            result.get("ram_peak"),
+                            result.get("gtt_peak"),
+                            result.get("swap_peak"),
+                            result.get("temp_peak"),
+                            img_id,
+                            img_sha,
+                            ssim,
+                            psnr,
+                            result.get("error"),
+                            json.dumps(result.get("raw", {})),
+                        ),
+                    )
+                if result["status"] == "overheat":
+                    final_status = "aborted"
+                    final_error = "overheat"
+                    break
+                if result["status"] == "cancelled" or self._cancel.is_set():
+                    final_status = "cancelled"
+                    break
+                if result["status"] == "failed":
+                    final_status = "failed"
+                    final_error = result.get("error") or "engine"
+                    break
+        except Exception as exc:
+            log.exception("Benchmark %s failed", bench_id)
+            final_status = "failed"
+            final_error = str(exc)[:200]
+        finally:
+            runs = self._load_runs(bench_id)
+            summary = summarize_runs(runs, baseline_variant)
+            with self.store.connect(write=True) as db:
+                db.execute(
+                    "UPDATE benchmarks SET status=?,metadata=?,summary=?,error=? WHERE id=?",
+                    (
+                        final_status,
+                        json.dumps(metadata),
+                        json.dumps(summary),
+                        final_error,
+                        bench_id,
+                    ),
+                )
+            with self._lock:
+                self._progress.update(
+                    completed=len(runs),
+                    current_variant=None,
+                    current_phase=None,
+                )
+                self._active_id = None
+
+    def _exec_fixture(
+        self, req: BenchRequest, variant: dict, step: dict, *, faults: dict
+    ) -> dict:
+        """Deterministic no-GPU fixture execution with optional fault injection."""
+        delay = float(faults.get("delay_s", 0.02))
+        if delay > 0 and self._cancel.wait(delay):
+            return {"status": "cancelled", "error": "cancelled"}
+
+        temp = float(faults.get("temp_c", 62.0))
+        if faults.get("overheat_on_order") == step["order_index"]:
+            temp = req.max_temp_c + 3.5
+        if temp >= req.max_temp_c:
+            return {
+                "status": "overheat",
+                "temp_peak": temp,
+                "error": "overheat",
+            }
+
+        missing = set(faults.get("missing_metrics", ()))
+        is_second = variant["id"] not in (
+            "existing",
+            "clean_a",
+            "fa_off",
+            "vae_std",
+            "tiling_off",
+            "te_gpu",
+            "lora_none",
+            "lora_4step",
+        )
+        cold_extra = 2200.0 if step["phase"] == "cold" else 0.0
+        scale = 0.82 if is_second else 1.0
+        jitter = (step["iteration"] % 3) * 18.0
+        load_ms = (2400.0 + cold_extra) if step["phase"] == "cold" else 140.0
+        text_ms = 310.0 + jitter * 0.2
+        sample_ms = round((1850.0 * scale) + jitter, 2)
+        vae_ms = round((480.0 * (0.65 if variant["id"] == "vae_taesdxl" else 1.0)), 2)
+        save_ms = 38.0
+        total_ms = round(load_ms + text_ms + sample_ms + vae_ms + save_ms, 2)
+        png_bytes = _fixture_png(
+            variant["id"],
+            req.profile,
+            req.seed,
+            min(req.width, 512),
+            min(req.height, 512),
+            delta=4 if is_second else 0,
+        )
+        res = {
+            "status": "done",
+            "total_ms": total_ms,
+            "load_ms": None if "load_ms" in missing else load_ms,
+            "text_ms": None if "text_ms" in missing else text_ms,
+            "sample_ms": None if "sample_ms" in missing else sample_ms,
+            "vae_ms": None if "vae_ms" in missing else vae_ms,
+            "save_ms": None if "save_ms" in missing else save_ms,
+            "ram_peak": None if "ram_peak" in missing else 4.2 * 2**30,
+            "gtt_peak": None if "gtt_peak" in missing else 2.8 * 2**30,
+            "swap_peak": None if "swap_peak" in missing else 0.0,
+            "temp_peak": None if "temp_peak" in missing else temp,
+            "png": png_bytes,
+            "raw": {"fixture": True},
+        }
+        return res
+
+    def _sample_system(self, sampler: monitor.Sampler) -> tuple[dict, float | None]:
+        s = sampler.sample()
+        temps = [
+            t
+            for t in (s.get("gpuTemp"), s.get("cpuTemp"))
+            if isinstance(t, (int, float))
+        ]
+        hot = max(temps) if temps else None
+        return s, hot
+
+    def _exec_real(
+        self, req: BenchRequest, variant: dict, step: dict, metadata: dict
+    ) -> dict:
+        if req.series == "ab" or (
+            req.series == "sweep"
+            and req.sweep_param in ("flash_attn", "vae_type", "text_encoder_placement")
+        ):
+            return _exec_cli_variant(self.store, req, variant, metadata, self._cancel)
+        return self._exec_real_server(req, variant, step, metadata)
+
+    def _exec_real_server(
+        self, req: BenchRequest, variant: dict, step: dict, metadata: dict
+    ) -> dict:
+        """Execute a real iteration via configured sd-server (existing/sweep)."""
+        engine = self.engine_getter() if self.engine_getter else None
+        if not isinstance(engine, External):
+            return {
+                "status": "failed",
+                "error": "realEngineUnavailable",
+            }
+        sampler = monitor.Sampler(self.store.path.parent)
+        s0, hot0 = self._sample_system(sampler)
+        if hot0 is not None and hot0 >= req.max_temp_c:
+            return {"status": "overheat", "temp_peak": hot0, "error": "overheat"}
+
+        try:
+            _, templates, _ = engine.catalog(engine.profiles)
+            tpl = templates.get(req.profile)
+            if not tpl:
+                return {"status": "failed", "error": "selection"}
+            components = req.components or tpl["initial"]["components"]
+            loras = list(req.loras)
+            if not loras and tpl["initial"]["loras"]:
+                loras = [Adapter(**x) for x in tpl["initial"]["loras"]]
+            params = variant.get("params", {})
+            vae_tiling = params.get(
+                "vae_tiling", tpl["initial"]["settings"]["vae_tiling"]
+            )
+            if params.get("lora_mode") == "none":
+                loras = []
+            elif params.get("lora_mode") == "qwen_4step":
+                match = next((x for x in tpl["loras"] if "4step" in x.lower()), None)
+                if match:
+                    loras = [Adapter(path=match, multiplier=1.0)]
+            elif params.get("lora_mode") == "qwen_8step":
+                match = next((x for x in tpl["loras"] if "8step" in x.lower()), None)
+                if match:
+                    loras = [Adapter(path=match, multiplier=1.0)]
+
+            settings = Settings(
+                width=req.width,
+                height=req.height,
+                steps=req.steps,
+                cfg=req.cfg,
+                sampler=req.sampler or tpl["initial"]["settings"]["sampler"],
+                scheduler=req.scheduler or tpl["initial"]["settings"]["scheduler"],
+                negative_prompt=req.negative_prompt,
+                vae_tiling=bool(vae_tiling),
+            )
+            body = {
+                "model": {"recipe": tpl["recipe"], "models": components},
+                "prompt": req.prompt,
+                "seed": req.seed,
+                "width": settings.width,
+                "height": settings.height,
+                "batch_count": 1,
+                "output_format": "png",
+                "preview": "none",
+                "embed_image_metadata": False,
+                "lora": [{**a.model_dump(), "is_high_noise": False} for a in loras],
+            }
+            body.update(native_settings(settings))
+
+            t_start = time.monotonic()
+            job_id, _created = engine.client.submit(body)
+            stage_times: dict[str, float] = {}
+            cur_stage: str | None = None
+            cur_since = t_start
+            peaks: dict[str, float | None] = {
+                "ram_peak": s0.get("ramUsed"),
+                "gtt_peak": s0.get("gtt"),
+                "swap_peak": s0.get("swap"),
+                "temp_peak": hot0,
+            }
+            cancelled_sent = False
+            overheated = False
+            while True:
+                sample, hot = self._sample_system(sampler)
+                for dst, src in (
+                    ("ram_peak", sample.get("ramUsed")),
+                    ("gtt_peak", sample.get("gtt")),
+                    ("swap_peak", sample.get("swap")),
+                    ("temp_peak", hot),
+                ):
+                    if isinstance(src, (int, float)):
+                        prev = peaks[dst]
+                        peaks[dst] = src if prev is None else max(prev, src)
+                if hot is not None and hot >= req.max_temp_c and not overheated:
+                    overheated = True
+                    try:
+                        engine.client.cancel(job_id)
+                    except EngineError:
+                        pass
+                    return {
+                        "status": "overheat",
+                        **peaks,
+                        "error": "overheat",
+                    }
+                if self._cancel.is_set() and not cancelled_sent:
+                    cancelled_sent = True
+                    try:
+                        engine.client.cancel(job_id)
+                    except EngineError:
+                        pass
+                reply = engine.client.job(job_id)
+                now_m = time.monotonic()
+                status = reply.get("status")
+                prog = reply.get("progress") or {}
+                stage = prog.get("stage") if isinstance(prog, dict) else None
+                if stage != cur_stage:
+                    if cur_stage is not None:
+                        stage_times[cur_stage] = stage_times.get(cur_stage, 0.0) + (
+                            (now_m - cur_since) * 1000.0
+                        )
+                    cur_stage = stage
+                    cur_since = now_m
+                if status == "completed":
+                    if cur_stage is not None:
+                        stage_times[cur_stage] = stage_times.get(cur_stage, 0.0) + (
+                            (now_m - cur_since) * 1000.0
+                        )
+                    t_save0 = time.monotonic()
+                    raw_png = history.clean_png(
+                        decode_sdcpp_png(reply.get("result")), keep_color=True
+                    )
+                    save_ms = round((time.monotonic() - t_save0) * 1000.0, 2)
+                    total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
+                    load_ms = sum(
+                        stage_times[k]
+                        for k in ("preparing", "loading", "loading_model")
+                        if k in stage_times
+                    )
+                    has_load = any(
+                        k in stage_times
+                        for k in ("preparing", "loading", "loading_model")
+                    )
+                    vae_ms = sum(
+                        stage_times[k]
+                        for k in ("vae_decode", "encoding")
+                        if k in stage_times
+                    )
+                    has_vae = any(k in stage_times for k in ("vae_decode", "encoding"))
+                    return {
+                        "status": "done",
+                        "total_ms": total_ms,
+                        "load_ms": round(load_ms, 2) if has_load else None,
+                        "text_ms": None,
+                        "sample_ms": round(stage_times["sampling"], 2)
+                        if "sampling" in stage_times
+                        else None,
+                        "vae_ms": round(vae_ms, 2) if has_vae else None,
+                        "save_ms": save_ms,
+                        **peaks,
+                        "png": raw_png,
+                        "raw": {"stage_times": stage_times},
+                    }
+                if status == "cancelled":
+                    return {"status": "cancelled", **peaks, "error": "cancelled"}
+                if status == "failed":
+                    return {"status": "failed", **peaks, "error": "engine"}
+                self._cancel.wait(0.5)
+        except EngineError as exc:
+            return {"status": "failed", "error": exc.code}
+
+    def _load_runs(self, bench_id: str) -> list[dict]:
+        with self.store.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM benchmark_runs WHERE benchmark_id=? ORDER BY order_index ASC",
+                (bench_id,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["raw_metrics"] = json.loads(d["raw_metrics"] or "{}")
+            out.append(d)
+        return out
+
+    def list(self, limit: int = 30) -> list[dict]:
+        with self.store.connect() as db:
+            rows = db.execute(
+                """SELECT id,created_at,series,status,fixture,fast,profile,title,summary,error
+                FROM benchmarks ORDER BY created_at DESC, id DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                **dict(r),
+                "fixture": bool(r["fixture"]),
+                "fast": bool(r["fast"]),
+                "summary": json.loads(r["summary"] or "{}"),
+            }
+            for r in rows
+        ]
+
+    def get(self, bench_id: str) -> dict | None:
+        if not history.ID.fullmatch(bench_id):
+            return None
+        with self.store.connect() as db:
+            row = db.execute(
+                "SELECT * FROM benchmarks WHERE id=?", (bench_id,)
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["fixture"] = bool(d["fixture"])
+        d["fast"] = bool(d["fast"])
+        d["config"] = json.loads(d["config"] or "{}")
+        d["metadata"] = json.loads(d["metadata"] or "{}")
+        d["summary"] = json.loads(d["summary"] or "{}")
+        d["runs"] = self._load_runs(bench_id)
+        return d
+
+
+def run_sd_cli_iteration(
+    binary: Path,
+    argv_args: list[str],
+    output_png: Path,
+    *,
+    env_extra: dict[str, str] | None = None,
+    max_temp_c: float = 90.0,
+    cancel: Event | None = None,
+    sampler: monitor.Sampler | None = None,
+    timeout_s: float = 3600.0,
+) -> dict:
+    """Execute one sd-cli generation via argv without shell, measuring timings and peaks."""
+    if sampler is None:
+        sampler = monitor.Sampler(output_png.parent)
+    s0 = sampler.sample()
+    temps0 = [
+        t for t in (s0.get("gpuTemp"), s0.get("cpuTemp")) if isinstance(t, (int, float))
+    ]
+    hot0 = max(temps0) if temps0 else None
+    if hot0 is not None and hot0 >= max_temp_c:
+        return {"status": "overheat", "temp_peak": hot0, "error": "overheat"}
+
+    env = dict(os.environ)
+    env.pop("SD_VK_TILE", None)
+    env.pop("SD_VK_F16_ACT", None)
+    env.pop("GGML_VK_DISABLE_F16", None)
+    env.setdefault("GGML_VK_DISABLE_COOPMAT2", "1")
+    radeon = Path("/usr/share/vulkan/icd.d/radeon_icd.json")
+    if radeon.is_file() and "VK_DRIVER_FILES" not in env:
+        env["VK_DRIVER_FILES"] = str(radeon)
+    bin_dir = str(binary.resolve().parent)
+    prev_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{bin_dir}:{prev_ld}" if prev_ld else bin_dir
+    if env_extra:
+        for k, v in env_extra.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+
+    cmd = [str(binary), *argv_args, "-o", str(output_png)]
+    peaks: dict[str, float | None] = {
+        "ram_peak": s0.get("ramUsed"),
+        "gtt_peak": s0.get("gtt"),
+        "swap_peak": s0.get("swap"),
+        "temp_peak": hot0,
+    }
+    output_png.unlink(missing_ok=True)
+    t0 = time.monotonic()
+    log_path = output_png.with_suffix(".log")
+    with log_path.open("w+", encoding="utf-8", errors="replace") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        aborted_reason = None
+        while proc.poll() is None:
+            if cancel and cancel.is_set():
+                aborted_reason = "cancelled"
+                proc.terminate()
+                break
+            if time.monotonic() - t0 > timeout_s:
+                aborted_reason = "timeout"
+                proc.terminate()
+                break
+            sample = sampler.sample()
+            temps = [
+                t
+                for t in (sample.get("gpuTemp"), sample.get("cpuTemp"))
+                if isinstance(t, (int, float))
+            ]
+            hot = max(temps) if temps else None
+            for dst, src in (
+                ("ram_peak", sample.get("ramUsed")),
+                ("gtt_peak", sample.get("gtt")),
+                ("swap_peak", sample.get("swap")),
+                ("temp_peak", hot),
+            ):
+                if isinstance(src, (int, float)):
+                    prev = peaks[dst]
+                    peaks[dst] = src if prev is None else max(prev, src)
+            if hot is not None and hot >= max_temp_c:
+                aborted_reason = "overheat"
+                proc.terminate()
+                break
+            time.sleep(0.5)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        logf.seek(0)
+        log_text = logf.read()
+    log_path.unlink(missing_ok=True)
+    total_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+    if aborted_reason == "overheat":
+        output_png.unlink(missing_ok=True)
+        return {
+            "status": "overheat",
+            "total_ms": total_ms,
+            **peaks,
+            "error": "overheat",
+        }
+    if aborted_reason == "cancelled":
+        output_png.unlink(missing_ok=True)
+        return {
+            "status": "cancelled",
+            "total_ms": total_ms,
+            **peaks,
+            "error": "cancelled",
+        }
+    if aborted_reason == "timeout":
+        output_png.unlink(missing_ok=True)
+        return {"status": "failed", "total_ms": total_ms, **peaks, "error": "timeout"}
+    if proc.returncode != 0 or not output_png.is_file():
+        tail = "\n".join(log_text.splitlines()[-8:])
+        return {
+            "status": "failed",
+            "total_ms": total_ms,
+            **peaks,
+            "error": f"exit_{proc.returncode}",
+            "raw": {"log_tail": history.safe(tail)},
+        }
+
+    timings = parse_sd_timings(log_text)
+    t_read = time.monotonic()
+    raw_bytes = output_png.read_bytes()
+    history.inspect_png(raw_bytes)
+    clean_bytes = history.clean_png(raw_bytes, keep_color=True)
+    save_ms = timings["save_ms"] or round((time.monotonic() - t_read) * 1000.0, 2)
+    return {
+        "status": "done",
+        "total_ms": total_ms,
+        "load_ms": timings["load_ms"],
+        "text_ms": timings["text_ms"],
+        "sample_ms": timings["sample_ms"],
+        "vae_ms": timings["vae_ms"],
+        "save_ms": save_ms,
+        **peaks,
+        "png": clean_bytes,
+        "raw": {"vulkan_device": timings["vulkan_device"]},
+    }
+
+
+@router.get("")
+def list_benchmarks(request: Request):
+    runner: Runner = request.app.state.bench
+    engine = request.app.state.engine
+    return {
+        "runs": runner.list(),
+        "active": runner.progress() if runner.active_id else None,
+        "sweeps": SWEEP_OPTIONS,
+        "engine_mode": getattr(engine, "mode", None),
+        "real_available": isinstance(engine, External),
+    }
+
+
+@router.post("/plan")
+def plan_benchmark(req: BenchRequest):
+    try:
+        variants = resolve_variants(req.series, req.profile, req.sweep_param)
+        return estimate_plan(
+            req.series,
+            req.profile,
+            variants,
+            fast=req.fast,
+            repeats=req.repeats,
+            fixture=req.fixture,
+            width=req.width,
+            height=req.height,
+            steps=req.steps,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post("/run", status_code=202)
+def start_benchmark(request: Request, req: BenchRequest):
+    runner: Runner = request.app.state.bench
+    try:
+        return runner.start(req)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.get("/{bench_id}")
+def get_benchmark(request: Request, bench_id: str):
+    runner: Runner = request.app.state.bench
+    rec = runner.get(bench_id)
+    if not rec:
+        raise HTTPException(404)
+    if runner.active_id == bench_id:
+        rec["progress"] = runner.progress()
+    return rec
+
+
+@router.post("/{bench_id}/cancel")
+def cancel_benchmark(request: Request, bench_id: str):
+    runner: Runner = request.app.state.bench
+    if not runner.cancel(bench_id):
+        raise HTTPException(409, "notRunning")
+    return {"cancelled": True}
+
+
+@router.get("/{bench_id}/export")
+def export_benchmark(
+    request: Request,
+    bench_id: str,
+    format: Literal["json", "csv"] = Query("json"),
+):
+    runner: Runner = request.app.state.bench
+    rec = runner.get(bench_id)
+    if not rec:
+        raise HTTPException(404)
+    if format == "csv":
+        return Response(
+            format_csv(rec),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="benchmark-{bench_id[:8]}.csv"'
+            },
+        )
+    return Response(
+        format_json(rec),
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="benchmark-{bench_id[:8]}.json"'
+        },
+    )
+
+
+@router.get("/{bench_id}/image/{image_id}")
+def benchmark_image(request: Request, bench_id: str, image_id: str):
+    if not history.ID.fullmatch(bench_id) or not history.ID.fullmatch(image_id):
+        raise HTTPException(404)
+    store = request.app.state.store
+    with store.connect() as db:
+        row = db.execute(
+            "SELECT image_sha256 FROM benchmark_runs WHERE benchmark_id=? AND image_id=?",
+            (bench_id, image_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404)
+    try:
+        data = history.read(store.benchmarks / f"{image_id}.png", history.PNG_LIMIT)
+        if (
+            row["image_sha256"]
+            and hashlib.sha256(data).hexdigest() != row["image_sha256"]
+        ):
+            raise ValueError("Digest mismatch")
+        return Response(data, media_type="image/png")
+    except (ValueError, OSError):
+        raise HTTPException(404) from None
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    from .main import DATABASE
+    from .store import Store
+
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.benchmark",
+        description="Reproducible DiffusionHub benchmark CLI.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add_common(p):
+        p.add_argument("--series", choices=SERIES_VALUES, default="existing")
+        p.add_argument("--profile", choices=BENCH_PROFILES, default="wai")
+        p.add_argument("--sweep-param", default=None)
+        p.add_argument("--fast", action="store_true")
+        p.add_argument("--repeats", type=int, default=3)
+        p.add_argument("--width", type=int, default=1024)
+        p.add_argument("--height", type=int, default=1024)
+        p.add_argument("--steps", type=int, default=4)
+        p.add_argument("--cfg", type=float, default=1.0)
+        p.add_argument("--seed", type=int, default=424242)
+        p.add_argument("--sampler", default="")
+        p.add_argument("--scheduler", default="")
+        p.add_argument(
+            "--prompt",
+            default="mountain lake at sunrise, crisp detail, natural light",
+        )
+        p.add_argument("--max-temp", type=float, default=90.0)
+        p.add_argument("--fixture", action="store_true")
+
+    p_plan = sub.add_parser("plan", help="Show generation count and duration estimate.")
+    add_common(p_plan)
+
+    p_run = sub.add_parser("run", help="Run a benchmark suite.")
+    add_common(p_run)
+    p_run.add_argument(
+        "--execute",
+        action="store_true",
+        help="Explicitly authorize real GPU benchmark execution.",
+    )
+    p_run.add_argument("--export-json", type=Path, default=None)
+    p_run.add_argument("--export-csv", type=Path, default=None)
+
+    p_list = sub.add_parser("list", help="List saved benchmarks.")
+    p_list.add_argument("--limit", type=int, default=20)
+
+    p_export = sub.add_parser("export", help="Export a saved benchmark.")
+    p_export.add_argument("id")
+    p_export.add_argument("--format", choices=("json", "csv"), default="json")
+    p_export.add_argument("--out", type=Path, default=None)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "plan":
+        variants = resolve_variants(args.series, args.profile, args.sweep_param)
+        plan = estimate_plan(
+            args.series,
+            args.profile,
+            variants,
+            fast=args.fast,
+            repeats=args.repeats,
+            fixture=args.fixture,
+            width=args.width,
+            height=args.height,
+            steps=args.steps,
+        )
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0
+
+    DATABASE.parent.mkdir(parents=True, exist_ok=True)
+    store = Store(DATABASE)
+    store.migrate()
+    engine = None
+    if os.getenv("DIFFUSIONHUB_MODE") == "external" or os.getenv("DIFFUSIONHUB_URL"):
+        try:
+            engine = External.from_env()
+        except (KeyError, ValueError):
+            engine = None
+    runner = Runner(store, engine_getter=lambda: engine)
+
+    if args.cmd == "list":
+        print(json.dumps(runner.list(args.limit), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "export":
+        rec = runner.get(args.id)
+        if not rec:
+            print(f"Benchmark not found: {args.id}", file=sys.stderr)
+            return 1
+        text = format_csv(rec) if args.format == "csv" else format_json(rec)
+        if args.out:
+            args.out.write_text(text, encoding="utf-8")
+        else:
+            print(text)
+        return 0
+
+    if args.cmd == "run":
+        if not args.fixture and not args.execute:
+            print(
+                "Refusing real benchmark without --execute (or pass --fixture for no-GPU test).",
+                file=sys.stderr,
+            )
+            return 2
+        req = BenchRequest(
+            series=args.series,
+            profile=args.profile,
+            sweep_param=args.sweep_param,
+            fast=args.fast,
+            repeats=args.repeats,
+            width=args.width,
+            height=args.height,
+            steps=args.steps,
+            cfg=args.cfg,
+            seed=args.seed,
+            sampler=args.sampler,
+            scheduler=args.scheduler,
+            prompt=args.prompt,
+            max_temp_c=args.max_temp,
+            fixture=args.fixture,
+            confirm=args.execute or args.fixture,
+        )
+        rec = runner.run_sync(req)
+        if args.export_json:
+            args.export_json.write_text(format_json(rec), encoding="utf-8")
+        if args.export_csv:
+            args.export_csv.write_text(format_csv(rec), encoding="utf-8")
+        print(format_json(rec))
+        return 0 if rec["status"] == "done" else 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

@@ -10,20 +10,33 @@ from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi import Request as HTTPRequest
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, gallery, history, monitor
+from . import auth, benchmark, gallery, history, monitor
 from .engine import PROFILES, Engine, Mock, Request, configured_snapshot, snapshot
 from .external import External
+from .managed import Managed
 from .profiles import demo_templates, validate
 from .sdcpp import EngineError
 from .store import Store, enqueue, finish, public
 from .worker import Worker
 
 ROOT = Path(__file__).resolve().parent
-DATABASE = Path(os.getenv("DIFFUSIONHUB_DATA", ROOT.parent / "data")) / "hub.sqlite3"
+DATA_DIR = Path(os.getenv("DIFFUSIONHUB_DATA", ROOT.parent / "data"))
+DATABASE = Path(
+    os.getenv(
+        "DIFFUSIONHUB_DB",
+        DATA_DIR
+        / (
+            "database.sqlite3"
+            if (DATA_DIR / "database.sqlite3").exists()
+            or os.getenv("DIFFUSIONHUB_LAYOUT") == "production"
+            else "hub.sqlite3"
+        ),
+    )
+)
 MODE = os.getenv("DIFFUSIONHUB_MODE", "mock")
 ENGINES: dict[str, Engine] = {"mock": Mock()}
 
@@ -50,27 +63,46 @@ async def startup(app: FastAPI):
                 engine = External.from_env()
             except (KeyError, ValueError):
                 app.state.problem = "settingsMissing"
+        elif MODE == "managed":
+            try:
+                engine = Managed.from_env(DATABASE.parent)
+                await asyncio.to_thread(engine.start)
+            except (KeyError, ValueError, RuntimeError, OSError) as exc:
+                engine = None
+                code = str(exc)
+                app.state.problem = (
+                    code
+                    if code in ("managedStartFailed", "managedCrashed")
+                    else "settingsMissing"
+                )
         with store.connect() as db:
             if db.execute(
                 """SELECT 1 FROM jobs WHERE status IN ('queued','running','cancelling')
                 AND json_extract(snapshot,'$.mode')!=? LIMIT 1""",
                 (MODE,),
             ).fetchone():
+                if isinstance(engine, Managed):
+                    await asyncio.to_thread(engine.stop)
                 engine = None
                 app.state.problem = "wrongMode"
         app.state.engine = engine
         collector = monitor.Collector(store)
         app.state.collector = collector
         collector.thread.start()
+        bench = benchmark.Runner(store, collector, lambda: app.state.engine)
+        app.state.bench = bench
         if engine is not None:
             worker = Worker(store, engine, collector.wake)
             worker.thread.start()
         try:
             yield
         finally:
+            await asyncio.to_thread(bench.stop_all)
             if worker:
                 worker.stop.set()
                 await asyncio.to_thread(worker.thread.join)
+            if isinstance(engine, Managed):
+                await asyncio.to_thread(engine.stop)
             collector.stop.set()
             collector.wake.set()
             await asyncio.to_thread(collector.thread.join)
@@ -82,6 +114,7 @@ app = FastAPI(lifespan=startup, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(auth.Access)
 app.include_router(auth.router)
 app.include_router(gallery.router)
+app.include_router(benchmark.router)
 
 
 @app.get("/api/monitor")
@@ -184,6 +217,7 @@ def create(request: Request, key: Key):
     engine = app.state.engine
     if request.profile not in PROFILES:
         raise HTTPException(422, "Unknown profile")
+    resolved_recipe = None
     if request.settings and engine:
         # Discovery may block on the network. Never hold a SQLite writer lock here.
         with app.state.store.connect() as db:
@@ -201,6 +235,7 @@ def create(request: Request, key: Key):
                 templates = {p["id"]: p for p in demo_templates(PROFILES)}
             if request.profile not in templates:
                 raise EngineError("selection")
+            resolved_recipe = templates[request.profile]["recipe"]
             validate(
                 templates[request.profile],
                 request.settings,
@@ -224,7 +259,11 @@ def create(request: Request, key: Key):
                 db,
                 [
                     configured_snapshot(
-                        request, seed, MODE, getattr(engine, "target", None)
+                        request,
+                        seed,
+                        MODE,
+                        getattr(engine, "target", None),
+                        recipe=resolved_recipe,
                     )
                     for seed in seeds
                 ],
@@ -353,3 +392,41 @@ def image(job: str):
     return Response(
         gallery.original(store, job, allow_unindexed=True), media_type="image/png"
     )
+
+
+def _static_root() -> Path | None:
+    configured = os.getenv("DIFFUSIONHUB_STATIC")
+    if configured:
+        root = Path(configured).resolve()
+        return root if (root / "index.html").is_file() else None
+    sibling = ROOT.parent / "frontend"
+    if (sibling / "index.html").is_file():
+        return sibling.resolve()
+    return None
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(404)
+    root = _static_root()
+    if root is None:
+        raise HTTPException(404)
+    rel = full_path.lstrip("/")
+    if rel:
+        candidate = (root / rel).resolve()
+        if (
+            candidate.is_relative_to(root)
+            and candidate.is_file()
+            and not (root / rel).is_symlink()
+        ):
+            headers = (
+                {"Cache-Control": "public, max-age=31536000, immutable"}
+                if rel.startswith("assets/")
+                else {"Cache-Control": "no-cache"}
+            )
+            return FileResponse(candidate, headers=headers)
+    index = root / "index.html"
+    if not index.is_file():
+        raise HTTPException(404)
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})

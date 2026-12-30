@@ -1,0 +1,41 @@
+[Unit]
+Description=DiffusionHub Web Application and API
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=diffusionhub
+Group=diffusionhub
+SupplementaryGroups=render
+WorkingDirectory=/opt/diffusionhub/backend
+EnvironmentFile=/etc/diffusionhub/config.env
+Environment=VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+Environment=XDG_CACHE_HOME=/var/lib/diffusionhub/.cache
+ExecStart=/opt/diffusionhub/backend/.venv/bin/uvicorn backend.main:app \
+  --host 127.0.0.1 --port 8000 \
+  --proxy-headers --forwarded-allow-ips 127.0.0.1 \
+  --timeout-graceful-shutdown 20 --no-access-log
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0027
+
+# Hardening (minimal GPU render access only, never root)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/dri/renderD128 rw
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/var/lib/diffusionhub
+ReadOnlyPaths=/opt/diffusionhub /etc/diffusionhub /var/lib/stable-diffusion/models
+
+[Install]
+WantedBy=multi-user.target

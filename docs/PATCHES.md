@@ -62,3 +62,10 @@ engine/run.sh "$lab/historical/build/bin/sd-cli" --help
 ### Контракт
 
 В [историческом API](https://github.com/leejet/stable-diffusion.cpp/blob/4c870cc60cd466427e4802d35a15b681ba9e4e90/examples/server/api.md) есть capabilities, recipes, model-files, status, refresh, img_gen и jobs/cancel, но модель загружается отдельным POST models/load. Нет признака generation_model_selection и флагов --api-key-file, --no-media-view. В [актуальном контракте](ENGINE.md) выбор входит в запрос генерации, есть проверка ключа. Одинаковый префикс /sdcpp/v1 не гарантирует совместимость. A и B проверяются только через CLI. Защита external не ослабляется.
+
+### Фактическая проверка на Vega 7 (`hs`, этап 10)
+
+- На целевом мини-ПК (Ryzen 5 5500U, Vega 7 `RADV RENOIR`, Mesa 26.2.4, GCC 15.2.0) собраны полные Release Vulkan-бинарники `experimental` (чистый A, `4c870cc + a5915eb`) и `vega` (патченный B, +4 патча) и проверены через `engine/check-conv.sh`.
+- Разделённые Diffusers-веса SDXL (`wai/unet.safetensors` + `clip_l` + `clip_g` + `vae`) историческая база `4c870cc` не загружает (`get sd version from file failed: ''`); их поддержка появилась позже к `400a530`.
+- На установленном GGUF `z_image_nsfw_v2-Q8_0.gguf` (768×768, 4 шага, seed `424242`, нативный `fp16: 1`, `--vae-tiling`, `--diffusion-fa`) парный A/B-замер дал: чистый A — **212.53 с** (`sample 175.78 с`, `vae 32.07 с`), патченный B — **183.77 с** (`sample 154.76 с`, `vae 25.00 с`) — ускорение **1.16×** (−13.5% общего времени, −22% на VAE) при **побитово идентичном PNG** (`SSIM = 1.0`, SHA-256 `082b1be5...`).
+- Отдельно на `400a530` подтверждено, что принудительный `GGML_VK_DISABLE_F16=1` (`fp16: 0`) замедляет Vega 7 в **1.57–1.76×** (WAI 250 с vs 150 с, Janku 263 с vs 149 с, Qwen 702 с vs 446 с), поэтому в `managed`-режиме нативный RADV FP16 оставлен включённым по умолчанию (`DIFFUSIONHUB_DISABLE_F16=0`).

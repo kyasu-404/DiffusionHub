@@ -1,0 +1,77 @@
+name: Release artifacts
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release label (e.g. v0.1.0)
+        required: true
+        default: manual-release
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: read
+jobs:
+  app-bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build static frontend
+        run: |
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run typecheck
+          npm --prefix web run build
+      - name: Package clean release bundle without secrets, weights or user data
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/dist"
+          label="${GITHUB_REF_NAME:-manual}"
+          tar --exclude=".git" --exclude="data" --exclude=".venv" --exclude="web/node_modules" \
+              --exclude="*.env" --exclude="*.sqlite3" --exclude="*.gguf" --exclude="*.safetensors" \
+              -czf "$RUNNER_TEMP/dist/diffusionhub-${label}-linux-x86_64.tar.gz" \
+              backend deploy docs engine pyproject.toml uv.lock README.md web/dist
+          (cd "$RUNNER_TEMP/dist" && sha256sum diffusionhub-*.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diffusionhub-app
+          path: ${{ runner.temp }}/dist/*
+
+  vulkan-engines:
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 240
+    env:
+      VK_DRIVER_FILES: /dev/null
+      VK_ICD_FILENAMES: /dev/null
+    steps:
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git python3 build-essential cmake ninja-build libvulkan-dev glslc spirv-headers
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build separate Vulkan engine archives with checksums
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/engines"
+          for variant in current historical vega; do
+            out="$RUNNER_TEMP/build-$variant"
+            python3 engine/build.py "$variant" "$out"
+            tar -czf "$RUNNER_TEMP/engines/sdcpp-${variant}-vulkan-linux-x86_64.tar.gz" \
+                -C "$out/build" bin -C "$out" SHA256SUMS
+          done
+          (cd "$RUNNER_TEMP/engines" && sha256sum *.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diffusionhub-vulkan-engines
+          path: ${{ runner.temp }}/engines/*

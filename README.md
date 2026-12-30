@@ -1,6 +1,25 @@
 # DiffusionHub
 
-Локальный интерфейс для генерации изображений. По умолчанию работает симулятор **mock**. Режим **external** подключается к уже запущенному [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp). [Настройка, контракт и ограничения](docs/ENGINE.md). [Сборки и проверка патчей Vega](docs/PATCHES.md).
+Локальный веб-интерфейс для генерации изображений через [leejet/stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) с очередью, галереей, входом владельца, мониторингом AMD GPU, бенчмарками и режимом `managed`.
+
+## Быстрый старт (Ubuntu Server 26.04 x86_64)
+
+```bash
+# 1. Предварительная проверка (без изменений)
+sudo bash deploy/install.sh --dry-run
+
+# 2. Установка в /opt/diffusionhub, /var/lib/diffusionhub и /etc/diffusionhub
+sudo bash deploy/install.sh --mode external --models-dir /var/lib/stable-diffusion/models
+
+# 3. Задайте пароль владельца и отредактируйте /etc/diffusionhub/config.env
+sudo -u diffusionhub env DIFFUSIONHUB_DB=/var/lib/diffusionhub/database.sqlite3 \
+  /opt/diffusionhub/backend/.venv/bin/python -m backend.password
+sudo systemctl restart diffusionhub.service
+```
+
+Приложение слушает `http://127.0.0.1:8000` (API + статический интерфейс с одного адреса). Для доступа по LAN настройте HTTPS в Nginx по [deploy/nginx-lan.conf](deploy/nginx-lan.conf). Откат релиза и БД: `sudo bash deploy/install.sh --rollback`. Удаление кода с сохранением изображений, БД и весов: `sudo bash deploy/install.sh --uninstall`.
+
+Связанная документация: [Архитектура](docs/ARCHITECTURE.md) · [Контракт sd-server](docs/ENGINE.md) · [Вход и HTTPS](docs/LAN.md) · [Патчи Vega](docs/PATCHES.md) · [Аппаратные проверки](docs/HARDWARE.md) · [Статус](docs/STATUS.md).
 
 ## Запуск разработки
 

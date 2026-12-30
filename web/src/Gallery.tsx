@@ -113,7 +113,9 @@ export function Gallery({
   error: string;
 }) {
   const { t, i18n } = useTranslation();
-  const [scope, setScope] = useState(mode === "mock" ? "mock" : "external");
+  const [scope, setScope] = useState(
+    mode === "mock" ? "mock" : mode === "managed" ? "managed" : "external",
+  );
   const [filters, setFilters] = useState({
     q: "",
     profile: "",
@@ -466,7 +468,8 @@ export function Gallery({
             pick([]);
           }}
         >
-          <option value="external">sd-server</option>
+          <option value="external">sd-server (external)</option>
+          <option value="managed">sd-server (managed)</option>
           <option value="mock">DEMO</option>
         </select>
         <select

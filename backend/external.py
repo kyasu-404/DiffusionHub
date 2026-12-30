@@ -8,7 +8,13 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .engine import PROFILES, Cancelled, Execution, Snapshot, Suspended
 from .history import clean_png, observations
-from .profiles import ACCELERATED, RECIPES, native_settings, template, validate
+from .profiles import (
+    ACCELERATED,
+    choose_recipe,
+    native_settings,
+    template,
+    validate,
+)
 from .sdcpp import Client, EngineError, png, require
 
 
@@ -114,13 +120,10 @@ class External:
             templates = {}
             for name in dict.fromkeys([*profiles, *PROFILES]):
                 profile = profiles.get(name)
-                recipe = recipes.get(RECIPES[name])
-                if not recipe or "video_frames" in recipe.get("defaults", {}):
+                recipe = choose_recipe(name, recipes, files, profile)
+                if not recipe:
                     errors[name] = "selection"
                     continue
-                if profile and profile.recipe != RECIPES[name]:
-                    errors[name] = "selection"
-                    profile = None
                 item = template(
                     name, PROFILES[name][0], recipe, files, caps, features, profile
                 )

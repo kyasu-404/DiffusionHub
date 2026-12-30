@@ -16,7 +16,8 @@ import {
   LoaderCircle,
 } from "lucide-react";
 import { Gallery } from "./Gallery";
-import { Images, SlidersHorizontal } from "lucide-react";
+import { Performance } from "./Performance";
+import { Gauge, Images, SlidersHorizontal } from "lucide-react";
 import { Generation, type Template } from "./Generation";
 import { Queue, useQueue } from "./Queue";
 import { Art } from "./Art";
@@ -49,10 +50,25 @@ function App({ configured }: { configured: boolean }) {
   const { job } = queue;
   const [galleryJob, setGalleryJob] = useState<string>();
   const [panel, setPanel] = useState("");
-  const [gallery, setGallery] = useState(location.hash === "#gallery");
+  const [page, setPage] = useState<"generate" | "gallery" | "performance">(
+    () =>
+      location.hash === "#gallery"
+        ? "gallery"
+        : location.hash === "#performance"
+          ? "performance"
+          : "generate",
+  );
+  const gallery = page === "gallery";
+  const performance = page === "performance";
   useEffect(() => {
     function navigate() {
-      setGallery(location.hash === "#gallery");
+      setPage(
+        location.hash === "#gallery"
+          ? "gallery"
+          : location.hash === "#performance"
+            ? "performance"
+            : "generate",
+      );
       window.scrollTo(0, 0);
     }
     window.addEventListener("hashchange", navigate);
@@ -137,6 +153,17 @@ function App({ configured }: { configured: boolean }) {
                 {t(gallery ? "generation" : "gallery")}
               </span>
             </a>
+            <a
+              className="link navLink"
+              aria-label={t(performance ? "generation" : "performance")}
+              href={performance ? "#generate" : "#performance"}
+              onClick={queue.clearError}
+            >
+              {performance ? <SlidersHorizontal /> : <Gauge />}
+              <span className="navText">
+                {t(performance ? "generation" : "performance")}
+              </span>
+            </a>
             <Monitor
               job={gallery ? galleryJob : job?.id}
               open={panel === "monitor"}
@@ -173,7 +200,11 @@ function App({ configured }: { configured: boolean }) {
       </header>
       <main className="wrap" onPointerDown={() => setPanel("")}>
         <div role="status" className="banner">
-          {mode === "external" ? <Server /> : <FlaskConical />}
+          {mode === "external" || mode === "managed" ? (
+            <Server />
+          ) : (
+            <FlaskConical />
+          )}
           <div>
             {mode === "mock" ? (
               <>
@@ -182,6 +213,11 @@ function App({ configured }: { configured: boolean }) {
             ) : mode === "external" ? (
               <>
                 <b>sd-server</b> {t("externalInfo")}{" "}
+                {config?.available && !config.cancel && t("noCancel")}
+              </>
+            ) : mode === "managed" ? (
+              <>
+                <b>sd-server</b> {t("managedInfo")}{" "}
                 {config?.available && !config.cancel && t("noCancel")}
               </>
             ) : config ? (
@@ -208,7 +244,9 @@ function App({ configured }: { configured: boolean }) {
             {t("reconnecting")}
           </div>
         )}
-        {gallery ? (
+        {performance ? (
+          <Performance />
+        ) : gallery ? (
           <Gallery
             onSelect={setGalleryJob}
             key={mode}

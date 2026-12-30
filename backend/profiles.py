@@ -10,8 +10,45 @@ RECIPES = {
     "janku": "sdxl-checkpoint",
     "dmd2": "sdxl-checkpoint",
 }
+RECIPE_CANDIDATES = {
+    "qwen": ("qwen-image-21",),
+    "wai": ("wai-sdxl", "sdxl-checkpoint"),
+    "janku": ("janku-sdxl", "sdxl-checkpoint"),
+    "dmd2": ("sdxl-checkpoint", "wai-sdxl", "janku-sdxl"),
+}
 ACCELERATED = {"qwen", "dmd2"}
 DEMO_LORA = "DEMO · 4-step"
+
+
+def allowed_recipe(key, recipe_id):
+    return recipe_id in RECIPE_CANDIDATES.get(key, ())
+
+
+def choose_recipe(key, recipes, files, preset=None):
+    """Select an appropriate non-video recipe, supporting both monolithic and split SDXL."""
+    if preset and preset.recipe:
+        if key == "qwen" and "turbo" in preset.recipe.lower():
+            return None
+        candidate = recipes.get(preset.recipe)
+        if candidate and "video_frames" not in candidate.get("defaults", {}):
+            return candidate
+        return None
+    fallback = None
+    for recipe_id in RECIPE_CANDIDATES.get(key, ()):
+        recipe = recipes.get(recipe_id)
+        if not recipe or "video_frames" in recipe.get("defaults", {}):
+            continue
+        if fallback is None:
+            fallback = recipe
+        slots = recipe.get("slots", [])
+        primary = [s for s in slots if s.get("id") in ("model", "diffusion_model")]
+        if any(
+            category in (s.get("categories") or [s.get("category")])
+            for s in primary
+            for category in files.values()
+        ):
+            return recipe
+    return fallback
 
 
 class Adapter(BaseModel):
@@ -83,12 +120,22 @@ def template(key, name, recipe, files, caps, features, preset=None):
         else []
     )
     models = preset.models if preset else {}
+    if not models and recipe.get("models"):
+        preset_models = {
+            slot_id: file_id
+            for slot_id, file_id in recipe["models"].items()
+            if isinstance(file_id, str) and file_id in files
+        }
+        if len(preset_models) == len(
+            [v for v in recipe["models"].values() if isinstance(v, str) and v]
+        ):
+            models = preset_models
     sampler = defaults.get("sampling_method", "")
     samplers = caps.get("samplers", [])
     return {
         "id": key,
         "name": name,
-        "recipe": RECIPES[key],
+        "recipe": recipe.get("id") or RECIPES[key],
         "slots": slots,
         "requiredAny": recipe.get("required_any", []),
         "loras": loras,

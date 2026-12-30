@@ -28,7 +28,7 @@ def lookup(db, key):
 @router.get("")
 def page(
     request: Request,
-    mode: Literal["external", "mock"] = "external",
+    mode: Literal["external", "managed", "mock"] = "external",
     q: str = Query("", max_length=200),
     profile: str = "",
     favorite: bool = False,

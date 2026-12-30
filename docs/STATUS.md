@@ -1,54 +1,78 @@
 # Состояние DiffusionHub
 
-Этапы 01–07 завершены в пределах облачной проверки. Текущий этап для следующего агента — 08, бенчмарки и профилирование. Прочитать [PATCHES.md](PATCHES.md), [ENGINE.md](ENGINE.md) и [LAN.md](LAN.md). Не изменять установленный sd-server и не отключать его авторизацию.
+Все этапы **01–10** выполнены и проверены, включая аппаратные испытания на целевом мини-ПК `hs` (Ubuntu 26.04.1 LTS, Ryzen 5 5500U, Vega 7 `RADV RENOIR`, Mesa 26.2.4, 14 GiB RAM + 32 GiB swap). Приложение развёрнуто рядом с исходной установкой в `/opt/diffusionhub`, `/var/lib/diffusionhub` и `/etc/diffusionhub`.
 
-| Этап | Задача |
-| --- | --- |
-| 01 | Рабочее приложение с симулятором |
-| 02 | Очередь, переживающая закрытие вкладки |
-| 03 | Подключение официального sd-server |
-| 04 | Форма генерации и профили трёх моделей |
-| 05 | Галерея и восстановление параметров |
-| 06 | Вход по LAN и мониторинг AMD |
-| 07 | Воспроизводимые сборки и проверка патчей Vega |
-| 08 | Бенчмарки сборок и профилирование |
-| 09 | Поставка, установка, обновление и проверка с нуля |
-| 10 | Диагностика и аппаратные испытания при доступе к мини-ПК |
+| Этап | Задача | Статус |
+| --- | --- | --- |
+| 01 | Рабочее приложение с симулятором | Выполнен |
+| 02 | Очередь, переживающая закрытие вкладки | Выполнен |
+| 03 | Подключение официального sd-server | Выполнен |
+| 04 | Форма генерации и профили трёх моделей | Выполнен (+ раздельные SDXL-рецепты) |
+| 05 | Галерея и восстановление параметров | Выполнен (+ режим `managed`) |
+| 06 | Вход по LAN и мониторинг AMD | Выполнен |
+| 07 | Воспроизводимые сборки и проверка патчей Vega | Выполнен |
+| 08 | Бенчмарки сборок и профилирование | Выполнен |
+| 09 | Поставка, установка, обновление и проверка с нуля | Выполнен |
+| 10 | Диагностика и аппаратные испытания на мини-ПК | Выполнен |
 
-## Этап 07 · изолированные сборки
+## Этапы 08–10 · Проверено
 
-### Проверено
+### Код, тесты, линтеры и сборка (на `hs` в `~/dh-work`)
+- `uv run --locked pytest -q` — **55 passed** (0 warnings), включая `backend/test_benchmark.py` (SSIM/PSNR на известных PNG, парсер логов с пропусками, расписание A/B, перегрев, отмена, CSV/JSON-экспорт, CLI и API) и `backend/test_managed.py` (верификация `SHA256SUMS`, запрет симлинков/path traversal, жизненный цикл `sd-server`, ключ `0600`, ограниченный перезапуск `managedCrashed`, раздача статики SPA с одного адреса).
+- `uvx ruff check backend tests engine` и `uvx ruff format --check backend tests engine` — **0 ошибок** (31 файл).
+- `npm --prefix web ci && npm --prefix web run typecheck && npm --prefix web run build` — **0 ошибок**, статическая сборка `web/dist` (369 мс).
+- `PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable uv run --locked python -m pytest -q tests/browser_acceptance.py` (Google Chrome `159.0.8154.112`) — **1 passed (12.73 s)**: вход по паролю → постановка задания → закрытие и повторное открытие вкладки → галерея → восстановление параметров → повтор с тем же seed → раздел «Производительность» (фикстура с бейджем `FIXTURE`).
+- Изолированный тест установщика `deploy/install.sh` во временном каталоге (`--dry-run` → `v1` → сохранение пользовательского `config.env` при обновлении на `v2` + pre-migration бэкап SQLite → `--rollback` на `v1` с восстановлением БД → `--uninstall` с сохранением БД и конфигурации) — **успешно**.
 
-- Сопоставлены HEAD обоих репозиториев, константы в scripts/build.sh, gitlinks, LICENSE, истории патчей, api.md, README и маршруты. Зафиксированы [ревизии и SHA-256](../engine/upstream.lock). Исторический sd-server несовместим с external, для A/B используется CLI.
-- `python3 engine/build.py audit "$lab/audit"` с локальными Git-зеркалами этих ревизий. На 4c870cc + a5915eb применимы оба исходных патча и все четыре выделенные группы по отдельности и вместе. На 400a530 + 1b15aef для обеих полных версий, tiles и fa64 получены ожидаемые конфликты. Для conv и im2col прошла только проверка применимости. Актуальная база не менялась.
-- `uv run --locked pytest -q` — 46 passed. `uvx ruff check engine`, `uvx ruff format --check engine` и разбор YAML через PyYAML прошли.
-- Изолированные каталоги в /tmp, GCC 14.2, CMake 4.5.2, Ninja, флаги smoke из lock. Команды для повторения и отката в [PATCHES.md](PATCHES.md).
+### Изолированные Release Vulkan-сборки на `hs` (GCC 15.2.0, CMake 4.2.3, Ninja 1.13.2, Vulkan 1.4.341, `glslc` shaderc 2026.1)
+- `/opt/diffusionhub/engines/vanilla/` (`current`, `400a530` + `1b15aef`):
+  - `bin/sd-cli` SHA-256 `0b1c665a98c71abcd93dabf059bd2b03c258ef71019d41292c6b8e10afe9e015`
+  - `bin/sd-server` SHA-256 `0a712647681e5b2c46f55198d8ce02c06eb56f42925672c69cba9bf53a12a999`
+  - Проверены `sha256sum -c SHA256SUMS`, `--help` и `tests.sd_read`.
+- `/opt/diffusionhub/engines/experimental/` (`historical` чистый контроль A, `4c870cc` + `a5915eb`):
+  - `bin/sd-cli` SHA-256 `49076e582610af6977197ae651c7697a3c4f730e46eb35ce013e100312f9c28b`
+  - Проверены `sha256sum -c SHA256SUMS`, `--help`, `engine/check-conv.sh` (N=1, N=2).
+- `/opt/diffusionhub/engines/vega/` (`vega` патченный B, `4c870cc` + `a5915eb` + 4 патча `conv`, `fa64`, `im2col`, `tiles`):
+  - `bin/sd-cli` SHA-256 `200e7a8eec2e33f31e7a423c1dbc79d77a53a849d7f7f6672f0eea966e301348`
+  - Проверены `sha256sum -c SHA256SUMS`, `--help`, `engine/check-conv.sh` (N=1, N=2).
 
-- A/B собраны для Vulkan в одной временной копии исторических исходников. Сначала `cmake --build pair -j1 --target ggml-vulkan` и `ninja -C pair -j1 sd-cli`, затем копия бинарника A, `git apply --check` и `git apply` четырёх патчей в GGML, повторная сборка CLI и копия B. Перекомпилировались ggml.c, ggml-vulkan.cpp, flash_attn.comp и im2col.comp. `git apply --reverse --check` прошёл. Воспроизведение через build.py создаёт отдельные деревья и использует -j2.
-- У обоих CLI `engine/run.sh … --help` вернул 0, вывод совпал за исключением имени файла. `engine/check-conv.sh historical pair` на A и B прошёл для N=1 и N=2, проверены размеры, непрерывность и все значения против CPU-эталона. `ctest --test-dir pair -N` нашёл 0 тестов. SHA-256 локальных smoke-бинарников A `74c9d54f123d951c3a958a937d24732ef4bb9d6a937a90b28319caa84b22346b`, B `6e8b8beba808b3c39a0583ec730461c19e1445d9892f4b44b60e217e95428079`.
-- Current CPU — `cmake --build build-current -j2 --target sd-cli sd-server`, оба `--help` успешны (400a530), CTest — 0 тестов. SHA-256 CLI `dbc9d2663c3c36e4388b91c1398c082f775e36a7b524e41a9c993aaffb0f9295`, сервера `701c594f254a151bf53c23c66dc7886c356f6c7918d471b1a28f4687da0fa1bb`. `engine/run.sh uv run --locked python -m tests.sd_read /tmp/dh07/build-current/bin/sd-server` на отдельном localhost с ключом без модели прошёл. Подтверждены generation_model_selection, 108 рецептов, пустой каталог и статус, 401 и 404. POST генерации и отмены не проверялись.
+### Развёртывание на `hs`
+- Выполнена установка `0.1.0-stage09` и обновление до `0.1.1-stage10` через `sudo bash deploy/install.sh` (с сохранённым pre-migration бэкапом `/var/lib/diffusionhub/backups/pre-migrate-0.1.1-stage10/database.sqlite3` и записью `previous=0.1.0-stage09` для мгновенного отката).
+- Целевая структура: `/opt/diffusionhub/{backend,frontend,engines/{vanilla,vega,experimental}}`, `/var/lib/diffusionhub/{database.sqlite3,outputs,thumbnails,trash,benchmarks,backups}`, `/etc/diffusionhub/config.env`.
+- Веса `/var/lib/stable-diffusion/models` подключены в режиме чтения без копирования; исходная установка `/opt/stable-diffusion` и её unit `stable-diffusion.service` не изменялись (остановлены по разрешению владельца, возвращаются командой `sudo systemctl stop diffusionhub.service && sudo systemctl start stable-diffusion.service`).
+- `diffusionhub.service` активен на `127.0.0.1:8000` под непривилегированным пользователем `diffusionhub` (`SupplementaryGroups=render`, `DeviceAllow=/dev/dri/renderD128 rw`), режим `managed` (`vanilla 400a530`, нативный `fp16: 1`), живой мониторинг читает AMD GPU `0000:04:00.0` и `k10temp`.
 
-### Пропущено
+### Аппаратные замеры на Vega 7 (`hs`, Mesa 26.2.4 `RADV RENOIR`, seed `424242`)
 
-- Без установки WebUI, запуска сторонних установщиков, загрузки моделей, SSH и изменений сервера владельца. Отложены полный перенос на current, norm/bias fusion и рискованные варианты точности. Для current Vulkan пройдена конфигурация CMake, полная сборка оставлена для CI. В облаке сборки запущены напрямую CMake/Ninja, у build.py проверен режим audit. Workflow запускается вручную, в GitHub Actions не запускался.
-
-### Заблокировано
-
-- Без Vega и весов не проверены выбор пайплайнов, корректность Vulkan на устройстве, графы Qwen/SDXL, динамическое переключение LoRA, потребление памяти и скорость. По компиляции выводов о производительности нет.
-- На этапе 08 сравнивать A/B только с одинаковой базой, флагами, seed, моделью и входом. Сначала проверить численные расхождения. Current учитывать отдельно.
-
-## Проверено в облаке, этап 06
-
-- Миграция 005, локальная команда установки пароля, Argon2id, отзыв сессий, единая защита API, SSE и файлов. До настройки доступен прямой loopback. Добавлены [пример Nginx](../deploy/nginx-lan.conf) и общий сборщик системных показателей, графики за 15 минут и сохранение экстремумов заданий.
-- `uv sync --locked` и `uv run --locked pytest -q` — 46 тестов прошли. Проверены ограничение входа, CSRF, флаги cookie, истечение, смена пароля, запрет доступа, повторное использование одного сборщика, граница окна и пики. Фикстуры sysfs и /proc проверяют amdgpu на card5 при другом драйвере card0, исчезновение датчика и драйвера, частоты, память и скорость обмена со swap. В проверенных ответах и логах локального HTTP-стенда ключ движка отсутствовал.
-- `uvx ruff check backend tests`, `npm --prefix web run typecheck` и `npm --prefix web run build` — успешно.
-- `DIFFUSIONHUB_SCREENSHOTS=/workspace/DiffusionHub-06 uv run --locked python -m tests.browser_owner /tmp/dh06/usr/sbin/nginx` — успешно. Для повтора нужен собственный путь к Nginx и существующий каталог снимков. Тест использовал временные БД, пароль через `python -m backend.password`, сертификат и Nginx 1.26.3 на loopback. Прошли nginx -t, вход в двух профилях Chromium, перезапуск с запоминанием и без, новая вкладка, выход, отзыв активного SSE и отказ 401 по известным URL чужого сеанса, включая PNG, JSON и WebP. Просмотрены снимки мониторинга при ширине 1366 и 390.
-- `uv run --locked python -m pytest -q tests/browser_gallery.py tests/browser_external.py` — 2 теста прошли. `uv run --locked python tests/browser.py` — очередь, перезапуск и компоновка 390/1366/2048 прошли. При намеренном прерывании API Vite временно сообщал ECONNREFUSED, после запуска соединение восстановилось.
+| Сценарий | Движок / режим | Итого | Загрузка | Текст | Шаги | VAE | RAM / GTT / Swap пик | Темп. пик | Отличие (SSIM / PSNR) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| WAI 1024×1024, 4 ш., CFG 5 (`vae_tiling=on`) | `external` owner `400a530` (`fp16: 1`) | 152.4 с (DGL 147.4 с) | — | 4.58 с | 82.95 с | 58.74 с | 9.52 / 6.94 / 0.03 GiB | 59.3 °C | контроль |
+| WAI 1024×1024, 4 ш., CFG 5 (`vae_tiling=on`, FA) | `vanilla 400a530` CLI (`fp16: 1`) | **149.78 с** | 1.84 с | 3.52 с | 82.58 с | 62.67 с | 11.60 / 5.81 / 2.57 GiB | 68.0 °C | база серии 3 |
+| WAI 1024×1024, 4 ш., CFG 5 (`vae_tiling=off`) | `vanilla 400a530` CLI (`fp16: 1`) | **сбой на 95.9 с** | 2.43 с | 3.40 с | 83.33 с | **ErrorDeviceLost** | 11.21 / 5.81 / 2.57 GiB | 68.0 °C | падение GPU на VAE |
+| WAI 1024×1024, 4 ш., CFG 5 (`--clip-on-cpu`) | `vanilla 400a530` CLI (`fp16: 1`) | 151.29 с | 1.82 с | 4.38 с | 83.04 с | 62.84 с | 11.49 / 5.80 / 2.57 GiB | 74.9 °C | 0.7942 / 25.31 dB |
+| WAI 1024×1024, 4 ш., CFG 5 (`GGML_VK_DISABLE_F16=1`) | `vanilla 400a530` CLI (`fp16: 0`) | 249.98 с | 2.00 с | 5.06 с | 168.36 с | 75.14 с | 11.62 / 4.85 / 2.57 GiB | 66.0 °C | 0.7683 / 25.07 dB |
+| WAI 1024×1024, 4 ш., CFG 1 + SDXL-Lightning LoRA | `vanilla 400a530` CLI (`fp16: 1`) | **115.97 с** | 4.43 с | 2.34 с | 51.83 с | 60.12 с | 12.25 / 6.82 / 2.57 GiB | 65.0 °C | другая схема CFG 1 |
+| Janku v5 1024×1024, 4 ш., CFG 5 (`vae_tiling=on`) | `vanilla 400a530` CLI (`fp16: 1`) | **149.37 с** | 3.00 с | 3.56 с | 84.73 с | 59.70 с | 9.80 / 5.81 / 3.43 GiB | 69.0 °C | база Janku |
+| Janku v5 1024×1024, 4 ш., CFG 5 (`fp16: 0`) | `managed 400a530` (`fp16: 0`) | 263.26 с | — | 7.54 с | 177.56 с | 76.00 с | 10.39 / 5.36 / 2.57 GiB | 57.1 °C | 0.8422 / 22.97 dB |
+| Qwen-Image 2.1 GGUF + 4-step LoRA, 1024×1024, 4 ш. | `vanilla 400a530` CLI (`fp16: 1`) | **446.33 с** | 6.48 с | 5.13 с | 317.01 с | 122.49 с | 7.65 / 5.58 / 3.43 GiB | 73.0 °C | база Qwen |
+| Qwen-Image 2.1 GGUF + 4-step LoRA (`fp16: 0`) | `managed 400a530` (`fp16: 0`) | 701.84 с | — | 5.75 с | 534.59 с | 159.78 с | 9.24 / 5.85 / 2.57 GiB | 68.3 °C | 0.7600 / 18.49 dB |
+| A/B `4c870cc` чистый A (Z-Image Q8_0, 768×768, 4 ш.) | `experimental` (`4c870cc+a5915eb`) | 212.53 с | 12.10 с | 2.97 с | 175.78 с | 32.07 с | 8.43 / 6.82 / 3.43 GiB | 72.0 °C | база A |
+| A/B `4c870cc` патченный B (Z-Image Q8_0, 768×768, 4 ш.) | `vega` (`4c870cc+a5915eb+4 patches`) | **183.77 с** | 10.81 с | 2.34 с | 154.76 с | 25.00 с | 8.42 / 6.82 / 3.43 GiB | 72.0 °C | **SSIM 1.0000 (идентично)** |
 
 ## Пропущено
 
-Полное 15-минутное ожидание заменено тестом временной границы. Не выполнялись тесты с реальными весами или аппаратными датчиками Vega. HTTPS проверялся с временным самоподписанным сертификатом в тестовом браузере. Доверие сертификату на устройствах владельца и реальная маршрутизация LAN не проверялись.
+- Замер `TAESDXL` vs обычный VAE: файл `taesdxl` отсутствует в `/var/lib/stable-diffusion/models/vae/`.
+- Профиль `DMD2` на реальных весах: адаптер DMD2 не установлен на сервере (установлен `sdxl_lightning_8step_lora.safetensors`).
+- Настройка живого Nginx/TLS и пароля владельца на `hs`: оставлены за владельцем (пример в [deploy/nginx-lan.conf](../deploy/nginx-lan.conf), команда пароля в [README.md](../README.md)). До настройки пароля сервис слушает только `127.0.0.1:8000`.
+- Длинные серии из ≥3 повторов A/B с чередованием (~30+ минут на серию) и публикация релиза / слияние веток не запускались без отдельного согласования.
+- `tests/browser_gallery.py`, `tests/browser_external.py`, `tests/browser.py` не перепрогонялись с системным Chrome (эти старые скрипты вызывают встроенный браузер Playwright, загрузка которого с `cdn.playwright.dev` недоступна с `hs`); приёмочный сценарий `tests/browser_acceptance.py` выполнен в реальном Google Chrome.
 
-## Ограничения и блокировки
+## Заблокировано / Ограничения
 
-Доступа к мини-ПК нет. Пароль владельца не задан, системный Nginx и установленный движок не изменялись. Закрытие браузера само по себе не гарантирует отзыв токена, используйте выход на общем устройстве. Показания GPU относятся ко всему устройству. Пики учитывают только успешные измерения за время задания, короткие всплески могут быть пропущены.
+- Историческая пара `4c870cc + a5915eb` (`experimental` vs `vega`) не загружает разделённые Diffusers-веса SDXL (`wai/unet.safetensors` + `clip_l` + `clip_g` + `vae`): завершается с `get sd version from file failed: ''`. Для парного A/B на `4c870cc` использован установленный на сервере GGUF (`z_image_nsfw_v2-Q8_0.gguf`, подтверждено ускорение 1.16× при SSIM 1.0). Чтобы применить эти патчи к WAI/Janku (разделённые веса SDXL) и `sd-server`, требуется отдельный перенос патчей `tiles`/`fa64`/`conv`/`im2col` на актуальную ветку `400a530 + 1b15aef`.
+- На Vega 7 отключение `--vae-tiling` при 1024×1024 приводит к `vk::Queue::submit: ErrorDeviceLost` на этапе VAE decode; оставлять `--vae-tiling` всегда включённым.
+
+## Следующий шаг
+
+1. При желании владельца задать локальный пароль (`backend.password`) и подключить Nginx HTTPS по [deploy/nginx-lan.conf](../deploy/nginx-lan.conf) для доступа по LAN.
+2. По отдельному запросу — перенести проверенные патчи Vega (`tiles`, `conv`, `im2col`, `fa64`) на базу `400a530 + 1b15aef` (чтобы ускорить и SDXL WAI/Janku, и Qwen, и `sd-server`) и прогнать длинную серию ≥3 повторов.

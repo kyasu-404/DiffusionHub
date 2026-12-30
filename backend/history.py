@@ -104,7 +104,7 @@ class Actual(Fields):
 class Record(Fields):
     schema_version: Literal[1] = 1
     id: str = Field(pattern="^[a-f0-9]{32}$")
-    mode: Literal["mock", "external"]
+    mode: Literal["mock", "external", "managed"]
     created: datetime
     sha256: str = Field(pattern="^[a-f0-9]{64}$")
     model: str
@@ -139,8 +139,10 @@ def observations(reply):
         for name, key in (
             ("seed", "seed"),
             ("steps", "steps"),
+            ("sample_steps", "steps"),
             ("cfg_scale", "cfg"),
             ("method", "sampler"),
+            ("sample_method", "sampler"),
             ("scheduler", "scheduler"),
         ):
             matches = re.findall(r"(?m)^[ \t]*" + name + r"[ \t]*=[ \t]*(.*)$", source)
@@ -209,6 +211,11 @@ def prepare(store, job, snap, duration=None, observed=None):
         "DiffusionHub mock 1"
         if snap.mode == "mock"
         else os.getenv("DIFFUSIONHUB_ENGINE_VERSION")
+        or (
+            f"managed:{os.getenv('DIFFUSIONHUB_ENGINE', 'vanilla')}"
+            if snap.mode == "managed"
+            else None
+        )
     )
     record = portable(
         Record(

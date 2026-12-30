@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Sync locked dependencies
+        run: |
+          uv sync --locked
+          npm --prefix web ci --no-audit --no-fund
+      - name: Lint and format check
+        run: |
+          uvx ruff check backend tests engine
+          uvx ruff format --check backend tests engine
+      - name: Backend unit and API tests
+        run: uv run --locked pytest -q
+      - name: Frontend typecheck and static production build
+        run: |
+          npm --prefix web run typecheck
+          npm --prefix web run build
+      - name: Install Chromium for Playwright
+        run: uv run --locked playwright install --with-deps chromium
+      - name: End-to-end Playwright verification
+        run: |
+          uv run --locked python tests/browser.py
+          uv run --locked python -m pytest -q tests/browser_gallery.py tests/browser_external.py tests/browser_acceptance.py
+      - name: Clean-checkout installer dry-run, install, migrate, rollback, uninstall
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          bash deploy/install.sh --dry-run --no-systemd --prefix "$tmp/opt/diffusionhub" --data "$tmp/var/lib/diffusionhub" --etc "$tmp/etc/diffusionhub" --models-dir "$tmp" --mode mock --port 18091
+          bash deploy/install.sh --no-systemd --prefix "$tmp/opt/diffusionhub" --data "$tmp/var/lib/diffusionhub" --etc "$tmp/etc/diffusionhub" --models-dir "$tmp" --mode mock --port 18091 --version v1
+          bash deploy/install.sh --no-systemd --prefix "$tmp/opt/diffusionhub" --data "$tmp/var/lib/diffusionhub" --etc "$tmp/etc/diffusionhub" --models-dir "$tmp" --mode mock --port 18091 --version v2
+          bash deploy/install.sh --no-systemd --rollback --prefix "$tmp/opt/diffusionhub" --data "$tmp/var/lib/diffusionhub" --etc "$tmp/etc/diffusionhub"
+          test "$(cat "$tmp/opt/diffusionhub/current")" = "v1"
+          bash deploy/install.sh --no-systemd --uninstall --prefix "$tmp/opt/diffusionhub" --data "$tmp/var/lib/diffusionhub" --etc "$tmp/etc/diffusionhub"
+          test -f "$tmp/var/lib/diffusionhub/database.sqlite3"
+          test -f "$tmp/etc/diffusionhub/config.env"
