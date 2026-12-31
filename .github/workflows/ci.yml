@@ -41,7 +41,7 @@ jobs:
       - name: End-to-end Playwright verification
         run: |
           uv run --locked python tests/browser.py
-          uv run --locked python -m pytest -q tests/browser_gallery.py tests/browser_external.py tests/browser_acceptance.py tests/browser_review_fixes.py tests/browser_ux_components.py
+          uv run --locked python -m pytest -q tests/browser_gallery.py tests/browser_external.py tests/browser_acceptance.py tests/browser_review_fixes.py tests/browser_ux_components.py tests/browser_progress_and_wai.py
       - name: Clean-checkout installer dry-run, install, migrate, rollback, uninstall
         run: |
           set -eu

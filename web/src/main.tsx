@@ -19,16 +19,19 @@ import {
   SlidersHorizontal,
   ListOrdered,
   Pause,
+  Clock,
+  ChevronDown,
 } from "lucide-react";
 import { Gallery } from "./Gallery";
 import { Performance } from "./Performance";
 import { ServerStatus } from "./ServerStatus";
 import { Generation, type Template } from "./Generation";
-import { Queue, useQueue } from "./Queue";
+import { Queue, useQueue, type JobTimings } from "./Queue";
 import { Art } from "./Art";
 import {
   formatBuildLabel,
   formatCompactDurationMs,
+  formatDurationMs,
   formatSeconds,
   formatStepsCount,
   normalizeProfileId,
@@ -70,6 +73,7 @@ function App({ configured }: { configured: boolean }) {
   const [selected, select] = useState("");
   const [draftRevision, setDraftRevision] = useState(0);
   const [failed, setFailed] = useState("");
+  const [timingOpen, setTimingOpen] = useState(false);
   const queue = useQueue();
   const { job } = queue;
   const [galleryJob, setGalleryJob] = useState<string>();
@@ -180,18 +184,69 @@ function App({ configured }: { configured: boolean }) {
       ? Math.max(0, Math.floor(tick / 1000 - job.startedAt))
       : null;
   const estEtaSec =
-    active && job?.etaSec != null
+    active && job?.etaSec != null && Number.isFinite(job.etaSec)
       ? Math.max(0, job.etaSec)
-      : active &&
-          elapsedSec != null &&
-          job &&
-          job.progress > 0 &&
-          job.progress < 100
-        ? Math.max(
-            0,
-            Math.round((elapsedSec * (100 - job.progress)) / job.progress),
-          )
-        : null;
+      : null;
+
+  const timingRows = (timings: JobTimings | null | undefined) => {
+    if (!timings) return [];
+    const lang = i18n.language;
+    const fmtOrMissing = (val: number | null | undefined) =>
+      typeof val === "number" && Number.isFinite(val)
+        ? formatDurationMs(val, lang)
+        : t("timingNotMeasured");
+    const rows: { key: string; label: string; value: string; muted?: boolean }[] = [];
+    if (timings.queue_wait_ms != null) {
+      rows.push({
+        key: "queue_wait",
+        label: t("timingQueueWait"),
+        value: formatDurationMs(timings.queue_wait_ms, lang),
+      });
+    }
+    if (timings.execution_ms != null) {
+      rows.push({
+        key: "execution",
+        label: t("timingExecution"),
+        value: formatDurationMs(timings.execution_ms, lang),
+      });
+    }
+    const execStages: [keyof JobTimings, string][] = [
+      ["engine_queue_ms", "timingEngineQueue"],
+      ["preparing_ms", "timingPreparing"],
+      ["loading_ms", "timingLoading"],
+      ["prompt_ms", "timingPrompt"],
+      ["sampling_ms", "timingSampling"],
+      ["decoding_ms", "timingDecoding"],
+      ["saving_ms", "timingSaving"],
+    ];
+    for (const [field, labelKey] of execStages) {
+      const val = timings[field] as number | null | undefined;
+      if (val != null || timings.source !== "mock") {
+        rows.push({
+          key: String(field),
+          label: t(labelKey),
+          value: fmtOrMissing(val),
+          muted: val == null,
+        });
+      }
+    }
+    if (typeof timings.unmeasured_ms === "number" && timings.unmeasured_ms > 50) {
+      rows.push({
+        key: "unmeasured",
+        label: t("timingUnmeasured"),
+        value: formatDurationMs(timings.unmeasured_ms, lang),
+        muted: true,
+      });
+    }
+    if (typeof timings.step_avg_ms === "number" && timings.step_avg_ms > 0) {
+      rows.push({
+        key: "step_avg",
+        label: t("timingStepAvg"),
+        value: formatDurationMs(timings.step_avg_ms, lang),
+      });
+    }
+    return rows;
+  };
 
   const activeCount = queue.active ? 1 : 0;
   const pendingTotal = activeCount + queue.waitingCount;
@@ -528,6 +583,9 @@ function App({ configured }: { configured: boolean }) {
                               ? "phase_" + job.stage
                               : "state_" + job.status,
                           )}
+                          {job.status === "running" &&
+                            job.substage &&
+                            ` (${t("substage_" + job.substage, { defaultValue: job.substage })})`}
                         </strong>
                         {job.progress >= 0 && (
                           <span className="progressPct">{job.progress}%</span>
@@ -551,13 +609,18 @@ function App({ configured }: { configured: boolean }) {
                           style={
                             job.progress >= 0
                               ? {
-                                  width: `${Math.min(100, Math.max(3, job.progress))}%`,
+                                  width: `${Math.min(100, Math.max(job.progress > 0 ? 3 : 0, job.progress))}%`,
                                 }
                               : undefined
                           }
                         />
                       </div>
                       <div className="progressStats">
+                        {job.pass != null && job.pass > 1 && (
+                          <span className="progressChip">
+                            {t("passLabel", { n: job.pass })}
+                          </span>
+                        )}
                         {job.step != null && job.totalSteps != null && (
                           <span className="progressChip">
                             {t("stepProgress", {
@@ -566,6 +629,28 @@ function App({ configured }: { configured: boolean }) {
                             })}
                           </span>
                         )}
+                        {job.step == null &&
+                          job.detailCompleted != null &&
+                          job.detailTotal != null &&
+                          job.detailUnit === "tiles" && (
+                            <span className="progressChip">
+                              {t("tilesProgress", {
+                                done: job.detailCompleted,
+                                total: job.detailTotal,
+                              })}
+                            </span>
+                          )}
+                        {job.step == null &&
+                          job.detailCompleted != null &&
+                          job.detailTotal != null &&
+                          job.detailUnit === "tensors" && (
+                            <span className="progressChip">
+                              {t("tensorsProgress", {
+                                done: job.detailCompleted,
+                                total: job.detailTotal,
+                              })}
+                            </span>
+                          )}
                         {elapsedSec != null && (
                           <span>
                             {t("elapsedTime")}:{" "}
@@ -604,24 +689,78 @@ function App({ configured }: { configured: boolean }) {
                   )}
                 </div>
                 {done && job && (
-                  <div className="heading resultbar">
-                    <div className="resultSummary">
-                      <span className="resultMetaLine">{resultSummary}</span>
-                      <small className="resultSeed">Seed {job.seed}</small>
+                  <>
+                    <div className="heading resultbar">
+                      <div className="resultSummary">
+                        <span className="resultMetaLine">{resultSummary}</span>
+                        <small className="resultSeed">Seed {job.seed}</small>
+                        {job.timings && (
+                          <button
+                            type="button"
+                            className="link timingToggle"
+                            aria-expanded={timingOpen}
+                            onClick={() => setTimingOpen((v) => !v)}
+                          >
+                            <Clock size={14} />
+                            {t("timingBreakdown")}
+                            <ChevronDown
+                              size={14}
+                              className={timingOpen ? "rotated" : ""}
+                            />
+                          </button>
+                        )}
+                      </div>
+                      <a
+                        href={src}
+                        download={
+                          (job.mode === "mock" ? "demo-" : "image-") +
+                          job.seed +
+                          ".png"
+                        }
+                        className="link"
+                      >
+                        <Download />
+                        {t("save")}
+                      </a>
                     </div>
-                    <a
-                      href={src}
-                      download={
-                        (job.mode === "mock" ? "demo-" : "image-") +
-                        job.seed +
-                        ".png"
-                      }
-                      className="link"
-                    >
-                      <Download />
-                      {t("save")}
-                    </a>
-                  </div>
+                    {timingOpen && job.timings && (
+                      <div className="timingPanel" role="region" aria-label={t("timingBreakdown")}>
+                        <div className="timingGrid">
+                          {timingRows(job.timings).map((row) => (
+                            <div
+                              key={row.key}
+                              className={row.muted ? "timingCell muted" : "timingCell"}
+                            >
+                              <span>{row.label}</span>
+                              <b>{row.value}</b>
+                            </div>
+                          ))}
+                        </div>
+                        <small className="timingSourceNote">
+                          {t("timingSource_" + (job.timings.source ?? "polled"))}
+                          {(job.timings.nested_loading_ms != null ||
+                            job.timings.nested_preparing_ms != null) &&
+                            " · " +
+                              t("timingNestedNote", {
+                                load:
+                                  job.timings.nested_loading_ms != null
+                                    ? formatDurationMs(
+                                        job.timings.nested_loading_ms,
+                                        i18n.language,
+                                      )
+                                    : "0",
+                                prep:
+                                  job.timings.nested_preparing_ms != null
+                                    ? formatDurationMs(
+                                        job.timings.nested_preparing_ms,
+                                        i18n.language,
+                                      )
+                                    : "0",
+                              })}
+                        </small>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
               <div className="card">

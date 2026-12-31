@@ -1,0 +1,2 @@
+ALTER TABLE jobs ADD COLUMN enqueued_at REAL;
+ALTER TABLE jobs ADD COLUMN timings TEXT;

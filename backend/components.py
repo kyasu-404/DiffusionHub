@@ -1591,7 +1591,10 @@ def discover_extra_recipes(
     """
     covered_primary: set[str] = set()
     covered_recipes: set[str] = set()
-    for tpl in existing_templates.values():
+    legacy_aliases = {"dmd2", "wai_dmd2", "janku_dmd2"}
+    for pid, tpl in existing_templates.items():
+        if pid in legacy_aliases:
+            continue
         covered_recipes.add(tpl["recipe"])
         comps = tpl.get("initial", {}).get("components") or {}
         for slot_id in ("diffusion_model", "model"):

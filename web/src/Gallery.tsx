@@ -21,6 +21,7 @@ import {
   Cpu,
 } from "lucide-react";
 import type { Submission, Template } from "./Generation";
+import type { JobTimings } from "./Queue";
 import {
   formatCompactDurationMs,
   formatComponentName,
@@ -40,6 +41,7 @@ type Item = {
   engine_version: string | null;
   duration_ms: number | null;
   engine_ms: number | null;
+  timings?: JobTimings | null;
   bytes: number;
   recipe: string | null;
   requested: Submission["settings"] | null;
@@ -558,7 +560,45 @@ export function Gallery({
                   t("engineTime") +
                   " " +
                   formatDurationMs(r.engine_ms, i18n.language)}
+              {r.timings?.queue_wait_ms != null &&
+                " · " +
+                  t("timingQueueWait") +
+                  " " +
+                  formatDurationMs(r.timings.queue_wait_ms, i18n.language)}
             </small>
+            {r.timings && (
+              <div className="galleryTimings">
+                {(
+                  [
+                    ["preparing_ms", "timingPreparing"],
+                    ["loading_ms", "timingLoading"],
+                    ["prompt_ms", "timingPrompt"],
+                    ["sampling_ms", "timingSampling"],
+                    ["decoding_ms", "timingDecoding"],
+                    ["saving_ms", "timingSaving"],
+                    ["unmeasured_ms", "timingUnmeasured"],
+                  ] as const
+                )
+                  .filter(
+                    ([k]) =>
+                      k !== "unmeasured_ms" ||
+                      (typeof r.timings?.[k] === "number" &&
+                        (r.timings[k] as number) > 50),
+                  )
+                  .map(([k, lbl]) => {
+                    const val = r.timings?.[k];
+                    if (val == null && r.timings?.source === "mock") return null;
+                    return (
+                      <small key={k} className={val == null ? "muted" : undefined}>
+                        {t(lbl)}:{" "}
+                        {typeof val === "number"
+                          ? formatDurationMs(val, i18n.language)
+                          : t("timingNotMeasured")}
+                      </small>
+                    );
+                  })}
+              </div>
+            )}
             <small>
               {t("version")} · {r.engine_version ?? t("unknownVersion")}
             </small>

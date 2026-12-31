@@ -485,13 +485,14 @@ def status(job: str):
             g.id AS gallery_id,
             g.trash AS gallery_trash,
             json_extract(g.metadata, '$.duration_ms') AS gallery_duration_ms,
+            json_extract(g.metadata, '$.timings') AS gallery_timings,
             json_extract(g.metadata, '$.confirmed.steps') AS confirmed_steps
             FROM jobs j LEFT JOIN gallery g ON g.job_id=j.id WHERE j.id=?""",
             (job,),
         ).fetchone()
         if not row:
             raise HTTPException(404)
-        item = public(row)
+        item = public(row, live=app.state.store.get_live(job))
         peaks = db.execute(
             "SELECT metrics FROM job_peaks WHERE job_id=?", (job,)
         ).fetchone()

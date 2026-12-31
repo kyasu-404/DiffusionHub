@@ -101,6 +101,7 @@
     "mm-bias-fusion.patch": "1fa68b00a6c5bfd98281fd4e1f67bcaaf757bc5e328a362690848dc349546bd2",
     "norm-fusion.patch": "49b5cc02a3c63588a98729ede46a7c9cc7c9c679251410dbd9f709d1289135b8",
     "sd-conv-probe.patch": "67bfa8f3f007fff5a5ad532e7fad35660e0c10a16ecedc816ac0027fa625bb1a",
+    "sd-progress-timing.patch": "08eea053240f399617aa8415815b3b5c8a7da36a3038100c6927b3869d3609e7",
     "tiles.patch": "3377ef28e3c8d5c68d9cbc5ff1736258cabfec6e961d18219805c0d73075c528"
   },
   "build": {

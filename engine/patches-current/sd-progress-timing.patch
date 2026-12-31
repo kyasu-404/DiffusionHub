@@ -1,0 +1,227 @@
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+index 668b587..d2daca0 100644
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -82,21 +82,111 @@ static void update_job_preview(AsyncGenerationJob& job, const sd_generation_prog
+     job.preview_total_steps = int(progress.total);
+ }
+ 
+-static void update_job_progress(AsyncGenerationJob& job, const char* stage, const char* detail = "", int sample_pass = -1, int64_t completed = 0, int64_t total = 0, const char* unit = "") {
++static std::string timing_bucket_for_stage(std::string_view stage) {
++    if (stage == "queued" || stage == "waiting")
++        return "waiting";
++    if (stage == "loading" || stage == "loading_model")
++        return "loading";
++    if (stage == "preparing" || stage == "executing")
++        return "preparing";
++    if (stage == "prompt_encoding" || stage == "prompt")
++        return "prompt";
++    if (stage == "sampling")
++        return "sampling";
++    if (stage == "vae_decode" || stage == "tiling" || stage == "vae_encode" || stage == "audio_decode")
++        return "decoding";
++    if (stage == "encoding")
++        return "encoding";
++    if (stage == "downloading")
++        return "downloading";
++    return "other";
++}
++
++static void credit_elapsed_timing(AsyncJobProgress& progress, std::chrono::steady_clock::time_point now) {
++    const int64_t dt_ms = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(now - progress.last_updated).count());
++    if (!progress.current_bucket.empty()) {
++        progress.phase_ms[progress.current_bucket] += dt_ms;
++    }
++    if (!progress.nested_stage.empty()) {
++        const int64_t ndt = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(now - progress.nested_started).count());
++        progress.nested_ms[progress.nested_stage] += ndt;
++        progress.nested_stage.clear();
++    }
++    progress.last_updated = now;
++}
++
++static void update_job_progress(AsyncGenerationJob& job, const char* stage, const char* detail = "", int sample_pass = -1, int64_t completed = 0, int64_t total = 0, const char* unit = "", double step_seconds = -1.0) {
+     std::lock_guard<std::mutex> lock(job.progress_mutex);
+-    auto& progress = job.progress;
++    auto& progress       = job.progress;
++    const auto now       = std::chrono::steady_clock::now();
++    const std::string_view sv(stage ? stage : "");
++    const std::string_view dv(detail ? detail : "");
++    const std::string_view uv(unit ? unit : "");
++
++    credit_elapsed_timing(progress, now);
++
++    if (sv == "sampling") {
++        const int next_pass = sample_pass >= 0 ? sample_pass : (progress.sampling_pass > 0 ? progress.sampling_pass : 1);
++        if (next_pass != progress.sampling_pass && progress.sampling_pass > 0) {
++            progress.step_ms.clear();
++            progress.stage_started = now;
++        } else if (progress.current_bucket != "sampling") {
++            progress.stage_started = now;
++        }
++        progress.sampling_pass = next_pass;
++        if (total > 0) {
++            progress.sampling_completed = completed;
++            progress.sampling_total     = total;
++            progress.sampling_active    = completed < total;
++        } else {
++            progress.sampling_active = true;
++        }
++        if (completed > 0 && step_seconds > 0.0) {
++            progress.step_ms.push_back(step_seconds * 1000.0);
++        }
++        progress.stage          = "sampling";
++        progress.detail         = std::string(dv);
++        progress.sample_pass    = next_pass;
++        progress.completed      = completed;
++        progress.total          = total;
++        progress.unit           = uv.empty() ? "steps" : std::string(uv);
++        progress.current_bucket = "sampling";
++        progress.phase_ms.try_emplace("sampling", 0);
++        return;
++    }
++
++    if (progress.sampling_active && (sv == "preparing" || sv == "loading" || sv == "loading_model")) {
++        progress.stage          = "sampling";
++        progress.detail         = std::string(sv == "preparing" ? "preparing" : "loading");
++        progress.sample_pass    = progress.sampling_pass;
++        progress.completed      = progress.sampling_completed;
++        progress.total          = progress.sampling_total;
++        progress.unit           = "steps";
++        progress.current_bucket = "sampling";
++        progress.nested_stage   = progress.detail;
++        progress.nested_started = now;
++        progress.nested_ms.try_emplace(progress.nested_stage, 0);
++        return;
++    }
++
++    if (sv == "vae_decode" || sv == "tiling" || sv == "encoding" || sv == "prompt_encoding" ||
++        sv == "vae_encode" || sv == "audio_decode" || sv == "waiting" || sv == "queued") {
++        progress.sampling_active = false;
++    }
+     if (sample_pass < 0) {
+         sample_pass = progress.sample_pass;
+     }
+-    if (progress.stage != stage || progress.detail != detail || progress.sample_pass != sample_pass) {
+-        progress.stage_started = std::chrono::steady_clock::now();
++    if (progress.stage != sv || progress.detail != dv || progress.sample_pass != sample_pass) {
++        progress.stage_started = now;
+     }
+-    progress.stage       = stage;
+-    progress.detail      = detail;
+-    progress.sample_pass = sample_pass;
+-    progress.completed   = completed;
+-    progress.total       = total;
+-    progress.unit        = unit;
++    progress.stage          = std::string(sv);
++    progress.detail         = std::string(dv);
++    progress.sample_pass    = sample_pass;
++    progress.completed      = completed;
++    progress.total          = total;
++    progress.unit           = std::string(uv);
++    progress.current_bucket = timing_bucket_for_stage(sv);
++    progress.phase_ms.try_emplace(progress.current_bucket, 0);
+ }
+ 
+ // Reports download progress with a smoothed transfer rate. Reused checkpoint bytes count as
+@@ -133,7 +223,10 @@ static std::function<void(const sd::download::Progress&)> download_progress(Asyn
+ 
+ static void finish_job_progress(AsyncGenerationJob& job) {
+     std::lock_guard<std::mutex> lock(job.progress_mutex);
+-    job.progress.finished = std::chrono::steady_clock::now();
++    const auto now = std::chrono::steady_clock::now();
++    credit_elapsed_timing(job.progress, now);
++    job.progress.sampling_active = false;
++    job.progress.finished        = now;
+ }
+ 
+ static void job_progress_callback(const sd_generation_progress_t* progress, void* data) noexcept {
+@@ -143,7 +236,8 @@ static void job_progress_callback(const sd_generation_progress_t* progress, void
+                                    ? static_cast<const sd_sampling_progress_t*>(progress->stage_data)
+                                    : nullptr;
+         update_job_progress(job, progress->stage, progress->detail,
+-                            sampling ? sampling->sample_pass : -1, progress->completed, progress->total, progress->unit);
++                            sampling ? sampling->sample_pass : -1, progress->completed, progress->total, progress->unit,
++                            sampling ? double(sampling->step_seconds) : -1.0);
+         if (sampling)
+             update_job_preview(job, *progress, *sampling);
+     } catch (...) {
+@@ -319,6 +413,38 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
+             {"stage_elapsed_ms", std::chrono::duration_cast<std::chrono::milliseconds>(end - progress.stage_started).count()},
+             {"elapsed_ms", job.started_at == 0 ? 0 : std::max<int64_t>(0, (job.completed_at == 0 ? unix_timestamp_now_ms() : job.completed_at) - job.started_at)},
+         };
++        auto phases = progress.phase_ms;
++        auto nested = progress.nested_ms;
++        if (progress.finished == std::chrono::steady_clock::time_point{}) {
++            const int64_t live_dt = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(end - progress.last_updated).count());
++            if (!progress.current_bucket.empty()) {
++                phases[progress.current_bucket] += live_dt;
++            }
++            if (!progress.nested_stage.empty()) {
++                const int64_t live_ndt = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(end - progress.nested_started).count());
++                nested[progress.nested_stage] += live_ndt;
++            }
++        }
++        const auto opt_ms = [](const std::unordered_map<std::string, int64_t>& m, const char* key) -> json {
++            auto it = m.find(key);
++            return it == m.end() ? json(nullptr) : json(it->second);
++        };
++        result["progress"]["timings"] = {
++            {"waiting_ms", opt_ms(phases, "waiting")},
++            {"preparing_ms", opt_ms(phases, "preparing")},
++            {"loading_ms", opt_ms(phases, "loading")},
++            {"prompt_ms", opt_ms(phases, "prompt")},
++            {"sampling_ms", opt_ms(phases, "sampling")},
++            {"decoding_ms", opt_ms(phases, "decoding")},
++            {"encoding_ms", opt_ms(phases, "encoding")},
++            {"other_ms", opt_ms(phases, "other")},
++            {"nested_loading_ms", opt_ms(nested, "loading")},
++            {"nested_preparing_ms", opt_ms(nested, "preparing")},
++            {"step_ms", progress.step_ms},
++            {"sampling_completed", progress.sampling_total > 0 ? json(progress.sampling_completed) : json(nullptr)},
++            {"sampling_total", progress.sampling_total > 0 ? json(progress.sampling_total) : json(nullptr)},
++            {"sampling_pass", progress.sampling_pass > 0 ? json(progress.sampling_pass) : json(nullptr)},
++        };
+     }
+ 
+     if (job.status == AsyncJobStatus::Queued) {
+diff --git a/examples/server/async_jobs.h b/examples/server/async_jobs.h
+index 8355573..cb7097e 100644
+--- a/examples/server/async_jobs.h
++++ b/examples/server/async_jobs.h
+@@ -45,6 +45,17 @@ struct AsyncJobProgress {
+     // Transfer rate in bytes per second while downloading.
+     double rate = 0;
+     std::chrono::steady_clock::time_point rate_updated{};
++    std::chrono::steady_clock::time_point last_updated = std::chrono::steady_clock::now();
++    bool sampling_active                               = false;
++    int sampling_pass                                  = 0;
++    int64_t sampling_completed                         = 0;
++    int64_t sampling_total                             = 0;
++    std::vector<double> step_ms;
++    std::unordered_map<std::string, int64_t> phase_ms;
++    std::unordered_map<std::string, int64_t> nested_ms;
++    std::string current_bucket = "queued";
++    std::string nested_stage;
++    std::chrono::steady_clock::time_point nested_started{};
+ };
+ 
+ struct DglJobInput {
+diff --git a/src/dgl/ops/prompt.cpp b/src/dgl/ops/prompt.cpp
+index cf4b438..dc58897 100644
+--- a/src/dgl/ops/prompt.cpp
++++ b/src/dgl/ops/prompt.cpp
+@@ -1,4 +1,5 @@
+ #include "dgl/ops/prompt.h"
++#include "dgl/run_events.h"
+ 
+ #include <algorithm>
+ #include <filesystem>
+@@ -94,6 +95,7 @@ namespace sd::dgl::ops {
+         }
+         models::Model::ExecutionScope scope(model);
+         scope.require_ready();
++        report_run_progress("prompt_encoding");
+         ConditionerParams params;
+         params.text          = options.text;
+         params.width         = options.width;

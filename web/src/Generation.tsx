@@ -104,7 +104,8 @@ export type Template = {
   requiredAny: string[][];
   decoder?: {
     default: DecoderChoice;
-    autoSlot: "vae" | "tae" | null;
+    autoSlot: "builtin" | "vae" | "tae" | null;
+    builtinVae?: boolean;
     vae: string | null;
     tae: string | null;
   };
@@ -514,19 +515,54 @@ export function Generation({
 
   const vaeSlot = p.slots.find((slot) => slot.id === "vae");
   const taeSlot = p.slots.find((slot) => slot.id === "tae");
-  const defaultVae = p.decoder?.vae ?? vaeSlot?.recommended ?? vaeSlot?.choices[0] ?? null;
-  const defaultTae = p.decoder?.tae ?? taeSlot?.recommended ?? taeSlot?.choices[0] ?? null;
-  const showDecoder = !!(vaeSlot || taeSlot);
+  const hasBuiltinVae = !!p.decoder?.builtinVae;
+  const defaultVae =
+    p.decoder?.vae ?? vaeSlot?.recommended ?? vaeSlot?.choices[0] ?? null;
+  const defaultTae =
+    p.decoder?.tae ?? taeSlot?.recommended ?? taeSlot?.choices[0] ?? null;
+  const hasFullVae = hasBuiltinVae || !!defaultVae;
+  const showDecoder = !!(vaeSlot || taeSlot || hasBuiltinVae);
   const activeDecoder: DecoderChoice =
     draft.decoderMode ??
-    (components.tae ? "tae" : components.vae ? "auto" : "auto");
+    (components.tae ? "tae" : components.vae ? "vae" : "auto");
   const isExperimental =
     p.id === "dmd2" || p.id === "wai_dmd2" || p.id === "janku_dmd2";
   const effectiveTiling = p.tilingLocked ? true : s.vae_tiling;
 
+  // Determine model architecture strictly from template metadata (never assume unknown == SDXL)
+  const effectiveArch =
+    p.architecture ??
+    (p.id === "qwen"
+      ? "qwen_image"
+      : p.id === "zimage"
+        ? "z_image"
+        : p.id === "wai" ||
+            p.id === "janku" ||
+            p.id === "wai_dmd2" ||
+            p.id === "janku_dmd2" ||
+            p.id === "dmd2"
+          ? "sdxl"
+          : "unknown");
+  const isSdxl = effectiveArch === "sdxl";
+  const isQwen = effectiveArch === "qwen_image";
+  const isZImage = effectiveArch === "z_image";
+  const supportsPresets = isSdxl || isQwen || isZImage;
+
   const fallbackAccel = (
     kind: "dmd2" | "lightning" | "qwen_4step" | "qwen_8step",
   ) => {
+    if (
+      (kind === "dmd2" || kind === "lightning") &&
+      !isSdxl
+    ) {
+      return null;
+    }
+    if (
+      (kind === "qwen_4step" || kind === "qwen_8step") &&
+      !isQwen
+    ) {
+      return null;
+    }
     for (const item of p.loras) {
       const low = item.toLowerCase();
       const compact = low.replace(/[-_\s]+/g, "");
@@ -554,22 +590,26 @@ export function Generation({
     }
     return null;
   };
-  const dmd2Lora =
-    p.accelerators && "dmd2" in p.accelerators
+  const dmd2Lora = isSdxl
+    ? p.accelerators && "dmd2" in p.accelerators
       ? p.accelerators.dmd2
-      : fallbackAccel("dmd2");
-  const lightningLora =
-    p.accelerators && "lightning" in p.accelerators
+      : fallbackAccel("dmd2")
+    : null;
+  const lightningLora = isSdxl
+    ? p.accelerators && "lightning" in p.accelerators
       ? p.accelerators.lightning
-      : fallbackAccel("lightning");
-  const qwen4Lora =
-    p.accelerators && "qwen_4step" in p.accelerators
+      : fallbackAccel("lightning")
+    : null;
+  const qwen4Lora = isQwen
+    ? p.accelerators && "qwen_4step" in p.accelerators
       ? p.accelerators.qwen_4step
-      : fallbackAccel("qwen_4step");
-  const qwen8Lora =
-    p.accelerators && "qwen_8step" in p.accelerators
+      : fallbackAccel("qwen_4step")
+    : null;
+  const qwen8Lora = isQwen
+    ? p.accelerators && "qwen_8step" in p.accelerators
       ? p.accelerators.qwen_8step
-      : fallbackAccel("qwen_8step");
+      : fallbackAccel("qwen_8step")
+    : null;
   const hasDmd2 = !!dmd2Lora && loras.some((l) => l.path === dmd2Lora);
   const hasLightning =
     !!lightningLora && loras.some((l) => l.path === lightningLora);
@@ -587,7 +627,7 @@ export function Generation({
     unavailableReason: string | null;
     hint: string;
     decoderMode: "vae" | "tae";
-    decoderSlot: "vae" | "tae" | null;
+    decoderSlot: "builtin" | "vae" | "tae" | null;
     decoderFile: string | null;
     width: number;
     height: number;
@@ -606,16 +646,18 @@ export function Generation({
     const pickScheduler = (pref: string[]) =>
       pref.find((x) => p.schedulers.includes(x)) ?? s.scheduler;
 
-    if (p.id === "zimage") {
+    if (isZImage) {
       const useTae = kind === "speed" && !!defaultTae;
-      const decoderSlot: "vae" | "tae" | null = useTae
+      const decoderSlot: "builtin" | "vae" | "tae" | null = useTae
         ? "tae"
-        : defaultVae
-          ? "vae"
-          : null;
-      const decoderFile = useTae ? defaultTae : defaultVae;
+        : hasBuiltinVae
+          ? "builtin"
+          : defaultVae
+            ? "vae"
+            : null;
+      const decoderFile = useTae ? defaultTae : hasBuiltinVae ? null : defaultVae;
       const unavailableReason =
-        showDecoder && !decoderFile ? t("presetNeedsFullVae") : null;
+        showDecoder && !useTae && !hasFullVae ? t("presetNeedsFullVae") : null;
       const width = kind === "quality" ? 1024 : 768;
       const height = kind === "quality" ? 1024 : 768;
       const steps = kind === "speed" ? 4 : 8;
@@ -642,7 +684,7 @@ export function Generation({
       };
     }
 
-    if (p.id === "qwen") {
+    if (isQwen) {
       if (kind === "speed") {
         const unavailableReason = !qwen4Lora
           ? t("presetNeedsQwen4")
@@ -668,7 +710,7 @@ export function Generation({
       const needLora = kind === "quality" ? qwen8Lora : qwen4Lora;
       const steps = kind === "quality" ? 8 : 4;
       const unavailableReason =
-        showDecoder && !defaultVae
+        showDecoder && !hasFullVae
           ? t("presetNeedsFullVae")
           : !needLora
             ? t(kind === "quality" ? "presetNeedsQwen8" : "presetNeedsQwen4")
@@ -678,8 +720,8 @@ export function Generation({
         unavailableReason,
         hint: `${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: steps })}`,
         decoderMode: "vae",
-        decoderSlot: defaultVae ? "vae" : null,
-        decoderFile: defaultVae,
+        decoderSlot: hasBuiltinVae ? "builtin" : defaultVae ? "vae" : null,
+        decoderFile: hasBuiltinVae ? null : defaultVae,
         width: 1024,
         height: 1024,
         steps,
@@ -690,17 +732,43 @@ export function Generation({
       };
     }
 
-    // SDXL profiles (wai, janku, etc.)
+    if (!isSdxl) {
+      return {
+        available: false,
+        unavailableReason: t("presetNeedsAccelMissing"),
+        hint: "",
+        decoderMode: "vae",
+        decoderSlot: null,
+        decoderFile: null,
+        width: s.width,
+        height: s.height,
+        steps: s.steps,
+        cfg: s.cfg,
+        sampler: s.sampler,
+        scheduler: s.scheduler,
+        loras: [],
+      };
+    }
+
+    // SDXL profiles (built-in wai/janku and dynamically discovered SDXL checkpoints like WAI v17)
+    const fullVaeLabel = hasBuiltinVae ? t("decoder_builtin") : "Full VAE";
+    const fullDecoderSlot: "builtin" | "vae" | null = hasBuiltinVae
+      ? "builtin"
+      : defaultVae
+        ? "vae"
+        : null;
+    const fullDecoderFile = hasBuiltinVae ? null : defaultVae;
+
     if (kind === "quality") {
       const unavailableReason =
-        showDecoder && !defaultVae ? t("presetNeedsFullVae") : null;
+        showDecoder && !hasFullVae ? t("presetNeedsFullVae") : null;
       return {
         available: unavailableReason === null,
         unavailableReason,
-        hint: `${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: 20 })} · ${t("presetNoLora")}`,
+        hint: `${showDecoder ? `${fullVaeLabel} · ` : ""}${t("presetSteps", { n: 20 })} · ${t("presetNoLora")}`,
         decoderMode: "vae",
-        decoderSlot: defaultVae ? "vae" : null,
-        decoderFile: defaultVae,
+        decoderSlot: fullDecoderSlot,
+        decoderFile: fullDecoderFile,
         width: 1024,
         height: 1024,
         steps: 20,
@@ -724,7 +792,7 @@ export function Generation({
 
     if (kind === "balanced") {
       const unavailableReason =
-        showDecoder && !defaultVae
+        showDecoder && !hasFullVae
           ? t("presetNeedsFullVae")
           : !accel
             ? t("presetNeedsSdxlAccel")
@@ -732,10 +800,10 @@ export function Generation({
       return {
         available: unavailableReason === null,
         unavailableReason,
-        hint: `${showDecoder ? "Full VAE · " : ""}${accelLabel} · ${t("presetSteps", { n: accelSteps })}`,
+        hint: `${showDecoder ? `${fullVaeLabel} · ` : ""}${accelLabel} · ${t("presetSteps", { n: accelSteps })}`,
         decoderMode: "vae",
-        decoderSlot: defaultVae ? "vae" : null,
-        decoderFile: defaultVae,
+        decoderSlot: fullDecoderSlot,
+        decoderFile: fullDecoderFile,
         width: 1024,
         height: 1024,
         steps: accelSteps,
@@ -775,22 +843,25 @@ export function Generation({
   };
 
   const activePreset: "quality" | "balanced" | "speed" | null = (() => {
+    if (!supportsPresets) return null;
     for (const kind of ["speed", "balanced", "quality"] as const) {
       const rp = resolvedPresets[kind];
       if (!rp.available) continue;
       const decoderOk =
         rp.decoderSlot === "tae"
           ? usingTae
-          : rp.decoderSlot === "vae"
-            ? !usingTae && (!showDecoder || !!components.vae)
-            : true;
+          : rp.decoderSlot === "builtin"
+            ? !usingTae && !components.vae
+            : rp.decoderSlot === "vae"
+              ? !usingTae && (!showDecoder || !!components.vae)
+              : true;
       if (!decoderOk) continue;
       const loraOk =
         rp.loras.length === 0
           ? loras.length === 0
           : loras.some((l) => l.path === rp.loras[0].path);
       if (!loraOk) continue;
-      if (p.id === "zimage") {
+      if (isZImage) {
         if (kind === "speed" && s.steps <= 5) return "speed";
         if (kind === "quality" && (s.width >= 1024 || s.height >= 1024))
           return "quality";
@@ -805,7 +876,7 @@ export function Generation({
           return "balanced";
         continue;
       }
-      if (p.id === "qwen") return kind;
+      if (isQwen) return kind;
       if (kind === "quality") {
         if (s.cfg >= 3 && s.steps >= 16) return "quality";
       } else if (s.steps === rp.steps && s.cfg <= 2) {
@@ -862,9 +933,7 @@ export function Generation({
     const fallbackArch =
       item.architecture && item.architecture !== "unknown"
         ? item.architecture.replace("_", "-").toUpperCase()
-        : item.id === "qwen"
-          ? "GGUF"
-          : "SDXL";
+        : item.recipe || "Custom";
     return t("modelDesc_" + item.id, {
       defaultValue: fallbackArch,
     });
@@ -879,16 +948,25 @@ export function Generation({
           ? components.tae
           : defaultTae;
       delete next.vae;
-    } else if (modeChoice === "vae" && defaultVae) {
-      next.vae =
-        components.vae && (vaeSlot?.choices.includes(components.vae) || showAll)
-          ? components.vae
-          : defaultVae;
+    } else if (modeChoice === "vae" && hasFullVae) {
       delete next.tae;
+      if (hasBuiltinVae) {
+        delete next.vae;
+      } else if (defaultVae) {
+        next.vae =
+          components.vae && (vaeSlot?.choices.includes(components.vae) || showAll)
+            ? components.vae
+            : defaultVae;
+      }
       if (p.tiling) nextSettings = { ...s, vae_tiling: true };
     } else {
-      const autoSlot = p.decoder?.autoSlot ?? (defaultVae ? "vae" : "tae");
-      if (autoSlot === "tae" && defaultTae) {
+      const autoSlot =
+        p.decoder?.autoSlot ??
+        (hasBuiltinVae ? "builtin" : defaultVae ? "vae" : "tae");
+      if (autoSlot === "builtin") {
+        delete next.vae;
+        delete next.tae;
+      } else if (autoSlot === "tae" && defaultTae) {
         next.tae = defaultTae;
         delete next.vae;
       } else if (defaultVae) {
@@ -906,6 +984,9 @@ export function Generation({
     if (rp.decoderSlot === "tae" && rp.decoderFile) {
       nextComp.tae = rp.decoderFile;
       delete nextComp.vae;
+    } else if (rp.decoderSlot === "builtin") {
+      delete nextComp.vae;
+      delete nextComp.tae;
     } else if (rp.decoderSlot === "vae" && rp.decoderFile) {
       nextComp.vae = rp.decoderFile;
       delete nextComp.tae;
@@ -977,7 +1058,7 @@ export function Generation({
     const recComps = { ...(p.recommended?.components ?? p.initial.components) };
     let recLoras = [...(p.recommended?.loras ?? p.initial.loras)];
     // Respect active acceleration choice on SDXL if user explicitly picked DMD2 or Lightning
-    if (p.id !== "qwen" && p.id !== "zimage") {
+    if (isSdxl) {
       if (activeAccel === "dmd2" && dmd2Lora) {
         recLoras = [{ path: dmd2Lora, multiplier: 1 }];
       } else if (activeAccel === "lightning" && lightningLora) {
@@ -1284,10 +1365,7 @@ export function Generation({
           <small className="warning">{t("dmdWarning")}</small>
         )}
       </div>
-      {(p.id === "wai" ||
-        p.id === "janku" ||
-        p.id === "qwen" ||
-        p.id === "zimage") && (
+      {supportsPresets && (
         <div className="presetRow">
           <div className="heading">
             <small>{t("presets")}</small>
@@ -1315,53 +1393,49 @@ export function Generation({
               );
             })}
           </div>
-          {p.id !== "qwen" &&
-            p.id !== "zimage" &&
-            (dmd2Lora || lightningLora) && (
-              <div className="accelRow">
-                <small>{t("accelProfile")}</small>
-                <div className="accelPills">
+          {isSdxl && (dmd2Lora || lightningLora) && (
+            <div className="accelRow">
+              <small>{t("accelProfile")}</small>
+              <div className="accelPills">
+                <button
+                  type="button"
+                  aria-pressed={activeAccel === "none"}
+                  className={
+                    activeAccel === "none" ? "accelPill active" : "accelPill"
+                  }
+                  onClick={() => applyAcceleration("none")}
+                >
+                  {t("accel_none")}
+                </button>
+                {dmd2Lora && (
                   <button
                     type="button"
-                    aria-pressed={activeAccel === "none"}
+                    aria-pressed={activeAccel === "dmd2"}
                     className={
-                      activeAccel === "none" ? "accelPill active" : "accelPill"
+                      activeAccel === "dmd2" ? "accelPill active" : "accelPill"
                     }
-                    onClick={() => applyAcceleration("none")}
+                    onClick={() => applyAcceleration("dmd2")}
                   >
-                    {t("accel_none")}
+                    {t("accel_dmd2")}
                   </button>
-                  {dmd2Lora && (
-                    <button
-                      type="button"
-                      aria-pressed={activeAccel === "dmd2"}
-                      className={
-                        activeAccel === "dmd2"
-                          ? "accelPill active"
-                          : "accelPill"
-                      }
-                      onClick={() => applyAcceleration("dmd2")}
-                    >
-                      {t("accel_dmd2")}
-                    </button>
-                  )}
-                  {lightningLora && (
-                    <button
-                      type="button"
-                      aria-pressed={activeAccel === "lightning"}
-                      className={
-                        activeAccel === "lightning"
-                          ? "accelPill active"
-                          : "accelPill"
-                      }
-                      onClick={() => applyAcceleration("lightning")}
-                    >
-                      {t("accel_lightning")}
-                    </button>
-                  )}
-                </div>
+                )}
+                {lightningLora && (
+                  <button
+                    type="button"
+                    aria-pressed={activeAccel === "lightning"}
+                    className={
+                      activeAccel === "lightning"
+                        ? "accelPill active"
+                        : "accelPill"
+                    }
+                    onClick={() => applyAcceleration("lightning")}
+                  >
+                    {t("accel_lightning")}
+                  </button>
+                )}
               </div>
-            )}
+            </div>
+          )}
         </div>
       )}
       <div>
@@ -1474,13 +1548,16 @@ export function Generation({
             onChange={(e) => selectDecoder(e.target.value as DecoderChoice)}
           >
             <option value="auto">{t("decoder_auto")}</option>
-            <option value="vae" disabled={!defaultVae}>
-              {t("decoder_vae")}
+            <option value="vae" disabled={!hasFullVae}>
+              {hasBuiltinVae ? t("decoder_builtin") : t("decoder_vae")}
             </option>
             <option value="tae" disabled={!defaultTae}>
               {t("decoder_tae")}
             </option>
           </select>
+          {hasBuiltinVae && !components.tae && !components.vae && (
+            <small>{t("decoderBuiltinNote")}</small>
+          )}
           {activeDecoder === "tae" && defaultTae && (
             <small className="warning" title={components.tae ?? defaultTae}>
               {t("decoderTaeNote")} (

@@ -1,8 +1,10 @@
 import errno
+import json
 import logging
 import os
 import sqlite3
 import time
+from datetime import UTC, datetime
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -120,8 +122,26 @@ class Worker:
         path = self.store.image(job)
         started = time.monotonic()
         started_wall = time.time()
+        queue_wait_ms: int | None = None
+        if not recovering:
+            enqueued_at = dict(row).get("enqueued_at")
+            if isinstance(enqueued_at, (int, float)) and enqueued_at > 0:
+                queue_wait_ms = max(
+                    0, round((started_wall - float(enqueued_at)) * 1000)
+                )
+            elif row["created_at"]:
+                try:
+                    dt = datetime.strptime(
+                        str(row["created_at"]), "%Y-%m-%d %H:%M:%S"
+                    ).replace(tzinfo=UTC)
+                    queue_wait_ms = max(
+                        0, round((started_wall - dt.timestamp()) * 1000)
+                    )
+                except ValueError:
+                    queue_wait_ms = None
         run = None
         error = None
+        save_ms: int | None = None
         try:
             request = Snapshot.model_validate_json(row["snapshot"])
             if request.mode != self.engine.mode:
@@ -132,9 +152,15 @@ class Worker:
             self.store.set_live(
                 job,
                 startedAt=started_wall,
+                stageStartedAt=started_wall,
                 step=None,
                 totalSteps=total_steps,
                 etaSec=None,
+                substage=None,
+                detailCompleted=None,
+                detailTotal=None,
+                detailUnit=None,
+                **{"pass": None},
             )
             if recovering and self.recover_file(path):
                 status = "done"
@@ -161,7 +187,9 @@ class Worker:
                 if png is None:
                     status = "review"
                 else:
+                    t_save0 = time.monotonic()
                     save(path, png)
+                    save_ms = round((time.monotonic() - t_save0) * 1000)
                     status = "done"
         except Suspended:
             return False
@@ -185,14 +213,55 @@ class Worker:
             )
         record = None
         duration = None
+        timings_payload = None
         if status == "done":
             duration = (
                 None if recovering else round(1000 * (time.monotonic() - started))
             )
+            observed = dict(run.observed) if run else {}
+            raw_t = observed.get("timings")
+            if isinstance(raw_t, dict) or duration is not None:
+                base_t = dict(raw_t) if isinstance(raw_t, dict) else {}
+                if self.engine.mode == "mock":
+                    base_t.setdefault("source", "mock")
+                else:
+                    base_t.setdefault("source", "polled")
+                base_t["queue_wait_ms"] = queue_wait_ms
+                base_t["execution_ms"] = duration
+                if duration is not None and queue_wait_ms is not None:
+                    base_t["total_ms"] = duration + queue_wait_ms
+                elif duration is not None:
+                    base_t["total_ms"] = duration
+                if save_ms is not None:
+                    prev_save = base_t.get("saving_ms")
+                    base_t["saving_ms"] = (
+                        (int(prev_save) + save_ms)
+                        if isinstance(prev_save, (int, float))
+                        else save_ms
+                    )
+                if duration is not None:
+                    measured_parts = [
+                        base_t[k]
+                        for k in (
+                            "engine_queue_ms",
+                            "preparing_ms",
+                            "loading_ms",
+                            "prompt_ms",
+                            "sampling_ms",
+                            "decoding_ms",
+                            "saving_ms",
+                        )
+                        if isinstance(base_t.get(k), (int, float)) and base_t[k] >= 0
+                    ]
+                    if measured_parts:
+                        rem = duration - round(sum(measured_parts))
+                        base_t["unmeasured_ms"] = max(0, rem)
+                    else:
+                        base_t["unmeasured_ms"] = duration
+                timings_payload = base_t
+                observed["timings"] = timings_payload
             try:
-                record = history.prepare(
-                    self.store, job, request, duration, run.observed if run else {}
-                )
+                record = history.prepare(self.store, job, request, duration, observed)
             except (OSError, ValueError, SyntaxError):
                 log.warning("Gallery indexing deferred for %s", job)
         # This transaction may fail after rename. The next step checks disk first.
@@ -203,6 +272,11 @@ class Worker:
             finish(db, job, status, error)
             if duration is not None:
                 db.execute("UPDATE jobs SET duration_ms=? WHERE id=?", (duration, job))
+            if timings_payload is not None:
+                db.execute(
+                    "UPDATE jobs SET timings=? WHERE id=?",
+                    (json.dumps(timings_payload), job),
+                )
             if record:
                 history.index(db, record, local_snap=request)
         return True
@@ -246,11 +320,18 @@ class Worker:
         step=None,
         total_steps=None,
         eta_s=None,
+        substage=None,
+        sample_pass=None,
+        detail_completed=None,
+        detail_total=None,
+        detail_unit=None,
     ):
         live = self.store.get_live(job) or {}
         started_at = live.get("startedAt")
         resolved_total = (
-            total_steps if total_steps is not None else live.get("totalSteps")
+            total_steps
+            if total_steps is not None
+            else (live.get("totalSteps") if stage in ("sampling", None) else None)
         )
         resolved_step = step
         if (
@@ -266,6 +347,7 @@ class Worker:
         resolved_eta = eta_s
         if (
             resolved_eta is None
+            and self.engine.mode == "mock"
             and started_at is not None
             and isinstance(value, int)
             and 0 < value < 100
@@ -273,14 +355,50 @@ class Worker:
             elapsed = max(0.0, time.time() - started_at)
             if elapsed >= 0.5:
                 resolved_eta = round(elapsed * (100 - value) / value, 1)
-        prev_step = live.get("step")
+
+        prev_sig = (
+            live.get("step"),
+            live.get("totalSteps"),
+            live.get("etaSec"),
+            live.get("substage"),
+            live.get("pass"),
+            live.get("detailCompleted"),
+            live.get("detailTotal"),
+            live.get("detailUnit"),
+        )
+        prev_stage = live.get("_stage")
+        stage_started_at = (
+            live.get("stageStartedAt")
+            if prev_stage == stage and live.get("stageStartedAt") is not None
+            else time.time()
+        )
+        next_eta = (
+            round(float(resolved_eta), 1)
+            if isinstance(resolved_eta, (int, float))
+            else None
+        )
         self.store.set_live(
             job,
+            _stage=stage,
+            stageStartedAt=stage_started_at,
             step=resolved_step,
-            totalSteps=resolved_total,
-            etaSec=round(resolved_eta, 1)
-            if isinstance(resolved_eta, (int, float))
-            else None,
+            totalSteps=resolved_total if stage in ("sampling", None) else None,
+            etaSec=next_eta,
+            substage=substage,
+            detailCompleted=detail_completed,
+            detailTotal=detail_total,
+            detailUnit=detail_unit,
+            **{"pass": sample_pass},
+        )
+        next_sig = (
+            resolved_step,
+            resolved_total if stage in ("sampling", None) else None,
+            next_eta,
+            substage,
+            sample_pass,
+            detail_completed,
+            detail_total,
+            detail_unit,
         )
         with self.store.connect(write=True) as db:
             cur = db.execute(
@@ -288,5 +406,5 @@ class Worker:
                 WHERE id=? AND (progress!=? OR stage IS NOT ? OR can_cancel!=coalesce(?,can_cancel))""",
                 (value, stage, can_cancel, job, value, stage, can_cancel),
             )
-            if cur.rowcount == 0 and resolved_step != prev_step:
+            if cur.rowcount == 0 and next_sig != prev_sig:
                 db.execute("UPDATE queue SET revision=revision+1")

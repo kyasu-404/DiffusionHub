@@ -15,6 +15,27 @@ import {
 import type { Submission } from "./Generation";
 import { formatCompactDurationMs, formatSeconds } from "./format";
 
+export type JobTimings = {
+  source?: "engine" | "polled" | "mock";
+  queue_wait_ms?: number | null;
+  execution_ms?: number | null;
+  total_ms?: number | null;
+  engine_queue_ms?: number | null;
+  preparing_ms?: number | null;
+  loading_ms?: number | null;
+  prompt_ms?: number | null;
+  sampling_ms?: number | null;
+  decoding_ms?: number | null;
+  saving_ms?: number | null;
+  unmeasured_ms?: number | null;
+  nested_loading_ms?: number | null;
+  nested_preparing_ms?: number | null;
+  steps_completed?: number | null;
+  steps_total?: number | null;
+  passes?: number | null;
+  step_avg_ms?: number | null;
+};
+
 export type Job = {
   size: [number, number];
   id: string;
@@ -36,12 +57,19 @@ export type Job = {
   mode: string;
   steps?: number | null;
   durationMs?: number | null;
+  timings?: JobTimings | null;
   trashed?: boolean;
   hasImage?: boolean;
   step?: number;
   totalSteps?: number;
   startedAt?: number;
+  stageStartedAt?: number;
   etaSec?: number;
+  substage?: string | null;
+  pass?: number;
+  detailCompleted?: number;
+  detailTotal?: number;
+  detailUnit?: string;
 };
 type State = {
   paused: boolean;
@@ -354,6 +382,12 @@ export function Queue({
                     j.step != null &&
                     j.totalSteps != null &&
                     ` · ${j.step}/${j.totalSteps}`}
+                  {running &&
+                    j.step == null &&
+                    j.detailCompleted != null &&
+                    j.detailTotal != null &&
+                    j.detailUnit === "tiles" &&
+                    ` · ${j.detailCompleted}/${j.detailTotal}`}
                   {running && j.progress >= 0 && ` · ${j.progress}%`}
                   {running &&
                     j.etaSec != null &&

@@ -9,9 +9,18 @@ const colors: Record<string, string[]> = {
   dmd2: ["#7d66c2", "#f9cf9f", "#9e7fd1", "#6856a5", "#443678", "#231c47"],
   empty: ["#b8a5ff", "#ffe0d9", "#c9aff7", "#a485ef", "#8060d7", "#563aa9"],
 };
+function pickPalette(name: string): string[] {
+  if (colors[name]) return colors[name];
+  const low = name.toLowerCase();
+  if (low.includes("wai") || low.includes("illustrious"))
+    return ["#f26d99", "#ffe0c2", "#f08898", "#c94874", "#7b2c54", "#3d193d"];
+  if (low.includes("qwen")) return colors.qwen;
+  if (low.includes("zimage") || low.includes("z_image")) return colors.zimage;
+  return colors.empty;
+}
 export function Art({ name }: { name: string }) {
   const id = useId();
-  const [sky, haze, far, mid, near, trees] = colors[name] || colors.empty;
+  const [sky, haze, far, mid, near, trees] = pickPalette(name);
   return (
     <svg
       viewBox="0 0 180 130"

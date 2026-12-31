@@ -109,6 +109,27 @@ class Actual(Fields):
     scheduler: str | None = None
 
 
+class Timings(Fields):
+    source: Literal["engine", "polled", "mock"] = "polled"
+    queue_wait_ms: int | None = None
+    execution_ms: int | None = None
+    total_ms: int | None = None
+    engine_queue_ms: int | None = None
+    preparing_ms: int | None = None
+    loading_ms: int | None = None
+    prompt_ms: int | None = None
+    sampling_ms: int | None = None
+    decoding_ms: int | None = None
+    saving_ms: int | None = None
+    unmeasured_ms: int | None = None
+    nested_loading_ms: int | None = None
+    nested_preparing_ms: int | None = None
+    steps_completed: int | None = None
+    steps_total: int | None = None
+    passes: int | None = None
+    step_avg_ms: float | None = None
+
+
 class Record(Fields):
     schema_version: Literal[1] = 1
     id: str = Field(pattern="^[a-f0-9]{32}$")
@@ -120,6 +141,7 @@ class Record(Fields):
     engine_version: str | None
     duration_ms: int | None
     engine_ms: int | None = None
+    timings: Timings | None = None
     bytes: int
     profile: str
     prompt: str
@@ -209,6 +231,15 @@ def prepare(store, job, snap, duration=None, observed=None):
     width, height = inspect_png(data)
     observed = dict(observed or {})
     engine_ms = observed.pop("engine_ms", None)
+    raw_timings = observed.pop("timings", None)
+    timings_obj = None
+    if isinstance(raw_timings, Timings):
+        timings_obj = raw_timings
+    elif isinstance(raw_timings, dict):
+        try:
+            timings_obj = Timings.model_validate(raw_timings)
+        except ValueError:
+            timings_obj = None
     if snap.mode == "mock":
         observed["seed"] = snap.seed
     adapters = list(snap.loras)
@@ -219,7 +250,10 @@ def prepare(store, job, snap, duration=None, observed=None):
         "wai": "v8",
         "janku": "v5",
         "zimage": "v2-Q8_0",
+        "recipe_wai-illustrious-v17": "v17.0",
     }.get(snap.profile)
+    if version is None and snap.recipe == "wai-illustrious-v17":
+        version = "v17.0"
     engine = (
         "DiffusionHub mock 1"
         if snap.mode == "mock"
@@ -241,6 +275,7 @@ def prepare(store, job, snap, duration=None, observed=None):
             engine_version=engine,
             duration_ms=duration,
             engine_ms=engine_ms,
+            timings=timings_obj,
             bytes=len(data),
             profile=snap.profile,
             prompt=snap.prompt,

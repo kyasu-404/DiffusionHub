@@ -231,6 +231,7 @@ export function formatProfileName(id: string): string {
   const map: Record<string, string> = {
     wai: "WAI Illustrious v8",
     wai_dmd2: "WAI Illustrious v8",
+    "recipe_wai-illustrious-v17": "WAI Illustrious v17.0",
     janku: "Janku v5",
     janku_dmd2: "Janku v5",
     zimage: "Z-Image Turbo v2",

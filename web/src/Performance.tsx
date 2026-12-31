@@ -50,6 +50,7 @@ type CompareResult = {
     title: string;
     profile: string;
     fixture: boolean;
+    execution_path?: string | null;
     variant: string;
     summary: VariantSummary;
     image_url: string | null;
@@ -59,11 +60,13 @@ type CompareResult = {
     title: string;
     profile: string;
     fixture: boolean;
+    execution_path?: string | null;
     variant: string;
     summary: VariantSummary;
     image_url: string | null;
   };
   same_model?: boolean;
+  mixed_execution_paths?: boolean;
   image_warning?: "different_models" | "different_images" | null;
   stages: Record<
     string,
@@ -114,7 +117,7 @@ type BenchRecord = {
   status: "running" | "done" | "cancelled" | "aborted" | "failed";
   fixture: boolean;
   fast: boolean;
-  profile: "wai" | "janku" | "qwen";
+  profile: "wai" | "janku" | "qwen" | "zimage";
   title: string;
   config?: Record<string, unknown>;
   metadata?: {
@@ -194,7 +197,7 @@ function fmtStat(
 export function Performance() {
   const { t, i18n } = useTranslation();
   const [series, setSeries] = useState<"existing" | "ab" | "sweep">("ab");
-  const [profile, setProfile] = useState<"wai" | "janku" | "qwen">("wai");
+  const [profile, setProfile] = useState<"wai" | "janku" | "qwen" | "zimage">("wai");
   const [sweepParam, setSweepParam] = useState("flash_attn");
   const [fast, setFast] = useState(true);
   const [repeats, setRepeats] = useState(3);
@@ -471,11 +474,16 @@ export function Performance() {
               <select
                 id="bench-profile"
                 value={profile}
-                onChange={(e) => setProfile(e.target.value as "wai" | "janku" | "qwen")}
+                onChange={(e) =>
+                  setProfile(
+                    e.target.value as "wai" | "janku" | "qwen" | "zimage",
+                  )
+                }
               >
                 <option value="wai">WAI Illustrious v8</option>
                 <option value="janku">Janku v5</option>
                 <option value="qwen">Qwen-Image 2.1</option>
+                <option value="zimage">Z-Image Turbo v2</option>
               </select>
             </label>
             {series === "sweep" && (
@@ -1111,6 +1119,12 @@ export function Performance() {
                               b: formatProfileName(cmpResult.b.profile),
                             })}
                           </span>
+                        </div>
+                      )}
+                      {cmpResult.mixed_execution_paths && (
+                        <div className="compareWarn" role="note">
+                          <AlertTriangle />
+                          <span>{t("mixedExecPathsWarning")}</span>
                         </div>
                       )}
                       {cmpResult.same_model !== false &&

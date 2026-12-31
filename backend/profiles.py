@@ -100,11 +100,16 @@ class Settings(BaseModel):
 
 
 def profile_family(key: str) -> str:
-    if key == "qwen":
+    low = key.lower()
+    if low == "qwen" or "qwen" in low:
         return "qwen"
-    if key == "zimage":
+    if low == "zimage" or "z-image" in low or "z_image" in low:
         return "zimage"
-    return "sdxl"
+    if low in ("wai", "wai_dmd2", "janku", "janku_dmd2", "dmd2") or any(
+        tok in low for tok in ("sdxl", "wai", "janku", "illustrious", "pony", "noobai")
+    ):
+        return "sdxl"
+    return "unknown"
 
 
 def classify_lora(path: str) -> dict:
@@ -559,9 +564,8 @@ def template(
         if preset and preset.lora
         else []
     )
-    # Build accelerators directly from inspected compatible ComponentInfo (not filename re-guessing)
-    family = profile_family(key)
-    if family == "qwen":
+    # Build accelerators strictly from target architecture (never treat unknown as SDXL)
+    if target.architecture == "qwen_image":
         accels = {
             "qwen_4step": next(
                 (
@@ -580,9 +584,7 @@ def template(
                 None,
             ),
         }
-    elif family == "zimage":
-        accels = {}
-    else:
+    elif target.architecture == "sdxl":
         accels = {
             "dmd2": next(
                 (
@@ -601,6 +603,8 @@ def template(
                 None,
             ),
         }
+    else:
+        accels = {}
     if not initial_loras:
         if dmd2_variant and accels.get("dmd2"):
             initial_loras = [{"path": accels["dmd2"], "multiplier": 1.0}]
@@ -655,6 +659,12 @@ def template(
             or key == "zimage"
         )
     )
+    has_model_slot = any(s["id"] == "model" for s in slot_defs)
+    vae_in_required_any = any("vae" in grp for grp in recipe.get("required_any", []))
+    vae_required = bool(slot_results.get("vae", {}).get("required"))
+    has_builtin_vae = bool(
+        has_model_slot and not vae_in_required_any and not vae_required
+    )
     return {
         "id": key,
         "name": name,
@@ -664,7 +674,12 @@ def template(
         "requiredAny": recipe.get("required_any", []),
         "decoder": {
             "default": "auto",
-            "autoSlot": "vae" if default_vae else ("tae" if default_tae else None),
+            "autoSlot": (
+                "builtin"
+                if has_builtin_vae
+                else ("vae" if default_vae else ("tae" if default_tae else None))
+            ),
+            "builtinVae": has_builtin_vae,
             "vae": default_vae,
             "tae": default_tae,
         },

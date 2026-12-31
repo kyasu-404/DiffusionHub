@@ -5,7 +5,7 @@
 | Вариант | stable-diffusion.cpp | leejet/ggml | Назначение |
 |---|---|---|---|
 | current (`vanilla`) | [400a530](https://github.com/leejet/stable-diffusion.cpp/tree/400a53052b71177602590abfb33f8a39829d7d0a) | 1b15aef | чистый снимок master, CLI и сервер (основной по умолчанию) |
-| vega-current | [400a530](https://github.com/leejet/stable-diffusion.cpp/tree/400a53052b71177602590abfb33f8a39829d7d0a) + `sd-conv-probe.patch` | 1b15aef + 6 патчей в `engine/patches-current/` | перенесённые оптимизации Vega, CLI и сервер (отдельная экспериментальная сборка) |
+| vega-current | [400a530](https://github.com/leejet/stable-diffusion.cpp/tree/400a53052b71177602590abfb33f8a39829d7d0a) + `sd-conv-probe.patch`, `sd-progress-timing.patch` | 1b15aef + 6 патчей в `engine/patches-current/` | перенесённые оптимизации Vega + точный учёт прогресса/таймингов, CLI и сервер |
 | historical | [4c870cc](https://github.com/leejet/stable-diffusion.cpp/tree/4c870cc60cd466427e4802d35a15b681ba9e4e90) | a5915eb | чистый контроль A, CLI |
 | vega | тот же 4c870cc | a5915eb + четыре локальных патча | эксперимент B, CLI |
 
@@ -79,15 +79,16 @@ engine/run.sh "$lab/historical/build/bin/sd-cli" --help
 | 5. Tiled `im2col` | `im2col.patch` (`c86c8cc5...`) | Прежний dispatch 512×1 без shared-memory тайлинга | Перенесены `im2col.comp` 64×64 (256 потоков, shared memory 64×65) и обновлённый Vulkan dispatch для F32/F16. |
 | 6. Оптимизации свёрток (`conv_direct` автопроба) | `sd-conv-probe.patch` (`67bfa8f3...`) | В `400a530` добавлена автопроба `src/core/probe/conv_direct.cpp` на крошечных формах `{32, 64}` и `{16, 128}` (~0.6 мс) | **Ключевое аппаратное открытие:** игрушечные формы в автопробе `400a530` приводили к выбору `conv2d direct -> on` на `vega-current`, что запускало direct-свёртки на 496 GFLOPS/s вместо `im2col + mul_mat` на 1100–1170 GFLOPS/s и обходило патчи `conv`/`im2col`/`tiles`/`mm-bias-fusion`. Патч переводит пробу на реальные диффузионные формы `{64, 128}` и `{64, 256}` — на Vega 7 измерено `im2col 7.029 ms` против `direct 14.121 ms` (**2.01× быстрее**), после чего автопроба корректно выбирает `off`. |
 | 7. Flash Attention для SDXL `D=64` | `fa64.patch` (`b5cf0986...`) | В `1b15aef` GQA-часть уже перенесена в upstream; скалярного GCN-тайла `D=64` нет | Перенесены скалярный `D=64` тайл 16×32 (128 потоков, `row_split=4`, `d_split=4`) и wave64-безопасный `row_reduce_size` в `flash_attn.comp`; дублирующий GQA-блок исключён. |
+| 8. Точный прогресс и тайминги (`sd-server`) | `sd-progress-timing.patch` (`08eea053...`) | В `400a530` вложенные `preparing`/`loading` (`model_base.cpp:54`, `model_loader.cpp:1571`) перезаписывают `stage="sampling"` и скрывают шаги; нет агрегированных таймингов в `/sdcpp/v1/jobs/{id}` | Добавлен callback `prompt_encoding` в `src/dgl/ops/prompt.cpp`; в `examples/server/async_jobs.{h,cpp}` сохраняются `stage="sampling"`, `completed/total/pass` поверх вложенных `preparing`/`loading` (с отдельным полем `substage`), записываются `step_ms` и непересекающиеся `progress.timings` (`waiting_ms`, `preparing_ms`, `loading_ms`, `prompt_ms`, `sampling_ms`, `decoding_ms`, `encoding_ms`, `nested_loading_ms`, `nested_preparing_ms`). Внешний немодифицированный `sd-server` продолжает поддерживаться через `ProgressTracker` в `backend/external.py`. |
 
 ### Верификация и артефакты `vega-current` на `hs`
 
 - Сборка: `python3 engine/build.py vega-current <out_dir>` (GCC 15.2.0, CMake 4.2.3, Ninja 1.13.2, Vulkan 1.4.341, `glslc` 2026.1).
-- Установленные бинарники в `/opt/diffusionhub/engines/vega-current/`:
-  - `bin/sd-cli`: SHA-256 `751829d544fbfb82f7909b532a9c329efdd7d0c5c112cbd97d9652dddd243b70`
-  - `bin/sd-server`: SHA-256 `c4da1c8640a08a936a2b2e61da3e15bb8953cc913e0eef0540f59fdab5092cf2`
-- Корректность ядер: пройдены `engine/check-conv.sh` (`N=1`, `N=2`), `tests.sd_read` (108 рецептов, контракт API) и CPU-vs-Vulkan тест численной точности (`GROUP_NORM` max diff `1e-6`, `MUL_MAT` с bias 0/1 идентичны, `CONV2D` N=1/2 идентичны).
-- Рабочая сборка `/opt/diffusionhub/engines/vanilla` проверена контрольными суммами `sha256sum -c SHA256SUMS` — без изменений; по умолчанию в сервисе сохранена `DIFFUSIONHUB_ENGINE=vanilla`.
+- Установленные бинарники в `/opt/diffusionhub/engines/vega-current/` (с `sd-progress-timing.patch`):
+  - `bin/sd-cli`: SHA-256 `3178d1de7c0a2a513e9c5cf9726551d0a2e147d8083259a2a965461d3c87b4d6`
+  - `bin/sd-server`: SHA-256 `fb6627d0d7803392c180de4b325d23adae82b42299706d892bf021a039957ecb`
+- Корректность ядер и прогресса: пройдены `engine/check-conv.sh` (`N=1`, `N=2`), `sha256sum -c SHA256SUMS` и живой прогон WAI v8 DMD2 на `sd-server` (сумма непересекающихся этапов `progress.timings` составила `103.55 с` при `engine_ms = 103.62 с`, шаги `1/4..4/4` и тайлы `0/49..49/49` без ложного отката в `preparing`).
+- Контрольная сборка `/opt/diffusionhub/engines/vanilla` не изменялась (`sha256sum -c SHA256SUMS` OK); в `/etc/diffusionhub/config.env` по решению владельца активна `DIFFUSIONHUB_ENGINE=vega-current` (откат на `vanilla` — одна строка в `config.env` + `systemctl restart`).
 
 ### Фактическая проверка на Vega 7 (`hs`, этап 10)
 

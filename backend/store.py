@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
@@ -57,8 +58,7 @@ class Store:
         with self._live_lock:
             cur = dict(self._live.get(job, {}))
             for k, v in fields.items():
-                if v is not None or k not in cur:
-                    cur[k] = v
+                cur[k] = v
             self._live[job] = cur
 
     def get_live(self, job: str) -> dict | None:
@@ -93,6 +93,7 @@ class Store:
                 g.id AS gallery_id,
                 g.trash AS gallery_trash,
                 json_extract(g.metadata, '$.duration_ms') AS gallery_duration_ms,
+                json_extract(g.metadata, '$.timings') AS gallery_timings,
                 json_extract(g.metadata, '$.confirmed.steps') AS confirmed_steps
                 FROM jobs j LEFT JOIN gallery g ON g.job_id=j.id """
                 + scope
@@ -121,8 +122,21 @@ def public(row, compact=False, live=None):
     gallery_id = data.pop("gallery_id", None)
     gallery_trash = data.pop("gallery_trash", None)
     gallery_duration = data.pop("gallery_duration_ms", None)
+    gallery_timings = data.pop("gallery_timings", None)
     confirmed_steps = data.pop("confirmed_steps", None)
     data.pop("archived", None)
+    data.pop("enqueued_at", None)
+    raw_timings = data.pop("timings", None) or gallery_timings
+    parsed_timings = None
+    if isinstance(raw_timings, str) and raw_timings:
+        try:
+            obj = json.loads(raw_timings)
+            if isinstance(obj, dict):
+                parsed_timings = obj
+        except ValueError:
+            parsed_timings = None
+    elif isinstance(raw_timings, dict):
+        parsed_timings = raw_timings
     raw_dur = data.get("duration_ms")
     if raw_dur is None and isinstance(gallery_duration, (int, float)):
         raw_dur = round(gallery_duration)
@@ -134,12 +148,20 @@ def public(row, compact=False, live=None):
     )
     trashed = bool(gallery_trash) if gallery_id else False
     has_image = data["status"] == "done" and not trashed
+    live_keys = (
+        "step",
+        "totalSteps",
+        "startedAt",
+        "stageStartedAt",
+        "etaSec",
+        "substage",
+        "pass",
+        "detailCompleted",
+        "detailTotal",
+        "detailUnit",
+    )
     extra = (
-        {
-            k: live[k]
-            for k in ("step", "totalSteps", "startedAt", "etaSec")
-            if live and live.get(k) is not None
-        }
+        {k: live[k] for k in live_keys if live and live.get(k) is not None}
         if data["status"] in ("running", "cancelling")
         else {}
     )
@@ -152,6 +174,7 @@ def public(row, compact=False, live=None):
             **{k: params[k] for k in ("model", "prompt", "seed", "mode", "size")},
             "steps": steps,
             "durationMs": raw_dur,
+            "timings": parsed_timings,
             "trashed": trashed,
             "hasImage": has_image,
             **extra,
@@ -159,6 +182,7 @@ def public(row, compact=False, live=None):
     return {
         **data,
         "durationMs": raw_dur,
+        "timings": parsed_timings,
         "steps": steps,
         "trashed": trashed,
         "hasImage": has_image,
@@ -170,13 +194,14 @@ def public(row, compact=False, live=None):
 
 def enqueue(db, snapshots):
     position = db.execute("SELECT coalesce(max(position),0) FROM jobs").fetchone()[0]
+    now = time.time()
     ids = []
     for item in snapshots:
         position += 1
         job = uuid4().hex
         db.execute(
-            "INSERT INTO jobs(id,snapshot,status,position) VALUES(?,?,'queued',?)",
-            (job, item, position),
+            "INSERT INTO jobs(id,snapshot,status,position,enqueued_at) VALUES(?,?,'queued',?,?)",
+            (job, item, position, now),
         )
         ids.append(job)
     return {"id": ids[0], "ids": ids}

@@ -39,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import components as comp_mod
 from . import history, monitor
 from .engine import PROFILES
-from .external import External
+from .external import External, ProgressTracker
 from .profiles import (
     Adapter,
     Settings,
@@ -56,17 +56,26 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/benchmarks")
 
 SERIES_VALUES = ("existing", "ab", "sweep")
-BENCH_PROFILES = ("wai", "janku", "qwen")
+BENCH_PROFILES = ("wai", "janku", "qwen", "zimage")
 
-# Per-profile single-parameter sweeps (never mix SDXL-only TAESDXL into Qwen).
+# Per-profile single-parameter sweeps (never mix SDXL-only TAESDXL into Qwen or Z-Image).
 SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
     "wai": {
         "flash_attn": {
-            "label_ru": "Flash Attention",
-            "label_en": "Flash Attention",
+            "label_ru": "Attention (Auto vs Diffusion Flash vs Off)",
+            "label_en": "Attention (Auto vs Diffusion Flash vs Off)",
             "variants": [
-                {"id": "fa_off", "label": "FA off", "params": {"flash_attn": False}},
-                {"id": "fa_on", "label": "FA on", "params": {"flash_attn": True}},
+                {"id": "attn_off", "label": "Attn off", "params": {"attn_type": "off"}},
+                {
+                    "id": "attn_auto",
+                    "label": "Attn auto",
+                    "params": {"attn_type": "auto"},
+                },
+                {
+                    "id": "attn_diff_flash",
+                    "label": "Diffusion Flash",
+                    "params": {"attn_type": "off,diffusion=flash"},
+                },
             ],
         },
         "vae_type": {
@@ -137,6 +146,22 @@ SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
                 },
             ],
         },
+        "params_backend": {
+            "label_ru": "Режим памяти весов (disk vs cpu)",
+            "label_en": "Weight residency (disk vs cpu)",
+            "variants": [
+                {
+                    "id": "residency_disk",
+                    "label": "params-backend=disk",
+                    "params": {"params_backend": "disk"},
+                },
+                {
+                    "id": "residency_cpu",
+                    "label": "params-backend=cpu",
+                    "params": {"params_backend": "cpu"},
+                },
+            ],
+        },
         "engine_current": {
             "label_ru": "Сборка Vanilla vs Vega-current (400a530)",
             "label_en": "Vanilla vs Vega-current (400a530)",
@@ -164,6 +189,43 @@ SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
                     "id": "vae_taeqi2_1",
                     "label": "TAEQI2.1",
                     "params": {"vae_type": "taeqi2_1"},
+                },
+            ],
+        },
+        "qwen_resolution": {
+            "label_ru": "Разрешение Qwen (1024×1024 vs 768×768)",
+            "label_en": "Qwen resolution (1024×1024 vs 768×768)",
+            "variants": [
+                {
+                    "id": "res_1024",
+                    "label": "1024×1024",
+                    "params": {"width": 1024, "height": 1024},
+                },
+                {
+                    "id": "res_768",
+                    "label": "768×768 (draft)",
+                    "params": {"width": 768, "height": 768},
+                },
+            ],
+        },
+        "params_backend": {
+            "label_ru": "Режим памяти весов Qwen (disk vs mixed/cpu)",
+            "label_en": "Qwen weight residency (disk vs mixed/cpu)",
+            "variants": [
+                {
+                    "id": "residency_disk",
+                    "label": "params-backend=disk",
+                    "params": {"params_backend": "disk"},
+                },
+                {
+                    "id": "residency_diff_cpu",
+                    "label": "diffusion=cpu,te=disk",
+                    "params": {"params_backend": "disk,diffusion=cpu"},
+                },
+                {
+                    "id": "residency_cpu",
+                    "label": "params-backend=cpu",
+                    "params": {"params_backend": "cpu"},
                 },
             ],
         },
@@ -200,11 +262,19 @@ SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
             ],
         },
         "flash_attn": {
-            "label_ru": "Flash Attention (Qwen)",
-            "label_en": "Flash Attention (Qwen)",
+            "label_ru": "Attention Qwen (Auto vs Diffusion Flash)",
+            "label_en": "Qwen Attention (Auto vs Diffusion Flash)",
             "variants": [
-                {"id": "fa_off", "label": "FA off", "params": {"flash_attn": False}},
-                {"id": "fa_on", "label": "FA on", "params": {"flash_attn": True}},
+                {
+                    "id": "attn_auto",
+                    "label": "Attn auto",
+                    "params": {"attn_type": "auto"},
+                },
+                {
+                    "id": "attn_diff_flash",
+                    "label": "Diffusion Flash",
+                    "params": {"attn_type": "off,diffusion=flash"},
+                },
             ],
         },
         "text_encoder_placement": {
@@ -232,12 +302,88 @@ SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
             ],
         },
     },
+    "zimage": {
+        "zimage_steps": {
+            "label_ru": "Шаги Z-Image (8 vs 6 vs 4)",
+            "label_en": "Z-Image steps (8 vs 6 vs 4)",
+            "variants": [
+                {"id": "steps_8", "label": "8 steps", "params": {"steps": 8}},
+                {"id": "steps_6", "label": "6 steps", "params": {"steps": 6}},
+                {"id": "steps_4", "label": "4 steps", "params": {"steps": 4}},
+            ],
+        },
+        "zimage_decoder": {
+            "label_ru": "FLUX AE vs TAEF1 (Z-Image)",
+            "label_en": "FLUX AE vs TAEF1 (Z-Image)",
+            "variants": [
+                {"id": "vae_std", "label": "FLUX AE", "params": {"vae_type": "vae"}},
+                {
+                    "id": "vae_taef1",
+                    "label": "TAEF1",
+                    "params": {"vae_type": "taef1"},
+                },
+            ],
+        },
+        "flash_attn": {
+            "label_ru": "Attention Z-Image (Auto vs Diffusion Flash)",
+            "label_en": "Z-Image Attention (Auto vs Diffusion Flash)",
+            "variants": [
+                {
+                    "id": "attn_auto",
+                    "label": "Attn auto",
+                    "params": {"attn_type": "auto"},
+                },
+                {
+                    "id": "attn_diff_flash",
+                    "label": "Diffusion Flash",
+                    "params": {"attn_type": "off,diffusion=flash"},
+                },
+            ],
+        },
+        "params_backend": {
+            "label_ru": "Режим памяти весов Z-Image (disk vs mixed/cpu)",
+            "label_en": "Z-Image weight residency (disk vs mixed/cpu)",
+            "variants": [
+                {
+                    "id": "residency_disk",
+                    "label": "params-backend=disk",
+                    "params": {"params_backend": "disk"},
+                },
+                {
+                    "id": "residency_diff_cpu",
+                    "label": "diffusion=cpu,te=disk",
+                    "params": {"params_backend": "disk,diffusion=cpu"},
+                },
+                {
+                    "id": "residency_cpu",
+                    "label": "params-backend=cpu",
+                    "params": {"params_backend": "cpu"},
+                },
+            ],
+        },
+        "engine_current": {
+            "label_ru": "Сборка Vanilla vs Vega-current (Z-Image)",
+            "label_en": "Vanilla vs Vega-current (Z-Image)",
+            "variants": [
+                {
+                    "id": "vanilla",
+                    "label": "Vanilla 400a530",
+                    "params": {"build": "vanilla"},
+                },
+                {
+                    "id": "vega_current",
+                    "label": "Vega-current 400a530",
+                    "params": {"build": "vega-current"},
+                },
+            ],
+        },
+    },
 }
 SWEEP_OPTIONS["janku"] = SWEEP_OPTIONS["wai"]
 
-# Conservative historical duration baseline (seconds per 1024x1024 4-step generation)
+# Conservative historical duration baseline (seconds per default-size generation)
 # Used ONLY for pre-run duration estimation, never reported as measured results.
-ESTIMATE_BASE_SECONDS = {"wai": 570.0, "janku": 570.0, "qwen": 450.0}
+ESTIMATE_BASE_SECONDS = {"wai": 570.0, "janku": 570.0, "qwen": 450.0, "zimage": 310.0}
 
 METRIC_KEYS = (
     "total_ms",
@@ -865,8 +1011,9 @@ def resolve_variants(
 class BenchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     series: Literal["existing", "ab", "sweep"] = "existing"
-    profile: Literal["wai", "janku", "qwen"] = "wai"
+    profile: str = Field(default="wai", pattern=r"^[a-zA-Z0-9._-]{1,128}$")
     sweep_param: str | None = None
+    execution_mode: Literal["auto", "server", "cli"] = "auto"
     fast: bool = True
     repeats: int = Field(default=3, ge=1, le=20)
     width: int = Field(default=1024, ge=256, le=2048)
@@ -1070,8 +1217,91 @@ def _resolve_model_cli_args(
     resolved_loras: list[dict] = []
     resolved_decoder = "vae"
     req_comps = req.components or {}
+    eff_width = int(variant_params.get("width", req.width))
+    eff_height = int(variant_params.get("height", req.height))
+    eff_steps = int(variant_params.get("steps", req.steps))
 
-    if profile in ("wai", "janku"):
+    is_single_file_sdxl = bool(req_comps.get("model")) or (
+        profile not in ("wai", "janku", "qwen", "zimage")
+        and profile_family(profile) == "sdxl"
+    )
+
+    if is_single_file_sdxl:
+        target = comp_mod.TargetContext(
+            profile_key=profile,
+            recipe_id="sdxl-checkpoint",
+            architecture="sdxl",
+            vae_arch="sdxl",
+            tae_arch="sdxl",
+        )
+        cid, ckpt, _info = _pick_cli_slot(
+            target,
+            "model",
+            ("checkpoints",),
+            infos,
+            id_to_path,
+            requested_id=req_comps.get("model"),
+        )
+        if not ckpt or not ckpt.is_file():
+            raise ValueError("missingModel:model")
+        hashed_files["model"] = ckpt
+        resolved_ids["model"] = cid or ckpt.name
+        args += ["-m", str(ckpt)]
+
+        if variant_params.get("vae_type") in ("taesdxl", "tae"):
+            cid, tae, _info = _pick_cli_slot(
+                target,
+                "tae",
+                ("vae_approx", "vae"),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("tae"),
+            )
+            if not tae or not tae.is_file():
+                raise ValueError("missingTaesdxl")
+            args += ["--taesd", str(tae)]
+            hashed_files["tae"] = tae
+            resolved_ids["tae"] = cid or tae.name
+            resolved_decoder = "tae"
+        elif req_comps.get("vae"):
+            cid, vae, _info = _pick_cli_slot(
+                target,
+                "vae",
+                ("vae",),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("vae"),
+            )
+            if not vae or not vae.is_file():
+                raise ValueError("missingModel:vae")
+            args += ["--vae", str(vae)]
+            hashed_files["vae"] = vae
+            resolved_ids["vae"] = cid or vae.name
+            resolved_decoder = "vae"
+        else:
+            resolved_decoder = "builtin_vae"
+
+        lora_mode = variant_params.get("lora_mode")
+        if lora_mode in ("configured", "lightning", "dmd2"):
+            cid, lora_file, linfo = _pick_cli_lora(target, infos, id_to_path, lora_mode)
+            if not lora_file or not lora_file.is_file():
+                raise ValueError(f"missingLora:{lora_mode}")
+            args += ["--lora-model-dir", str(lora_file.parent)]
+            prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
+            hashed_files["lora"] = lora_file
+            resolved_ids["lora"] = cid or lora_file.name
+            resolved_loras.append(
+                {
+                    "id": cid or lora_file.name,
+                    "multiplier": 1.0,
+                    "sha256": file_sha256(lora_file) or "",
+                    "family": "sdxl",
+                    "role": linfo.lora_role if linfo else "accelerator",
+                    "kind": linfo.accel_kind if linfo else lora_mode,
+                    "steps": linfo.accel_steps if linfo else None,
+                }
+            )
+    elif profile in ("wai", "janku"):
         target = comp_mod.TargetContext(
             profile_key=profile,
             recipe_id=f"{profile}-sdxl-flex",
@@ -1149,6 +1379,68 @@ def _resolve_model_cli_args(
                     "steps": linfo.accel_steps if linfo else None,
                 }
             )
+    elif profile == "zimage":
+        target = comp_mod.TargetContext(
+            profile_key="zimage",
+            recipe_id="z-image-turbo-v2-q8",
+            architecture="z_image",
+            llm_variant="qwen3",
+            llm_size_label="4b",
+            llm_embedding_length=2560,
+            vae_arch="flux",
+            tae_arch="flux",
+        )
+        diff_id, diff, _ = _pick_cli_slot(
+            target,
+            "diffusion_model",
+            ("diffusion_models",),
+            infos,
+            id_to_path,
+            requested_id=req_comps.get("diffusion_model"),
+        )
+        llm_id, llm, _ = _pick_cli_slot(
+            target,
+            "llm",
+            ("text_encoders",),
+            infos,
+            id_to_path,
+            requested_id=req_comps.get("llm"),
+        )
+        for label, cid, p in (("diffusion_model", diff_id, diff), ("llm", llm_id, llm)):
+            if not p or not p.is_file():
+                raise ValueError(f"missingModel:{label}")
+            hashed_files[label] = p
+            resolved_ids[label] = cid or p.name
+        args += ["--diffusion-model", str(diff), "--llm", str(llm)]
+        if variant_params.get("vae_type") in ("taef1", "tae"):
+            cid, tae, _ = _pick_cli_slot(
+                target,
+                "tae",
+                ("vae_approx", "vae"),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("tae"),
+            )
+            if not tae or not tae.is_file():
+                raise ValueError("missingTaef1")
+            args += ["--taesd", str(tae)]
+            hashed_files["tae"] = tae
+            resolved_ids["tae"] = cid or tae.name
+            resolved_decoder = "tae"
+        else:
+            cid, vae, _ = _pick_cli_slot(
+                target,
+                "vae",
+                ("vae",),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("vae"),
+            )
+            if not vae or not vae.is_file():
+                raise ValueError("missingModel:vae")
+            args += ["--vae", str(vae)]
+            hashed_files["vae"] = vae
+            resolved_ids["vae"] = cid or vae.name
     elif profile == "qwen":
         target = comp_mod.TargetContext(
             profile_key="qwen",
@@ -1253,16 +1545,18 @@ def _resolve_model_cli_args(
                     "steps": linfo.accel_steps if linfo else None,
                 }
             )
+    else:
+        raise ValueError(f"unsupportedProfile:{profile}")
 
     args += [
         "-p",
         prompt,
         "-W",
-        str(req.width),
+        str(eff_width),
         "-H",
-        str(req.height),
+        str(eff_height),
         "--steps",
-        str(req.steps),
+        str(eff_steps),
         "--cfg-scale",
         str(req.cfg),
         "-s",
@@ -1276,17 +1570,31 @@ def _resolve_model_cli_args(
         args += ["--sampling-method", req.sampler]
     if req.scheduler:
         args += ["--scheduler", req.scheduler]
-    if variant_params.get("flash_attn"):
-        args.append("--diffusion-fa")
+
+    attn_type = variant_params.get("attn_type")
+    if isinstance(attn_type, str) and attn_type:
+        args += ["--attn-type", attn_type]
+    elif "flash_attn" in variant_params:
+        attn_type = "off,diffusion=flash" if variant_params.get("flash_attn") else "off"
+        args += ["--attn-type", attn_type]
+    params_backend = variant_params.get("params_backend")
+    if isinstance(params_backend, str) and params_backend:
+        args += ["--params-backend", params_backend]
     if variant_params.get("vae_tiling", True):
         args.append("--vae-tiling")
     if variant_params.get("clip_on_cpu"):
-        args.append("--clip-on-cpu")
+        args += ["--backend", "te=cpu"]
 
     hashes = {k: file_sha256(p) or "" for k, p in hashed_files.items()}
+    sanitized_flags = [
+        Path(tok).name if (tok.startswith("/") and "/" in tok) else tok
+        for tok in args
+        if tok != prompt
+    ]
     if effective_out is not None:
         effective_out.update(
             {
+                "execution_path": "sd-cli",
                 "profile": profile,
                 "decoder": resolved_decoder,
                 "components": {
@@ -1294,16 +1602,22 @@ def _resolve_model_cli_args(
                 },
                 "component_files": {k: p.name for k, p in hashed_files.items()},
                 "loras": resolved_loras,
-                "width": req.width,
-                "height": req.height,
-                "steps": req.steps,
+                "width": eff_width,
+                "height": eff_height,
+                "steps": eff_steps,
                 "cfg": req.cfg,
                 "sampler": req.sampler or "auto",
                 "scheduler": req.scheduler or "auto",
-                "flash_attn": bool(variant_params.get("flash_attn")),
+                "attn_type": attn_type or "auto",
+                "params_backend": params_backend or "default",
+                "flash_attn": bool(
+                    variant_params.get("flash_attn")
+                    or (isinstance(attn_type, str) and "flash" in attn_type)
+                ),
                 "vae_tiling": bool(variant_params.get("vae_tiling", True)),
                 "clip_on_cpu": bool(variant_params.get("clip_on_cpu")),
                 "build": variant_params.get("build", "vanilla"),
+                "cli_args": sanitized_flags,
             }
         )
     return args, hashes
@@ -1473,7 +1787,10 @@ class Runner:
             }
 
         try:
-            title = f"{req.series.upper()} · {PROFILES[req.profile][0]}"
+            profile_label = (
+                PROFILES[req.profile][0] if req.profile in PROFILES else req.profile
+            )
+            title = f"{req.series.upper()} · {profile_label}"
             if req.series == "sweep" and req.sweep_param:
                 title += f" · {req.sweep_param}"
             if req.fixture:
@@ -1485,6 +1802,7 @@ class Runner:
                 "cfg": req.cfg,
                 "sampler": req.sampler or "auto",
                 "scheduler": req.scheduler or "auto",
+                "execution_mode": req.execution_mode,
                 "max_temp_c": req.max_temp_c,
                 "fixture": req.fixture,
                 "driver": {
@@ -1773,19 +2091,30 @@ class Runner:
     def _exec_real(
         self, req: BenchRequest, variant: dict, step: dict, metadata: dict
     ) -> dict:
-        if req.series == "ab" or (
-            req.series == "sweep"
-            and req.sweep_param
-            in (
-                "flash_attn",
-                "vae_type",
-                "qwen_decoder",
-                "sdxl_lora",
-                "engine_current",
-                "text_encoder_placement",
+        if req.execution_mode == "server":
+            metadata["execution_path"] = "sd-server"
+            return self._exec_real_server(req, variant, step, metadata)
+        if (
+            req.execution_mode == "cli"
+            or req.series == "ab"
+            or (
+                req.series == "sweep"
+                and req.sweep_param
+                in (
+                    "flash_attn",
+                    "params_backend",
+                    "vae_type",
+                    "qwen_decoder",
+                    "zimage_decoder",
+                    "sdxl_lora",
+                    "engine_current",
+                    "text_encoder_placement",
+                )
             )
         ):
+            metadata["execution_path"] = "sd-cli"
             return _exec_cli_variant(self.store, req, variant, metadata, self._cancel)
+        metadata["execution_path"] = "sd-server"
         return self._exec_real_server(req, variant, step, metadata)
 
     def _exec_real_server(
@@ -1830,11 +2159,28 @@ class Runner:
                     else bool(tpl["initial"]["settings"]["vae_tiling"])
                 )
 
+            vae_type = params.get("vae_type")
+            dec_info = tpl.get("decoder") or {}
+            if vae_type in ("taesdxl", "taeqi2_1", "taef1", "tae"):
+                tae_id = dec_info.get("tae")
+                if not tae_id:
+                    return {"status": "failed", "error": f"missingTae:{vae_type}"}
+                components["tae"] = tae_id
+                components.pop("vae", None)
+            elif vae_type == "vae":
+                components.pop("tae", None)
+                if dec_info.get("builtinVae"):
+                    components.pop("vae", None)
+                elif dec_info.get("vae") and "vae" not in components:
+                    components["vae"] = dec_info["vae"]
+
             lora_mode = params.get("lora_mode")
             if lora_mode == "none":
                 loras = []
             elif lora_mode in ("qwen_4step", "qwen_8step", "dmd2", "lightning"):
-                match = match_accelerator(tpl["loras"], req.profile, lora_mode)
+                match = (tpl.get("accelerators") or {}).get(
+                    lora_mode
+                ) or match_accelerator(tpl["loras"], req.profile, lora_mode)
                 if not match:
                     return {"status": "failed", "error": f"missingLora:{lora_mode}"}
                 loras = [Adapter(path=match, multiplier=1.0)]
@@ -1844,10 +2190,13 @@ class Runner:
                     return {"status": "failed", "error": "missingLora:configured"}
                 loras = [Adapter(path=match, multiplier=1.0)]
 
+            eff_width = int(params.get("width", req.width))
+            eff_height = int(params.get("height", req.height))
+            eff_steps = int(params.get("steps", req.steps))
             settings = Settings(
-                width=req.width,
-                height=req.height,
-                steps=req.steps,
+                width=eff_width,
+                height=eff_height,
+                steps=eff_steps,
                 cfg=req.cfg,
                 sampler=req.sampler or tpl["initial"]["settings"]["sampler"],
                 scheduler=req.scheduler or tpl["initial"]["settings"]["scheduler"],
@@ -1876,11 +2225,23 @@ class Runner:
                 )
             )
 
+            decoder_kind = (
+                "tae"
+                if "tae" in components
+                else (
+                    "builtin_vae"
+                    if dec_info.get("builtinVae") and "vae" not in components
+                    else "vae"
+                )
+            )
             effective = {
+                "execution_path": "sd-server",
+                "engine_mode": getattr(engine, "mode", "external"),
+                "engine_build": getattr(engine, "build_name", None),
                 "recipe": tpl["recipe"],
                 "components": components,
                 "wire_models": wire_selection,
-                "decoder": "tae" if "tae" in components else "vae",
+                "decoder": decoder_kind,
                 "loras": [{**a.model_dump(), **classify_lora(a.path)} for a in loras],
                 "settings": settings.model_dump(),
             }
@@ -1907,7 +2268,27 @@ class Runner:
 
             t_start = time.monotonic()
             deadline = t_start + self.timeout_s
+            srv_pid = getattr(engine, "pid", None)
+            vm0 = sampler.vmstat_counters()
+            psi0 = monitor.memory_psi(sampler.proc)
+            s_pid0 = sampler.sample(pid=srv_pid) if srv_pid else s0
+            io_r0 = s_pid0.get("procReadBytes") or 0
+            io_w0 = s_pid0.get("procWriteBytes") or 0
+            maj0 = s_pid0.get("procMajFlt") or 0
+            min0 = s_pid0.get("procMinFlt") or 0
+            mem_diag: dict[str, float | int | None] = {
+                "available_min": s_pid0.get("available"),
+                "rss_peak": s_pid0.get("procRss"),
+                "pss_peak": s_pid0.get("procPss"),
+                "proc_swap_peak": s_pid0.get("procSwap"),
+                "psi_some_avg10_peak": psi0.get("psiSomeAvg10"),
+                "psi_full_avg10_peak": psi0.get("psiFullAvg10"),
+                "cpu_temp_peak": s_pid0.get("cpuTemp"),
+                "gpu_temp_peak": s_pid0.get("gpuTemp"),
+            }
+            last_pid_sample = s_pid0
             job_id, _created = engine.client.submit(body)
+            tracker = ProgressTracker()
             stage_times: dict[str, float] = {}
             cur_stage: str | None = None
             cur_since = t_start
@@ -1967,6 +2348,11 @@ class Runner:
 
             while True:
                 sample, hot = self._sample_system(sampler)
+                srv_pid = getattr(engine, "pid", None)
+                if srv_pid:
+                    pid_sample = sampler.sample(pid=srv_pid)
+                    sample = {**pid_sample, **sample}
+                last_pid_sample = sample
                 for dst, src in (
                     ("ram_peak", sample.get("ramUsed")),
                     ("gtt_peak", sample.get("gtt")),
@@ -1976,6 +2362,25 @@ class Runner:
                     if isinstance(src, (int, float)):
                         prev = peaks[dst]
                         peaks[dst] = src if prev is None else max(prev, src)
+                if isinstance(sample.get("available"), (int, float)):
+                    prev = mem_diag.get("available_min")
+                    mem_diag["available_min"] = (
+                        sample["available"]
+                        if prev is None
+                        else min(prev, sample["available"])
+                    )
+                for dst, src in (
+                    ("rss_peak", sample.get("procRss")),
+                    ("pss_peak", sample.get("procPss")),
+                    ("proc_swap_peak", sample.get("procSwap")),
+                    ("psi_some_avg10_peak", sample.get("psiSomeAvg10")),
+                    ("psi_full_avg10_peak", sample.get("psiFullAvg10")),
+                    ("cpu_temp_peak", sample.get("cpuTemp")),
+                    ("gpu_temp_peak", sample.get("gpuTemp")),
+                ):
+                    if isinstance(src, (int, float)):
+                        prev = mem_diag.get(dst)
+                        mem_diag[dst] = src if prev is None else max(prev, src)
 
                 now_m = time.monotonic()
                 if stopping_reason is None:
@@ -2037,6 +2442,8 @@ class Runner:
                 if reply.get("cancel_requested") is True:
                     cancel_confirmed = True
                 prog = reply.get("progress") or {}
+                if status in ("queued", "generating"):
+                    tracker.observe(status, prog)
                 stage = prog.get("stage") if isinstance(prog, dict) else None
                 if stage != cur_stage:
                     if cur_stage is not None:
@@ -2066,34 +2473,80 @@ class Runner:
                     )
                     save_ms = round((time.monotonic() - t_save0) * 1000.0, 2)
                     total_ms = round((time.monotonic() - t_start) * 1000.0, 2)
-                    load_ms = sum(
-                        stage_times[k]
-                        for k in ("preparing", "loading", "loading_model")
-                        if k in stage_times
+                    tracked = tracker.finalize(prog)
+                    vm1 = sampler.vmstat_counters()
+                    psi1 = monitor.memory_psi(sampler.proc)
+                    if "pswpin" in vm0 and "pswpin" in vm1:
+                        mem_diag["swap_in_pages"] = max(
+                            0, vm1["pswpin"] - vm0["pswpin"]
+                        )
+                    if "pswpout" in vm0 and "pswpout" in vm1:
+                        mem_diag["swap_out_pages"] = max(
+                            0, vm1["pswpout"] - vm0["pswpout"]
+                        )
+                    if "pgmajfault" in vm0 and "pgmajfault" in vm1:
+                        mem_diag["sys_pgmajfault_delta"] = max(
+                            0, vm1["pgmajfault"] - vm0["pgmajfault"]
+                        )
+                    if isinstance(psi0.get("psiSomeTotalUs"), int) and isinstance(
+                        psi1.get("psiSomeTotalUs"), int
+                    ):
+                        mem_diag["psi_some_ms"] = round(
+                            max(0, psi1["psiSomeTotalUs"] - psi0["psiSomeTotalUs"])
+                            / 1000.0,
+                            2,
+                        )
+                    if isinstance(psi0.get("psiFullTotalUs"), int) and isinstance(
+                        psi1.get("psiFullTotalUs"), int
+                    ):
+                        mem_diag["psi_full_ms"] = round(
+                            max(0, psi1["psiFullTotalUs"] - psi0["psiFullTotalUs"])
+                            / 1000.0,
+                            2,
+                        )
+                    if srv_pid:
+                        mem_diag["proc_majflt_delta"] = max(
+                            0, (last_pid_sample.get("procMajFlt") or 0) - maj0
+                        )
+                        mem_diag["proc_minflt_delta"] = max(
+                            0, (last_pid_sample.get("procMinFlt") or 0) - min0
+                        )
+                        mem_diag["io_read_bytes"] = max(
+                            0, (last_pid_sample.get("procReadBytes") or 0) - io_r0
+                        )
+                        mem_diag["io_write_bytes"] = max(
+                            0, (last_pid_sample.get("procWriteBytes") or 0) - io_w0
+                        )
+                    load_ms = tracked.get("loading_ms")
+                    if load_ms is None and tracked.get("preparing_ms") is not None:
+                        load_ms = tracked.get("preparing_ms")
+                    text_ms = tracked.get("prompt_ms")
+                    sample_ms = tracked.get("sampling_ms")
+                    vae_ms = tracked.get("decoding_ms")
+                    eng_save = tracked.get("saving_ms")
+                    total_save = (
+                        round(float(eng_save) + save_ms, 2)
+                        if isinstance(eng_save, (int, float))
+                        else save_ms
                     )
-                    has_load = any(
-                        k in stage_times
-                        for k in ("preparing", "loading", "loading_model")
-                    )
-                    vae_ms = sum(
-                        stage_times[k]
-                        for k in ("vae_decode", "encoding")
-                        if k in stage_times
-                    )
-                    has_vae = any(k in stage_times for k in ("vae_decode", "encoding"))
                     return {
                         "status": "done",
                         "total_ms": total_ms,
-                        "load_ms": round(load_ms, 2) if has_load else None,
-                        "text_ms": None,
-                        "sample_ms": round(stage_times["sampling"], 2)
-                        if "sampling" in stage_times
+                        "load_ms": float(load_ms) if load_ms is not None else None,
+                        "text_ms": float(text_ms) if text_ms is not None else None,
+                        "sample_ms": float(sample_ms)
+                        if sample_ms is not None
                         else None,
-                        "vae_ms": round(vae_ms, 2) if has_vae else None,
-                        "save_ms": save_ms,
+                        "vae_ms": float(vae_ms) if vae_ms is not None else None,
+                        "save_ms": total_save,
                         **peaks,
                         "png": raw_png,
-                        "raw": {"stage_times": stage_times, "effective": effective},
+                        "raw": {
+                            "stage_times": stage_times,
+                            "timings": tracked,
+                            "effective": effective,
+                            "memory": mem_diag,
+                        },
                     }
                 if status == "cancelled":
                     return {
@@ -2451,6 +2904,9 @@ def compare_benchmarks(
             image_metrics = compute_image_metrics(pa, pb)
 
     same_model = rec_a["profile"] == rec_b["profile"]
+    exec_a = (rec_a.get("metadata") or {}).get("execution_path")
+    exec_b = (rec_b.get("metadata") or {}).get("execution_path")
+    mixed_execution_paths = bool(exec_a and exec_b and exec_a != exec_b)
     image_warning = None
     if not same_model:
         image_warning = "different_models"
@@ -2467,6 +2923,7 @@ def compare_benchmarks(
             "title": rec_a["title"],
             "profile": rec_a["profile"],
             "fixture": rec_a["fixture"],
+            "execution_path": exec_a,
             "variant": va_key,
             "summary": va,
             "image_url": f"/api/benchmarks/{rec_a['id']}/image/{img_a}"
@@ -2478,6 +2935,7 @@ def compare_benchmarks(
             "title": rec_b["title"],
             "profile": rec_b["profile"],
             "fixture": rec_b["fixture"],
+            "execution_path": exec_b,
             "variant": vb_key,
             "summary": vb,
             "image_url": f"/api/benchmarks/{rec_b['id']}/image/{img_b}"
@@ -2485,6 +2943,7 @@ def compare_benchmarks(
             else None,
         },
         "same_model": same_model,
+        "mixed_execution_paths": mixed_execution_paths,
         "image_warning": image_warning,
         "stages": stage_deltas,
         "image": image_metrics,
@@ -2633,8 +3092,11 @@ def _cli_main(argv: list[str] | None = None) -> int:
 
     def add_common(p):
         p.add_argument("--series", choices=SERIES_VALUES, default="existing")
-        p.add_argument("--profile", choices=BENCH_PROFILES, default="wai")
+        p.add_argument("--profile", default="wai")
         p.add_argument("--sweep-param", default=None)
+        p.add_argument(
+            "--execution-mode", choices=("auto", "server", "cli"), default="auto"
+        )
         p.add_argument("--fast", action="store_true")
         p.add_argument("--repeats", type=int, default=3)
         p.add_argument("--width", type=int, default=1024)
@@ -2644,6 +3106,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
         p.add_argument("--seed", type=int, default=424242)
         p.add_argument("--sampler", default="")
         p.add_argument("--scheduler", default="")
+        p.add_argument("--components", default="{}")
         p.add_argument(
             "--prompt",
             default="mountain lake at sunrise, crisp detail, natural light",
@@ -2727,6 +3190,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             series=args.series,
             profile=args.profile,
             sweep_param=args.sweep_param,
+            execution_mode=args.execution_mode,
             fast=args.fast,
             repeats=args.repeats,
             width=args.width,
@@ -2736,6 +3200,7 @@ def _cli_main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             sampler=args.sampler,
             scheduler=args.scheduler,
+            components=json.loads(args.components or "{}"),
             prompt=args.prompt,
             max_temp_c=args.max_temp,
             fixture=args.fixture,
