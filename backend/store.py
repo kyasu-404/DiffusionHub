@@ -78,18 +78,24 @@ class Store:
             if revision == last:
                 return None
             scope = (
-                """WHERE status IN ('queued','running','cancelling') OR id IN (
-              SELECT id FROM jobs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 50)"""
+                """WHERE j.status IN ('queued','running','cancelling') OR j.id IN (
+              SELECT id FROM jobs WHERE finished_at IS NOT NULL AND archived=0
+              ORDER BY finished_at DESC LIMIT 50)"""
                 if compact
-                else ""
+                else "WHERE j.status IN ('queued','running','cancelling') OR j.archived=0"
             )
             rows = db.execute(
-                "SELECT * FROM jobs "
+                """SELECT j.*,
+                g.id AS gallery_id,
+                g.trash AS gallery_trash,
+                json_extract(g.metadata, '$.duration_ms') AS gallery_duration_ms,
+                json_extract(g.metadata, '$.confirmed.steps') AS confirmed_steps
+                FROM jobs j LEFT JOIN gallery g ON g.job_id=j.id """
                 + scope
                 + """ ORDER BY
-                CASE WHEN status IN ('running','cancelling') THEN 0
-                     WHEN status='queued' THEN 1 ELSE 2 END,
-                CASE WHEN status='queued' THEN position END,finished_at DESC"""
+                CASE WHEN j.status IN ('running','cancelling') THEN 0
+                     WHEN j.status='queued' THEN 1 ELSE 2 END,
+                CASE WHEN j.status='queued' THEN j.position END,j.finished_at DESC"""
             )
             return {
                 "paused": bool(paused),
@@ -107,6 +113,22 @@ def public(row, compact=False, live=None):
     data = dict(row)
     params = json.loads(data.pop("snapshot"))
     params.pop("target", None)
+    gallery_id = data.pop("gallery_id", None)
+    gallery_trash = data.pop("gallery_trash", None)
+    gallery_duration = data.pop("gallery_duration_ms", None)
+    confirmed_steps = data.pop("confirmed_steps", None)
+    data.pop("archived", None)
+    raw_dur = data.get("duration_ms")
+    if raw_dur is None and isinstance(gallery_duration, (int, float)):
+        raw_dur = round(gallery_duration)
+    settings_obj = params.get("settings") or {}
+    steps = (
+        int(confirmed_steps)
+        if isinstance(confirmed_steps, (int, float))
+        else settings_obj.get("steps") or params.get("steps")
+    )
+    trashed = bool(gallery_trash) if gallery_id else False
+    has_image = data["status"] == "done" and not trashed
     extra = (
         {
             k: live[k]
@@ -123,10 +145,18 @@ def public(row, compact=False, live=None):
                 for k in ("id", "status", "progress", "error", "stage", "can_cancel")
             },
             **{k: params[k] for k in ("model", "prompt", "seed", "mode", "size")},
+            "steps": steps,
+            "durationMs": raw_dur,
+            "trashed": trashed,
+            "hasImage": has_image,
             **extra,
         }
     return {
         **data,
+        "durationMs": raw_dur,
+        "steps": steps,
+        "trashed": trashed,
+        "hasImage": has_image,
         "snapshot": params,
         **{k: params[k] for k in ("profile", "prompt", "seed")},
         **extra,
@@ -147,10 +177,11 @@ def enqueue(db, snapshots):
     return {"id": ids[0], "ids": ids}
 
 
-def finish(db, job, status, error=None):
+def finish(db, job, status, error=None, duration_ms=None):
     db.execute(
         """UPDATE jobs SET status=?,error=?,
+        duration_ms=coalesce(?,duration_ms),
         progress=CASE WHEN ?='done' THEN 100 ELSE progress END,
         finished_at=(SELECT revision+1 FROM queue) WHERE id=?""",
-        (status, error, status, job),
+        (status, error, duration_ms, status, job),
     )

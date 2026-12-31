@@ -389,7 +389,9 @@ def test_catalog_submission_without_preset(server, monkeypatch):
     with local_client(main.app) as c:
         config = c.get("/api/config").json()
         item = next(p for p in config["templates"] if p["id"] == "wai")
-        assert item["initial"]["components"] == {} and not item["negative"]
+        assert (
+            item["initial"]["components"] == PROFILE["models"] and not item["negative"]
+        )
         options = item["initial"]["settings"]
         params = PARAMS | {"settings": options, "components": PROFILE["models"]}
         for patch in (

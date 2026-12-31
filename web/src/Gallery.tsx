@@ -12,17 +12,21 @@ import {
   Download,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   RefreshCw,
   Plus,
   X,
   Search,
   Images,
+  Cpu,
 } from "lucide-react";
 import type { Submission, Template } from "./Generation";
 import {
+  formatCompactDurationMs,
   formatComponentName,
   formatDurationMs,
   formatLoraName,
+  formatStepsCount,
   normalizeProfileId,
 } from "./format";
 import "./gallery.css";
@@ -51,15 +55,35 @@ type Item = {
   imported?: boolean;
   incomplete?: boolean;
 } & Pick<Submission, "prompt" | "seed" | "profile" | "components" | "loras">;
+
 type Page = {
   items: Item[];
   total: number;
   collections: { id: number; name: string }[];
 };
+
 const base = "/api/gallery/";
 const url = (r: Item, kind = "png") => base + r.id + "/" + kind;
 const seed = (r: Item) => r.confirmed.seed ?? r.seed;
 const pageSize = 24;
+
+type ThumbPreset = { id: "s" | "m" | "l" | "xl"; label: string; px: number };
+const THUMB_PRESETS: ThumbPreset[] = [
+  { id: "s", label: "S", px: 150 },
+  { id: "m", label: "M", px: 205 },
+  { id: "l", label: "L", px: 270 },
+  { id: "xl", label: "XL", px: 340 },
+];
+
+function readThumbSize(): ThumbPreset["id"] {
+  try {
+    const v = localStorage.getItem("dh.gallery.thumbSize");
+    if (v === "s" || v === "m" || v === "l" || v === "xl") return v;
+  } catch {
+    /* ignore */
+  }
+  return "m";
+}
 
 function Compare({ pair, close }: { pair: Item[]; close: () => void }) {
   const { t } = useTranslation();
@@ -71,7 +95,7 @@ function Compare({ pair, close }: { pair: Item[]; close: () => void }) {
           <ArrowLeftRight />
           {t("compare")}
         </h2>
-        <button className="icon" title={t("close")} onClick={close}>
+        <button type="button" className="icon" title={t("close")} onClick={close}>
           <X />
         </button>
       </div>
@@ -107,6 +131,7 @@ function Compare({ pair, close }: { pair: Item[]; close: () => void }) {
 
 export function Gallery({
   onSelect,
+  refreshSignal = 0,
   mode,
   profiles,
   apply,
@@ -115,6 +140,7 @@ export function Gallery({
 }: {
   mode: string;
   onSelect: (id?: string) => void;
+  refreshSignal?: number;
   profiles: Template[];
   apply: (data: Submission, run: boolean) => Promise<void>;
   busy: boolean;
@@ -137,10 +163,24 @@ export function Gallery({
   const [pair, pick] = useState<Item[]>([]);
   const [problem, fail] = useState("");
   const [name, rename] = useState("");
+  const [thumbSize, setThumbSize] = useState<ThumbPreset["id"]>(readThumbSize);
   const detail = useRef<HTMLElement>(null);
   const top = useRef<HTMLDivElement>(null);
   const lightbox = useRef<PhotoSwipe | null>(null);
   useEffect(() => () => lightbox.current?.destroy(), []);
+
+  function changeThumbSize(id: ThumbPreset["id"]) {
+    setThumbSize(id);
+    try {
+      localStorage.setItem("dh.gallery.thumbSize", id);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const thumbPx =
+    THUMB_PRESETS.find((p) => p.id === thumbSize)?.px ?? 205;
+
   const trash = filters.view === "trash";
   function change(patch: Partial<typeof filters>) {
     if (patch.view) set(undefined);
@@ -148,6 +188,7 @@ export function Gallery({
     setFilters({ ...filters, ...patch });
     select("");
   }
+
   useEffect(() => {
     const controller = new AbortController();
     const params = new URLSearchParams({
@@ -182,7 +223,8 @@ export function Gallery({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [scope, filters, page, revision, trash]);
+  }, [scope, filters, page, revision, refreshSignal, trash]);
+
   async function edit(item: Item, patch: Record<string, unknown>) {
     try {
       const res = await api(base + item.id, {
@@ -197,6 +239,36 @@ export function Gallery({
       fail("commandError");
     }
   }
+
+  async function deleteForever(item: Item) {
+    if (!window.confirm(t("confirmDeleteForever"))) return;
+    try {
+      const res = await api(base + item.id, { method: "DELETE" });
+      if (!res.ok) throw Error();
+      pick([]);
+      if (selected === item.id) select("");
+      reload((v) => v + 1);
+    } catch {
+      fail("commandError");
+    }
+  }
+
+  async function emptyTrash() {
+    if (!window.confirm(t("confirmEmptyTrash"))) return;
+    try {
+      const res = await api(
+        base + "trash?mode=" + encodeURIComponent(scope),
+        { method: "DELETE" },
+      );
+      if (!res.ok) throw Error();
+      pick([]);
+      select("");
+      reload((v) => v + 1);
+    } catch {
+      fail("commandError");
+    }
+  }
+
   function zoom(item: Item) {
     const viewer = new PhotoSwipe({
       dataSource: [
@@ -218,10 +290,12 @@ export function Gallery({
     lightbox.current = viewer;
     viewer.init();
   }
+
   const items = result?.items ?? [];
   const current = items.find((r) => r.id === selected) ?? items[0];
   useEffect(() => onSelect(current?.id), [current?.id, onSelect]);
   const groups = result?.collections ?? [];
+
   function compare(r: Item) {
     const next = pair.some((x) => x.id === r.id)
       ? pair.filter((x) => x.id !== r.id)
@@ -232,6 +306,23 @@ export function Gallery({
         document.querySelector(".comparison")?.scrollIntoView(),
       );
   }
+
+  const modelFilterOptions = (() => {
+    const baseModels: Record<string, string> = {
+      qwen: "Qwen-Image 2.1",
+      wai: "WAI Illustrious v8",
+      janku: "Janku v5",
+      zimage: "Z-Image Turbo v2",
+      dmd2: "SDXL · DMD2",
+    };
+    for (const p of profiles) {
+      if (!(p.id in baseModels) && !["wai_dmd2", "janku_dmd2"].includes(p.id)) {
+        baseModels[p.id] = p.name;
+      }
+    }
+    return Object.entries(baseModels);
+  })();
+
   function actions(r: Item) {
     const normalizedId = normalizeProfileId(r.profile);
     const p =
@@ -250,10 +341,15 @@ export function Gallery({
       ),
     );
     const missing = Object.entries(resolvedComponents)
-      .filter(([k, v]) => !p.slots.find((s) => s.id === k)?.choices.includes(v))
+      .filter(([k, v]) => {
+        const slot = p.slots.find((s) => s.id === k);
+        const allowed = slot?.allChoices ?? slot?.choices ?? [];
+        return !allowed.includes(v);
+      })
       .map(([, v]) => v);
+    const allLoras = p.allLoras ?? p.loras;
     for (const l of r.loras)
-      if (!p.loras.includes(l.path)) missing.push(l.path);
+      if (!allLoras.includes(l.path)) missing.push(l.path);
     const remap =
       missing.length > 0 ||
       p.slots.some((s) => s.required && !resolvedComponents[s.id]) ||
@@ -262,6 +358,11 @@ export function Gallery({
       ) ||
       (p.needsLora && !r.loras.length) ||
       (!!r.recipe && p.recipe !== r.recipe);
+    const usesIncompat =
+      Object.entries(resolvedComponents).some(([k, v]) => {
+        const slot = p.slots.find((s) => s.id === k);
+        return slot && !slot.choices.includes(v);
+      }) || r.loras.some((l) => !p.loras.includes(l.path));
     const draft: Submission = {
       profile: p.id,
       prompt: r.prompt,
@@ -269,6 +370,7 @@ export function Gallery({
       count: 1,
       components: resolvedComponents,
       loras: r.loras,
+      ...(usesIncompat ? { allow_incompatible: true } : {}),
       settings: r.requested ?? {
         ...p.initial.settings,
         width: r.size[0],
@@ -289,15 +391,24 @@ export function Gallery({
           </small>
         )}
         {!r.requested && <small>{t("legacy")}</small>}
-        <button className="primary" onClick={() => apply(draft, false)}>
+        <button
+          type="button"
+          className="primary"
+          onClick={() => apply(draft, false)}
+        >
           {remap ? t("mapFiles") : t("restoreSettings")}
         </button>
         {!remap && r.requested && (
           <>
-            <button disabled={busy} onClick={() => apply(draft, true)}>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => apply(draft, true)}
+            >
               {t("sameSeed")}
             </button>
             <button
+              type="button"
               disabled={busy}
               onClick={() => apply({ ...draft, seed: null }, true)}
             >
@@ -308,6 +419,7 @@ export function Gallery({
       </>
     );
   }
+
   function details(r: Item) {
     const s = r.requested,
       a = r.confirmed;
@@ -324,9 +436,33 @@ export function Gallery({
       ]
         .filter(Boolean)
         .join(" · ");
+
+    const quickSteps = a.steps ?? s?.steps ?? r.steps;
+    const quickDur =
+      r.duration_ms != null
+        ? formatCompactDurationMs(r.duration_ms, i18n.language)
+        : "";
+    const quickSummary = [
+      `${a.width}×${a.height}`,
+      quickSteps != null ? formatStepsCount(quickSteps, i18n.language) : null,
+      quickDur || null,
+      `Seed ${seed(r)}`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    const compEntries = Object.entries(r.components);
+    const techSummaryMeta = [
+      compEntries.length ? `${compEntries.length} ${t("componentsShort")}` : null,
+      r.loras.length ? `${r.loras.length} LoRA` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
     return (
       <aside className="card info" key={r.id} ref={detail}>
         <button
+          type="button"
           className="link backToGrid"
           onClick={() =>
             document
@@ -339,67 +475,81 @@ export function Gallery({
         </button>
         <div className="heading">
           <h2>{r.model}</h2>
-          <button
-            className="icon"
-            title={t(trash ? "untrash" : "toTrash")}
-            onClick={() => edit(r, { trash: !trash })}
-          >
-            {trash ? <Undo2 /> : <Trash2 />}
-          </button>
+          <div className="infoHeaderBtns">
+            <button
+              type="button"
+              className="icon"
+              title={t(trash ? "untrash" : "toTrash")}
+              onClick={() => edit(r, { trash: !trash })}
+            >
+              {trash ? <Undo2 /> : <Trash2 />}
+            </button>
+          </div>
         </div>
         <small>
           {new Date(r.created).toLocaleString(i18n.language)} ·{" "}
           {Math.ceil(r.bytes / 1024)} KiB
         </small>
+        <div className="infoQuickMeta">{quickSummary}</div>
         <p>{r.prompt}</p>
         {s?.negative_prompt && (
           <p>
             <b>{t("negative")}</b> {s.negative_prompt}
           </p>
         )}
-        <div className="facts">
-          <b>{t("requested")}</b>
-          <p>
-            Seed {r.seed} ·{" "}
-            {values(
-              s ?? {
-                width: r.size[0],
-                height: r.size[1],
-                steps: r.steps ?? undefined,
-              },
-            )}
-          </p>
-          <small>{[r.model, r.recipe].filter(Boolean).join(" · ")}</small>
-          {Object.entries(r.components).map(([k, v]) => (
-            <small key={k} title={v}>
-              {t("slot_" + k, { defaultValue: k })} · {formatComponentName(v)}
+
+        <details className="techDetails">
+          <summary>
+            <Cpu size={15} />
+            {t("techDetails")}
+            <span>{techSummaryMeta}</span>
+            <ChevronDown />
+          </summary>
+          <div className="facts">
+            <b>{t("requested")}</b>
+            <p>
+              Seed {r.seed} ·{" "}
+              {values(
+                s ?? {
+                  width: r.size[0],
+                  height: r.size[1],
+                  steps: r.steps ?? undefined,
+                },
+              )}
+            </p>
+            <small>{[r.model, r.recipe].filter(Boolean).join(" · ")}</small>
+            {compEntries.map(([k, v]) => (
+              <small key={k} title={v}>
+                {t("slot_" + k, { defaultValue: k })} · {formatComponentName(v)}
+              </small>
+            ))}
+            {r.loras.map((l) => (
+              <small key={l.path} title={l.path}>
+                LoRA · {formatLoraName(l.path)} × {l.multiplier}
+              </small>
+            ))}
+            <b>{t("confirmed")}</b>
+            <p>
+              {a.seed != null ? "Seed " + a.seed + " · " : ""}
+              {values(a)}
+            </p>
+            <small>
+              {t("duration")}{" "}
+              {formatDurationMs(r.duration_ms, i18n.language)}
+              {r.engine_ms != null &&
+                " · " +
+                  t("engineTime") +
+                  " " +
+                  formatDurationMs(r.engine_ms, i18n.language)}
             </small>
-          ))}
-          {r.loras.map((l) => (
-            <small key={l.path} title={l.path}>
-              LoRA · {formatLoraName(l.path)} × {l.multiplier}
+            <small>
+              {t("version")} · {r.engine_version ?? t("unknownVersion")}
             </small>
-          ))}
-          <b>{t("confirmed")}</b>
-          <p>
-            {a.seed != null ? "Seed " + a.seed + " · " : ""}
-            {values(a)}
-          </p>
-          <small>
-            {t("duration")}{" "}
-            {formatDurationMs(r.duration_ms, i18n.language)}
-            {r.engine_ms != null &&
-              " · " +
-                t("engineTime") +
-                " " +
-                formatDurationMs(r.engine_ms, i18n.language)}
-          </small>
-          <small>
-            {t("version")} · {r.engine_version ?? t("unknownVersion")}
-          </small>
-        </div>
+          </div>
+        </details>
+
         <div className="galleryButtons">
-          <button onClick={() => zoom(r)}>
+          <button type="button" onClick={() => zoom(r)}>
             <Maximize2 />
             {t("zoom")}
           </button>
@@ -414,7 +564,25 @@ export function Gallery({
             {t("clean")}
           </a>
         </div>
-        {!trash && (
+        {trash ? (
+          <div className="galleryButtons">
+            <button
+              type="button"
+              onClick={() => edit(r, { trash: false })}
+            >
+              <Undo2 size={15} />
+              {t("untrash")}
+            </button>
+            <button
+              type="button"
+              className="dangerBtn"
+              onClick={() => void deleteForever(r)}
+            >
+              <Trash2 size={15} />
+              {t("deleteForever")}
+            </button>
+          </div>
+        ) : (
           <>
             <div className="galleryButtons">{actions(r)}</div>
             <label htmlFor="collectionName">{t("collections")}</label>
@@ -422,7 +590,11 @@ export function Gallery({
               {groups
                 .filter((g) => r.collections.includes(g.id))
                 .map((g) => (
-                  <button key={g.id} onClick={() => edit(r, { remove: g.id })}>
+                  <button
+                    type="button"
+                    key={g.id}
+                    onClick={() => edit(r, { remove: g.id })}
+                  >
                     {g.name}
                     <X />
                   </button>
@@ -460,20 +632,51 @@ export function Gallery({
       </aside>
     );
   }
+
   return (
     <div className="library" ref={top}>
-      <div className="heading">
+      <div className="heading galleryToolbar">
         <h2>
           <Images />
           {t("gallery")} · {result?.total ?? "…"}
         </h2>
-        <button
-          className="icon"
-          onClick={() => reload((v) => v + 1)}
-          title={t("recheckGallery")}
-        >
-          <RefreshCw />
-        </button>
+        <div className="galleryControls">
+          {trash && (result?.total ?? 0) > 0 && (
+            <button
+              type="button"
+              className="dangerLink"
+              onClick={() => void emptyTrash()}
+            >
+              <Trash2 size={15} />
+              {t("emptyTrash")}
+            </button>
+          )}
+          <div
+            className="thumbSizeGroup"
+            role="group"
+            aria-label={t("thumbSize")}
+            title={t("thumbSize")}
+          >
+            {THUMB_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                aria-pressed={thumbSize === preset.id}
+                onClick={() => changeThumbSize(preset.id)}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="icon"
+            onClick={() => reload((v) => v + 1)}
+            title={t("recheckGallery")}
+          >
+            <RefreshCw />
+          </button>
+        </div>
       </div>
       <div className="filters">
         <label>
@@ -521,13 +724,7 @@ export function Gallery({
           onChange={(e) => change({ profile: e.target.value })}
         >
           <option value="">{t("allModels")}</option>
-          {Object.entries({
-            qwen: "Qwen-Image 2.1",
-            wai: "WAI Illustrious v8",
-            janku: "Janku v5",
-            zimage: "Z-Image Turbo v2",
-            dmd2: "SDXL · DMD2",
-          }).map(([k, v]) => (
+          {modelFilterOptions.map(([k, v]) => (
             <option key={k} value={k}>
               {v}
             </option>
@@ -555,7 +752,7 @@ export function Gallery({
         <Compare pair={pair} close={() => pick([])} />
       ) : (
         pair.length === 1 && (
-          <button className="link" onClick={() => pick([])}>
+          <button type="button" className="link" onClick={() => pick([])}>
             {t("selectSecond")}
             <X />
           </button>
@@ -565,13 +762,17 @@ export function Gallery({
       {current && (
         <div className="browse">
           <section>
-            <div className="tiles">
+            <div
+              className="tiles"
+              style={{ ["--thumb-size" as string]: `${thumbPx}px` }}
+            >
               {items.map((r) => (
                 <article
                   key={r.id}
                   className={current.id === r.id ? "selected" : ""}
                 >
                   <button
+                    type="button"
                     className="tile"
                     onClick={() => {
                       select(r.id);
@@ -594,6 +795,7 @@ export function Gallery({
                     <small>Seed {seed(r)}</small>
                   </button>
                   <button
+                    type="button"
                     className="heart"
                     title={t("favorites")}
                     aria-pressed={r.favorite}
@@ -602,6 +804,7 @@ export function Gallery({
                     <Heart />
                   </button>
                   <button
+                    type="button"
                     className="enlarge"
                     title={t("zoom")}
                     onClick={() => zoom(r)}
@@ -609,6 +812,7 @@ export function Gallery({
                     <Maximize2 />
                   </button>
                   <button
+                    type="button"
                     className="choosePair"
                     title={t("compare")}
                     aria-pressed={pair.some((x) => x.id === r.id)}
@@ -621,6 +825,7 @@ export function Gallery({
             </div>
             <div className="pages">
               <button
+                type="button"
                 className="icon"
                 title={t("previous")}
                 disabled={page === 1}
@@ -633,6 +838,7 @@ export function Gallery({
               </button>
               {page} / {Math.ceil((result?.total ?? 0) / pageSize)}
               <button
+                type="button"
                 className="icon"
                 title={t("next")}
                 disabled={page * pageSize >= (result?.total ?? 0)}

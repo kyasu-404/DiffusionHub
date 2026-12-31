@@ -6,6 +6,7 @@ import time
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from .components import discover_extra_recipes, inspect_component
 from .engine import PROFILES, Cancelled, Execution, Snapshot, Suspended
 from .history import clean_png, observations
 from .profiles import (
@@ -128,7 +129,12 @@ class External:
                 for flag in ("cancel_queued", "cancel_generating")
             )
             recipes = {r["id"]: r for r in self.client.recipes()["recipes"]}
-            files = {f["id"]: f["category"] for f in self.client.model_files()["files"]}
+            file_entries = list(self.client.model_files()["files"])
+            files = {f["id"]: f["category"] for f in file_entries}
+            trusted_roots = None
+            if hasattr(self, "models_dir"):
+                roots = [self.models_dir, *getattr(self, "extra_models_dirs", ())]
+                trusted_roots = tuple(roots)
             tiling_locked = bool(
                 self.mode == "managed" and getattr(self, "vae_tiling", False)
             )
@@ -136,30 +142,71 @@ class External:
             templates = {}
             for name in dict.fromkeys([*profiles, *PROFILES]):
                 profile = profiles.get(name)
-                recipe = choose_recipe(name, recipes, files, profile)
+                if name in PROFILES:
+                    recipe = choose_recipe(name, recipes, files, profile)
+                    display_name = PROFILES[name][0]
+                elif profile and profile.recipe in recipes:
+                    recipe = recipes[profile.recipe]
+                    display_name = str(recipe.get("name") or name)
+                else:
+                    recipe = None
+                    display_name = name
                 if not recipe:
                     errors[name] = "selection"
                     continue
                 item = template(
                     name,
-                    PROFILES[name][0],
+                    display_name,
                     recipe,
                     files,
                     caps,
                     features,
                     profile,
                     tiling_locked=tiling_locked,
+                    file_entries=file_entries,
+                    all_recipes=recipes,
+                    trusted_roots=trusted_roots,
                 )
                 templates[name] = item
                 if not profile:
                     continue
                 problem = check_profile(profile, recipes, files, caps)
+                valid_loras = item.get("allLoras", item["loras"])
                 if (name in ACCELERATED and not profile.lora) or (
-                    profile.lora and profile.lora not in item["loras"]
+                    profile.lora and profile.lora not in valid_loras
                 ):
                     problem = "missingLora"
                 if problem:
                     errors[name] = problem
+
+            # Auto-discover additional newly installed models/user recipes
+            infos = {
+                f["id"]: inspect_component(
+                    f["id"],
+                    f["category"],
+                    raw_entry=f,
+                    trusted_roots=trusted_roots,
+                )
+                for f in file_entries
+                if isinstance(f, dict) and isinstance(f.get("id"), str)
+            }
+            for extra_id, extra_name, extra_recipe in discover_extra_recipes(
+                templates, recipes, infos
+            ):
+                if extra_id in templates:
+                    continue
+                templates[extra_id] = template(
+                    extra_id,
+                    extra_name,
+                    extra_recipe,
+                    files,
+                    caps,
+                    features,
+                    tiling_locked=tiling_locked,
+                    file_entries=file_entries,
+                    all_recipes=recipes,
+                    trusted_roots=trusted_roots,
+                )
             return cancel, templates, errors, recipes
         except (TypeError, KeyError, AttributeError, ValueError):
             raise EngineError("incompatible") from None
@@ -209,6 +256,7 @@ class External:
                 request.settings,
                 profile.models,
                 request.loras,
+                allow_incompatible=request.allow_incompatible,
             )
         run.progress(-1, "submitting", cancel)
         if run.cancelled():

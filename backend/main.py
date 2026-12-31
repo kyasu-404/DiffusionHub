@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, benchmark, gallery, history, monitor
+from . import auth, benchmark, gallery, history, monitor, server_info
 from .engine import PROFILES, Engine, Mock, Request, configured_snapshot, snapshot
 from .external import External
 from .managed import Managed
@@ -133,6 +133,17 @@ def metrics(history: bool = False, job: str = "", since: float = 0):
     return {"samples": samples, "peaks": json.loads(row[0]) if row else {}}
 
 
+@app.get("/api/server")
+def server_status():
+    return server_info.collect_server_info(
+        app.state.store,
+        app.state.engine,
+        MODE,
+        app.state.problem,
+        PROFILES,
+    )
+
+
 @app.get("/api/config")
 def config():
     engine = app.state.engine
@@ -221,9 +232,12 @@ async def unavailable(request, exc):
 @app.post("/api/jobs", status_code=202)
 def create(request: Request, key: Key):
     engine = app.state.engine
-    if request.profile not in PROFILES:
+    is_known_profile = request.profile in PROFILES
+    if not is_known_profile and not request.settings:
         raise HTTPException(422, "Unknown profile")
     resolved_recipe = None
+    resolved_model_name = None
+    resolved_model_format = None
     effective_request = request
     if request.settings and engine:
         # Discovery may block on the network. Never hold a SQLite writer lock here.
@@ -241,9 +255,13 @@ def create(request: Request, key: Key):
             else:
                 templates = {p["id"]: p for p in demo_templates(PROFILES)}
             if request.profile not in templates:
+                if not is_known_profile:
+                    raise HTTPException(422, "Unknown profile")
                 raise EngineError("selection")
             tpl = templates[request.profile]
             resolved_recipe = tpl["recipe"]
+            resolved_model_name = tpl.get("name")
+            resolved_model_format = tpl.get("architecture") or resolved_recipe
             if tpl.get("tilingLocked") and not request.settings.vae_tiling:
                 effective_request = request.model_copy(
                     update={
@@ -257,6 +275,7 @@ def create(request: Request, key: Key):
                 effective_request.settings,
                 effective_request.components,
                 effective_request.loras,
+                allow_incompatible=effective_request.allow_incompatible,
             )
         except EngineError as exc:
             raise HTTPException(422, exc.code) from None
@@ -280,6 +299,8 @@ def create(request: Request, key: Key):
                         MODE,
                         getattr(engine, "target", None),
                         recipe=resolved_recipe,
+                        model_name=resolved_model_name,
+                        model_format=resolved_model_format,
                     )
                     for seed in seeds
                 ],
@@ -298,7 +319,16 @@ def create(request: Request, key: Key):
 
 
 class Action(BaseModel):
-    action: Literal["pause", "resume", "cancel", "retry", "up", "down"]
+    action: Literal[
+        "pause",
+        "resume",
+        "cancel",
+        "retry",
+        "up",
+        "down",
+        "remove",
+        "clear_history",
+    ]
     id: str = ""
 
 
@@ -313,9 +343,9 @@ def lookup(db, job):
 def change(request: Action, key: Key):
     job, action = request.id, request.action
     engine_label = MODE if MODE in ("mock", "external", "managed") else "invalid"
-    # Safe local state operations (pause, reorder queued, cancel queued) remain usable
-    # even when the engine is disabled (e.g. wrongMode), while execution commands and
-    # cancelling active remote jobs require a running engine.
+    # Safe local state operations (pause, reorder queued, cancel queued, history cleanup)
+    # remain usable even when the engine is disabled (e.g. wrongMode), while execution
+    # commands and cancelling active remote jobs require a running engine.
     require_engine = action in ("resume", "retry")
 
     def apply(db):
@@ -326,8 +356,56 @@ def change(request: Action, key: Key):
                 "UPDATE queue SET paused=?,revision=revision+1", (action == "pause",)
             )
             return {}
+        if action == "clear_history":
+            has_legacy = (
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_jobs'"
+                ).fetchone()
+                is not None
+            )
+            # Archive finished jobs still linked to gallery (keeps unsanitized snapshot intact)
+            c1 = db.execute(
+                """UPDATE jobs SET archived=1
+                WHERE status IN ('done','failed','cancelled','review')
+                AND archived=0
+                AND EXISTS (SELECT 1 FROM gallery g WHERE g.job_id=jobs.id)"""
+            ).rowcount
+            # Remove unlinked finished jobs (failed/cancelled/review/unindexed)
+            unlinked = [
+                r["id"]
+                for r in db.execute(
+                    """SELECT id FROM jobs
+                    WHERE status IN ('done','failed','cancelled','review')
+                    AND NOT EXISTS (SELECT 1 FROM gallery g WHERE g.job_id=jobs.id)"""
+                ).fetchall()
+            ]
+            for uid in unlinked:
+                db.execute("DELETE FROM job_peaks WHERE job_id=?", (uid,))
+                if has_legacy:
+                    db.execute("DELETE FROM legacy_jobs WHERE id=?", (uid,))
+                db.execute("DELETE FROM jobs WHERE id=?", (uid,))
+            db.execute("UPDATE queue SET revision=revision+1")
+            return {"cleared": c1 + len(unlinked)}
         row = lookup(db, job)
         state = row["status"]
+        if action == "remove" and state in ("done", "failed", "cancelled", "review"):
+            linked = db.execute(
+                "SELECT 1 FROM gallery WHERE job_id=?", (job,)
+            ).fetchone()
+            if linked:
+                db.execute("UPDATE jobs SET archived=1 WHERE id=?", (job,))
+            else:
+                db.execute("DELETE FROM job_peaks WHERE job_id=?", (job,))
+                has_legacy = (
+                    db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_jobs'"
+                    ).fetchone()
+                    is not None
+                )
+                if has_legacy:
+                    db.execute("DELETE FROM legacy_jobs WHERE id=?", (job,))
+                db.execute("DELETE FROM jobs WHERE id=?", (job,))
+            return {}
         if action == "retry" and state in ("done", "failed", "cancelled", "review"):
             if json.loads(row["snapshot"])["mode"] != MODE:
                 raise HTTPException(409, "wrongMode")
@@ -397,7 +475,18 @@ async def events(request: HTTPRequest):
 @app.get("/api/jobs/{job}")
 def status(job: str):
     with app.state.store.connect() as db:
-        item = public(lookup(db, job))
+        row = db.execute(
+            """SELECT j.*,
+            g.id AS gallery_id,
+            g.trash AS gallery_trash,
+            json_extract(g.metadata, '$.duration_ms') AS gallery_duration_ms,
+            json_extract(g.metadata, '$.confirmed.steps') AS confirmed_steps
+            FROM jobs j LEFT JOIN gallery g ON g.job_id=j.id WHERE j.id=?""",
+            (job,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404)
+        item = public(row)
         peaks = db.execute(
             "SELECT metrics FROM job_peaks WHERE job_id=?", (job,)
         ).fetchone()
@@ -441,6 +530,11 @@ def image(job: str):
     store = app.state.store
     with store.connect() as db:
         if lookup(db, job)["status"] != "done":
+            raise HTTPException(404)
+        gal = db.execute(
+            "SELECT trash FROM gallery WHERE id=? OR job_id=?", (job, job)
+        ).fetchone()
+        if gal and gal["trash"]:
             raise HTTPException(404)
         legacy = db.execute("SELECT png FROM legacy_jobs WHERE id=?", (job,)).fetchone()
     if legacy:

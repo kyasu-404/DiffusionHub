@@ -91,6 +91,35 @@ header .wrap {
   gap: 8px;
   margin-top: 14px;
 }
+.metricGridCompact {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.swapHot {
+  color: var(--warn) !important;
+}
+.monitorDetails {
+  margin-top: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--input) 55%, var(--card));
+}
+.monitorDetails summary {
+  min-height: 40px;
+  font-size: 13px;
+}
+.monitorDetails summary span {
+  margin-left: 0;
+  color: var(--text);
+  font-size: 13px;
+}
+.monitorDetails summary svg:last-child {
+  margin-left: auto;
+}
+.monitorDetails .metricGrid {
+  margin-top: 6px;
+  margin-bottom: 12px;
+}
 .metricGrid > div {
   background: var(--input);
   border-radius: 8px;
@@ -116,12 +145,21 @@ header .wrap {
   );
   margin-top: 6px;
 }
+@media (max-width: 1280px) {
+  .monitorStatus span:nth-of-type(5) {
+    display: none;
+  }
+}
 @media (max-width: 1050px) {
-  .monitorStatus span:nth-of-type(3) {
+  .monitorStatus span:nth-of-type(3),
+  .monitorStatus span:nth-of-type(5) {
     display: none;
   }
   .metricGrid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .metricGridCompact {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @media (max-width: 760px) {

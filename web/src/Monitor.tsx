@@ -2,13 +2,14 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Activity, ChevronDown } from "lucide-react";
 import { api } from "./api";
+import { formatSwapRate } from "./format";
 
 type Sample = Record<string, number | string | null>;
-const metrics = [
+
+const detailedMetrics = [
   "cpu",
   "cpuTemp",
   "cpuMHz",
-  "available",
   "ramUsed",
   "swap",
   "swapIn",
@@ -19,33 +20,52 @@ const metrics = [
   "procPss",
   "procRss",
   "procReadBytes",
-  "gpu",
-  "gpuTemp",
   "gpuMHz",
   "memoryMHz",
   "gtt",
   "vram",
   "disk",
 ];
+
 const totals: Record<string, string> = {
   available: "ramTotal",
   swap: "swapTotal",
   gtt: "gttTotal",
   vram: "vramTotal",
 };
-function value(key: string, v: Sample[string], missing: string) {
+
+function value(key: string, v: Sample[string], missing: string, lang = "ru") {
   if (typeof v !== "number") return missing;
   if (key === "cpu" || key === "gpu") return Math.round(v) + "%";
-  if (key === "psiSomeAvg10" || key === "psiFullAvg10") return v.toFixed(1) + "%";
+  if (key === "psiSomeAvg10" || key === "psiFullAvg10")
+    return v.toFixed(1) + "%";
   if (key === "majFltRate") return v.toFixed(1) + "/s";
   if (key.endsWith("Temp")) return Math.round(v) + " °C";
   if (key.endsWith("MHz")) return Math.round(v) + " MHz";
-  if (key === "swapIn" || key === "swapOut")
-    return (v / 1024).toFixed(1) + " KiB/s";
+  if (key === "swapIn" || key === "swapOut" || key === "swapActivity")
+    return formatSwapRate(v, lang) ?? missing;
   return (v / 2 ** 30).toFixed(2) + " GiB";
 }
-function Trace({ rows, metric }: { rows: Sample[]; metric: string }) {
-  const points = rows.map((s) => s[metric]);
+
+function swapActivityValue(s: Sample): number | null {
+  const sin = typeof s.swapIn === "number" ? s.swapIn : null;
+  const sout = typeof s.swapOut === "number" ? s.swapOut : null;
+  if (sin == null && sout == null) return null;
+  return (sin ?? 0) + (sout ?? 0);
+}
+
+function Trace({
+  rows,
+  metric,
+  extractor,
+}: {
+  rows: Sample[];
+  metric?: string;
+  extractor?: (s: Sample) => number | null;
+}) {
+  const points = rows.map((s) =>
+    extractor ? extractor(s) : metric ? s[metric] : null,
+  );
   const numbers = points.filter((n): n is number => typeof n === "number");
   if (!numbers.length) return null;
   const max = Math.max(1, ...numbers);
@@ -89,7 +109,7 @@ export function Monitor({
   open: boolean;
   expand: (v: boolean) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
 
   const [rows, set] = useState<Sample[]>([]);
   const [peaks, save] = useState<Sample>({});
@@ -143,12 +163,26 @@ export function Monitor({
       clearTimeout(timer);
     };
   }, [open, job]);
+
   const now = rows.at(-1) ?? {};
   const seconds = Math.round(Number(now.at) - Number(rows[0]?.at));
-  const show = (key: string) => value(key, now[key], t("missingSensor"));
+  const missing = t("missingSensor");
+  const show = (key: string) => value(key, now[key], missing, i18n.language);
+
+  const primaryTempKey =
+    typeof now.gpuTemp === "number" ? "gpuTemp" : "cpuTemp";
+  const swapRate = swapActivityValue(now);
+  const swapActive = typeof swapRate === "number" && swapRate > 1024 * 100;
+  const swapPeak =
+    typeof peaks.swapIn === "number" || typeof peaks.swapOut === "number"
+      ? (typeof peaks.swapIn === "number" ? peaks.swapIn : 0) +
+        (typeof peaks.swapOut === "number" ? peaks.swapOut : 0)
+      : null;
+
   return (
     <>
       <button
+        type="button"
         className="monitorStatus"
         title={t("monitor")}
         aria-label={t("monitor")}
@@ -159,11 +193,12 @@ export function Monitor({
           <i className={online ? "" : "offline"} />
         </span>
         <Activity />
-        <span>CPU {show("cpu")}</span>
-        <span>
-          {t("freeRam")} {show("available")}
-        </span>
         <span>GPU {show("gpu")}</span>
+        <span>{show(primaryTempKey)}</span>
+        <span>RAM {show("available")}</span>
+        <span className={swapActive ? "swapHot" : undefined}>
+          Swap {value("swapActivity", swapRate, missing, i18n.language)}
+        </span>
         <ChevronDown />
       </button>
       {open && (
@@ -179,28 +214,97 @@ export function Monitor({
             </small>
           </div>
           <p>
-            {t("gpuExplain")} PCI {now.pci ?? t("missingSensor")}
+            {t("gpuExplain")} PCI {now.pci ?? missing}
           </p>
-          <div className="metricGrid">
-            {metrics.map((k) => (
-              <div key={k}>
-                <small>{t("metric_" + k)}</small>
-                <strong>
-                  {show(k)}
-                  {totals[k] && typeof now[totals[k]] === "number"
-                    ? " / " + show(totals[k])
+          <div className="metricGrid metricGridCompact">
+            <div>
+              <small>{t("metric_gpu")}</small>
+              <strong>{show("gpu")}</strong>
+              <Trace rows={rows} metric="gpu" />
+              {typeof peaks.gpu === "number" && (
+                <small>
+                  {t("peak")} {value("gpu", peaks.gpu, "", i18n.language)}
+                </small>
+              )}
+            </div>
+            <div>
+              <small>{t("metric_temp")}</small>
+              <strong>{show(primaryTempKey)}</strong>
+              <Trace rows={rows} metric={primaryTempKey} />
+              {typeof peaks[primaryTempKey] === "number" ? (
+                <small>
+                  {t("peak")}{" "}
+                  {value(primaryTempKey, peaks[primaryTempKey], "", i18n.language)}
+                </small>
+              ) : typeof now.cpuTemp === "number" &&
+                primaryTempKey === "gpuTemp" ? (
+                <small>CPU {show("cpuTemp")}</small>
+              ) : null}
+            </div>
+            <div>
+              <small>{t("metric_available")}</small>
+              <strong>
+                {show("available")}
+                {typeof now.ramTotal === "number"
+                  ? " / " + show("ramTotal")
+                  : ""}
+              </strong>
+              <Trace rows={rows} metric="available" />
+              {typeof peaks.available === "number" && (
+                <small>
+                  {t("minimum")}{" "}
+                  {value("available", peaks.available, "", i18n.language)}
+                </small>
+              )}
+            </div>
+            <div>
+              <small>{t("metric_swapActivity")}</small>
+              <strong className={swapActive ? "swapHot" : undefined}>
+                {value("swapActivity", swapRate, missing, i18n.language)}
+              </strong>
+              <Trace rows={rows} extractor={swapActivityValue} />
+              {swapPeak != null ? (
+                <small>
+                  {t("peak")}{" "}
+                  {value("swapActivity", swapPeak, "", i18n.language)}
+                </small>
+              ) : typeof now.swap === "number" ? (
+                <small>
+                  {t("metric_swap")}: {show("swap")}
+                  {typeof now.swapTotal === "number"
+                    ? " / " + show("swapTotal")
                     : ""}
-                </strong>
-                <Trace rows={rows} metric={k} />
-                {typeof peaks[k] === "number" && (
-                  <small>
-                    {t(k === "available" || k === "disk" ? "minimum" : "peak")}{" "}
-                    {value(k, peaks[k], "")}
-                  </small>
-                )}
-              </div>
-            ))}
+                </small>
+              ) : null}
+            </div>
           </div>
+
+          <details className="monitorDetails">
+            <summary>
+              <span>{t("monitorDetails")}</span>
+              <ChevronDown />
+            </summary>
+            <div className="metricGrid">
+              {detailedMetrics.map((k) => (
+                <div key={k}>
+                  <small>{t("metric_" + k)}</small>
+                  <strong>
+                    {show(k)}
+                    {totals[k] && typeof now[totals[k]] === "number"
+                      ? " / " + show(totals[k])
+                      : ""}
+                  </strong>
+                  <Trace rows={rows} metric={k} />
+                  {typeof peaks[k] === "number" && (
+                    <small>
+                      {t(k === "available" || k === "disk" ? "minimum" : "peak")}{" "}
+                      {value(k, peaks[k], "", i18n.language)}
+                    </small>
+                  )}
+                </div>
+              ))}
+            </div>
+          </details>
           <p>
             {t("peaksHelp")} {job && "#" + job.slice(0, 8)}
           </p>

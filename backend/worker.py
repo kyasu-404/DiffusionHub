@@ -184,11 +184,12 @@ class Worker:
                 else "engine"
             )
         record = None
+        duration = None
         if status == "done":
+            duration = (
+                None if recovering else round(1000 * (time.monotonic() - started))
+            )
             try:
-                duration = (
-                    None if recovering else round(1000 * (time.monotonic() - started))
-                )
                 record = history.prepare(
                     self.store, job, request, duration, run.observed if run else {}
                 )
@@ -200,6 +201,8 @@ class Worker:
             if status == "review" and is_http:
                 db.execute("UPDATE queue SET paused=1")
             finish(db, job, status, error)
+            if duration is not None:
+                db.execute("UPDATE jobs SET duration_ms=? WHERE id=?", (duration, job))
             if record:
                 history.index(db, record, local_snap=request)
         return True

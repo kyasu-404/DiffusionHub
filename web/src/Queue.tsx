@@ -8,11 +8,13 @@ import {
   Play,
   ListOrdered,
   RotateCcw,
+  Trash2,
   X,
 } from "lucide-react";
 
 import type { Submission } from "./Generation";
-import { formatSeconds } from "./format";
+import { formatCompactDurationMs, formatSeconds } from "./format";
+
 export type Job = {
   size: [number, number];
   id: string;
@@ -32,18 +34,35 @@ export type Job = {
   stage: string | null;
   can_cancel: number;
   mode: string;
+  steps?: number | null;
+  durationMs?: number | null;
+  trashed?: boolean;
+  hasImage?: boolean;
   step?: number;
   totalSteps?: number;
   startedAt?: number;
   etaSec?: number;
 };
-type State = { paused: boolean; jobs: Job[] };
+type State = { paused: boolean; revision?: number; jobs: Job[] };
 type Command =
   | {
-      action: "pause" | "resume" | "cancel" | "retry" | "up" | "down";
+      action:
+        | "pause"
+        | "resume"
+        | "cancel"
+        | "retry"
+        | "up"
+        | "down"
+        | "remove"
+        | "clear_history";
       id?: string;
     }
   | Submission;
+
+function isJobViewable(j: Job): boolean {
+  if (j.status === "running" || j.status === "cancelling") return true;
+  return j.status === "done" && j.hasImage !== false && !j.trashed;
+}
 
 export function useQueue() {
   const [state, setState] = useState<State>();
@@ -51,7 +70,10 @@ export function useQueue() {
   const [selected, select] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [galleryTick, setGalleryTick] = useState(0);
   const pending = useRef(false);
+  const seenDoneRef = useRef<Map<string, boolean> | null>(null);
+
   useEffect(() => {
     let source: EventSource;
     let timer: number;
@@ -72,7 +94,28 @@ export function useQueue() {
       source.addEventListener("heartbeat", watchdog);
       source.onmessage = (event) => {
         watchdog();
-        setState(JSON.parse(event.data));
+        const next: State = JSON.parse(event.data);
+        const doneMap = new Map<string, boolean>();
+        for (const j of next.jobs) {
+          if (j.status === "done") {
+            doneMap.set(j.id, Boolean(j.trashed));
+          }
+        }
+        if (seenDoneRef.current !== null) {
+          let changed = false;
+          for (const [id, trashed] of doneMap) {
+            if (
+              !seenDoneRef.current.has(id) ||
+              seenDoneRef.current.get(id) !== trashed
+            ) {
+              changed = true;
+              break;
+            }
+          }
+          if (changed) setGalleryTick((v) => v + 1);
+        }
+        seenDoneRef.current = doneMap;
+        setState(next);
         setDisconnected(false);
       };
       source.addEventListener("revoked", lock);
@@ -84,6 +127,7 @@ export function useQueue() {
       source.close();
     };
   }, []);
+
   async function send(command: Command) {
     if (pending.current) return;
     pending.current = true;
@@ -125,7 +169,14 @@ export function useQueue() {
         );
         return;
       }
-      if (!("action" in command) || command.action === "retry") select("");
+      if (
+        !("action" in command) ||
+        command.action === "retry" ||
+        command.action === "clear_history" ||
+        (command.action === "remove" && command.id === selected)
+      ) {
+        select("");
+      }
       return true;
     } catch {
       setError("commandError");
@@ -137,19 +188,23 @@ export function useQueue() {
       }, 550);
     }
   }
+
   const jobs = state?.jobs ?? [];
   const active = jobs.find(
     (j) => j.status === "running" || j.status === "cancelling",
   );
+  const waitingCount = jobs.filter((j) => j.status === "queued").length;
   const job =
-    jobs.find((j) => j.id === selected) ??
+    jobs.find((j) => j.id === selected && isJobViewable(j)) ??
     active ??
-    jobs.find((j) => j.status === "done");
+    jobs.find((j) => j.status === "done" && isJobViewable(j));
   return {
     state,
     send,
     job,
     active,
+    waitingCount,
+    galleryTick,
     select,
     busy,
     error,
@@ -178,6 +233,13 @@ export function Queue({
   if (!state) return null;
   const safeLocalDisabled = localDisabled ?? disabled;
   const waiting = state.jobs.filter((j) => j.status === "queued");
+  const finished = state.jobs.filter(
+    (j) =>
+      j.status === "done" ||
+      j.status === "failed" ||
+      j.status === "cancelled" ||
+      j.status === "review",
+  );
   const paused = state.paused;
   const toggle = paused ? "resume" : "pause";
   return (
@@ -188,14 +250,29 @@ export function Queue({
           {t("queue")}
           <span className="format">{waiting.length + Number(!!active)}</span>
         </h2>
-        <button
-          className="example"
-          disabled={paused ? disabled : safeLocalDisabled}
-          onClick={() => send({ action: toggle })}
-        >
-          {paused ? <Play size={16} /> : <Pause size={16} />}
-          {t(toggle)}
-        </button>
+        <div className="queueHeaderActions">
+          {finished.length > 0 && (
+            <button
+              className="example subtleAction"
+              type="button"
+              disabled={safeLocalDisabled}
+              title={t("clearHistoryHelp")}
+              onClick={() => send({ action: "clear_history" })}
+            >
+              <Trash2 size={15} />
+              {t("clearHistory")}
+            </button>
+          )}
+          <button
+            className="example"
+            type="button"
+            disabled={paused ? disabled : safeLocalDisabled}
+            onClick={() => send({ action: toggle })}
+          >
+            {paused ? <Play size={16} /> : <Pause size={16} />}
+            {t(toggle)}
+          </button>
+        </div>
       </div>
       {paused && (
         <small role="status">{t(active ? "pausing" : "paused")}</small>
@@ -205,18 +282,29 @@ export function Queue({
         {state.jobs.map((j) => {
           const running = j.status === "running",
             queued = j.status === "queued";
-          const viewable =
-            running || j.status === "done" || j.status === "cancelling";
+          const terminal =
+            j.status === "done" ||
+            j.status === "failed" ||
+            j.status === "cancelled" ||
+            j.status === "review";
+          const viewable = isJobViewable(j);
+          const doneDur =
+            j.status === "done" && j.durationMs != null
+              ? formatCompactDurationMs(j.durationMs, i18n.language)
+              : "";
           function control(
-            action: "up" | "down" | "cancel" | "retry",
+            action: "up" | "down" | "cancel" | "retry" | "remove",
             icon: React.ReactNode,
             blocked = false,
             localOnly = false,
+            labelKey?: string,
           ) {
+            const label = t(labelKey ?? action);
             return (
               <button
-                aria-label={t(action)}
-                title={t(action)}
+                type="button"
+                aria-label={label}
+                title={label}
                 disabled={(localOnly ? safeLocalDisabled : disabled) || blocked}
                 onClick={() => {
                   if (
@@ -237,13 +325,16 @@ export function Queue({
               key={j.id}
               data-job={j.id}
               data-status={j.status}
+              data-trashed={j.trashed ? "true" : undefined}
               aria-current={job?.id === j.id}
             >
               <button
+                type="button"
                 className="entry"
                 disabled={!viewable}
-                title={j.prompt}
+                title={j.trashed ? t("imageDeleted") : j.prompt}
                 onClick={() => {
+                  if (!viewable) return;
                   select(j.id === active?.id ? "" : j.id);
                   show();
                 }}
@@ -254,11 +345,18 @@ export function Queue({
                   {j.model} · Seed {j.seed}
                 </small>
                 <span>
-                  {t(
-                    running && j.stage
-                      ? "phase_" + j.stage
-                      : "state_" + j.status,
-                  )}
+                  {j.status === "done" && (j.trashed || j.hasImage === false)
+                    ? t("imageDeleted")
+                    : t(
+                        running && j.stage
+                          ? "phase_" + j.stage
+                          : "state_" + j.status,
+                      )}
+                  {j.status === "done" &&
+                    !j.trashed &&
+                    j.hasImage !== false &&
+                    doneDur &&
+                    ` · ${doneDur}`}
                   {running &&
                     j.step != null &&
                     j.totalSteps != null &&
@@ -280,7 +378,9 @@ export function Queue({
                       }
                       style={
                         j.progress >= 0
-                          ? { width: `${Math.min(100, Math.max(4, j.progress))}%` }
+                          ? {
+                              width: `${Math.min(100, Math.max(4, j.progress))}%`,
+                            }
                           : undefined
                       }
                     />
@@ -297,9 +397,19 @@ export function Queue({
                 {queued || running
                   ? (queued || (cancel && !!j.can_cancel)) &&
                     control("cancel", <X />, false, queued)
-                  : j.mode === mode &&
-                    j.status !== "cancelling" &&
-                    control("retry", <RotateCcw />)}
+                  : terminal && (
+                      <>
+                        {j.mode === mode &&
+                          control("retry", <RotateCcw />)}
+                        {control(
+                          "remove",
+                          <Trash2 size={15} />,
+                          false,
+                          true,
+                          "removeFromHistory",
+                        )}
+                      </>
+                    )}
               </div>
             </li>
           );

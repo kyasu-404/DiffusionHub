@@ -1,10 +1,19 @@
 """Public form schema and validation shared by submission and execution."""
 
-import re
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .components import (
+    classify_lora_meta,
+    collect_peer_defaults,
+    evaluate_lora_option,
+    evaluate_slot_option,
+    infer_recipe_architecture,
+    inspect_component,
+    option_dict,
+    strip_dir_prefix,
+)
 from .sdcpp import EngineError
 
 RECIPES = {
@@ -102,62 +111,13 @@ def classify_lora(path: str) -> dict:
 
     Stylistic adapters are never classified as step accelerators.
     """
-    name = Path(path).name.lower()
-    compact = re.sub(r"[-_\s]+", "", name)
-    is_sdxl = "sdxl" in name
-    is_qwen_or_flux = any(k in name for k in ("qwen", "flux", "zimage"))
-    if "dmd2" in name and not is_qwen_or_flux:
-        steps = 8 if "8step" in compact else 4
-        return {
-            "path": path,
-            "family": "sdxl",
-            "role": "accelerator",
-            "kind": "dmd2",
-            "steps": steps,
-        }
-    if "lightning" in name and not is_qwen_or_flux:
-        steps = 4 if "4step" in compact else 8
-        return {
-            "path": path,
-            "family": "sdxl",
-            "role": "accelerator",
-            "kind": "lightning",
-            "steps": steps,
-        }
-    is_qwen_hint = not is_sdxl and (
-        "qwen" in name or "omni" in name or "turbo" in name or name.startswith("demo")
-    )
-    if is_qwen_hint and "4step" in compact:
-        return {
-            "path": path,
-            "family": "qwen",
-            "role": "accelerator",
-            "kind": "qwen_4step",
-            "steps": 4,
-        }
-    if is_qwen_hint and "8step" in compact:
-        return {
-            "path": path,
-            "family": "qwen",
-            "role": "accelerator",
-            "kind": "qwen_8step",
-            "steps": 8,
-        }
-    family = (
-        "sdxl"
-        if is_sdxl
-        else "qwen"
-        if ("qwen" in name or "omni" in name)
-        else "zimage"
-        if "zimage" in name
-        else "unknown"
-    )
+    meta = classify_lora_meta(path)
     return {
-        "path": path,
-        "family": family,
-        "role": "style",
-        "kind": None,
-        "steps": None,
+        "path": meta["path"],
+        "family": meta["family"],
+        "role": meta["role"],
+        "kind": meta["kind"],
+        "steps": meta["steps"],
     }
 
 
@@ -288,10 +248,44 @@ def _default_decoder_file(key, slot_id, choices):
     return choices[0]
 
 
+def _match_lora_file_entry(
+    lora_path: str, file_entries: list[dict] | None
+) -> dict | None:
+    if not file_entries:
+        return None
+    clean_lora = strip_dir_prefix(lora_path).lstrip("/")
+    lora_name = Path(clean_lora).name.lower()
+    for entry in file_entries:
+        if entry.get("category") != "loras":
+            continue
+        eid = strip_dir_prefix(str(entry.get("id") or ""))
+        rel = str(entry.get("relative_path") or "")
+        if eid == clean_lora or rel == clean_lora or rel.endswith("/" + clean_lora):
+            return entry
+    for entry in file_entries:
+        if entry.get("category") != "loras":
+            continue
+        ename = Path(str(entry.get("name") or entry.get("id") or "")).name.lower()
+        if ename == lora_name:
+            return entry
+    return None
+
+
 def template(
-    key, name, recipe, files, caps, features, preset=None, *, tiling_locked=False
+    key,
+    name,
+    recipe,
+    files,
+    caps,
+    features,
+    preset=None,
+    *,
+    tiling_locked=False,
+    file_entries=None,
+    all_recipes=None,
+    trusted_roots=None,
 ):
-    """Expose only relevant slot IDs and catalog choices, never server paths."""
+    """Expose compatible & inspectable slot choices and metadata, never server paths."""
     qwen = key == "qwen"
     dmd2_variant = key in ("wai_dmd2", "janku_dmd2")
     defaults = recipe.get("defaults", {})
@@ -307,35 +301,115 @@ def template(
             is True
         )
 
-    slots = []
-    slot_choices = {}
-    for slot in recipe["slots"]:
+    entry_map = (
+        {
+            entry["id"]: entry
+            for entry in file_entries
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+        }
+        if file_entries
+        else {}
+    )
+    infos = {
+        fid: inspect_component(
+            fid,
+            cat,
+            raw_entry=entry_map.get(fid),
+            trusted_roots=trusted_roots,
+        )
+        for fid, cat in files.items()
+    }
+    target = infer_recipe_architecture(recipe, profile_key=key, infos=infos)
+    target.peer_defaults = collect_peer_defaults(target, all_recipes, infos)
+
+    recipe_models = recipe.get("models") or {}
+    # Order slots so primary model & text encoder resolve before vision projector
+    slot_defs = list(recipe["slots"])
+    eval_order = sorted(
+        slot_defs,
+        key=lambda s: (
+            0
+            if s["id"] in ("diffusion_model", "model")
+            else 1
+            if s["id"] in ("llm", "clip_l", "clip_g", "t5xxl")
+            else 2
+        ),
+    )
+
+    slot_results: dict[str, dict] = {}
+    selected_llm_info = None
+    for slot in eval_order:
+        sid = slot["id"]
         categories = slot.get("categories") or [slot.get("category")]
         raw_choices = [
-            file
-            for file, category in files.items()
-            if category in categories
-            and (
-                not qwen
-                or slot["id"] != "diffusion_model"
-                or file.lower().endswith(".gguf")
-            )
+            file for file, category in files.items() if category in categories
         ]
-        choices = _filter_decoder_choices(key, slot["id"], raw_choices, files)
-        slot_choices[slot["id"]] = choices
-        slots.append(
-            {
-                "id": slot["id"],
-                "required": slot["required"]
-                or slot["id"] in {"model", "diffusion_model"}
-                or (
-                    slot["id"] not in any_slots
-                    and bool(recipe.get("models", {}).get(slot["id"]))
-                ),
-                "choices": choices,
-            }
+        r_default = (
+            recipe_models.get(sid) if isinstance(recipe_models.get(sid), str) else None
         )
-    loras = (
+        compat_scored = []
+        incompat_list = []
+        for fid in raw_choices:
+            info = infos[fid]
+            is_compat, score, reason = evaluate_slot_option(
+                target,
+                sid,
+                info,
+                recipe_default=r_default,
+                selected_llm=selected_llm_info if sid == "llm_vision" else None,
+            )
+            if is_compat:
+                compat_scored.append((score, info))
+            else:
+                incompat_list.append((reason or "incompatible", info))
+        compat_scored.sort(
+            key=lambda pair: (-pair[0], pair[1].name.lower(), pair[1].id)
+        )
+        incompat_list.sort(key=lambda pair: (pair[0], pair[1].name.lower(), pair[1].id))
+
+        recommended_id = compat_scored[0][1].id if compat_scored else None
+        if sid == "llm" and recommended_id:
+            selected_llm_info = infos[recommended_id]
+
+        options = [
+            option_dict(
+                info,
+                compatible=True,
+                recommended=(idx == 0),
+                reason=None,
+            )
+            for idx, (_sc, info) in enumerate(compat_scored)
+        ] + [
+            option_dict(
+                info,
+                compatible=False,
+                recommended=False,
+                reason=reason,
+            )
+            for reason, info in incompat_list
+        ]
+        compat_ids = [info.id for _sc, info in compat_scored]
+        all_ids = compat_ids + [info.id for _r, info in incompat_list]
+        slot_required = bool(
+            slot.get("required")
+            or sid in {"model", "diffusion_model"}
+            or (sid not in any_slots and bool(r_default))
+        )
+        slot_results[sid] = {
+            "id": sid,
+            "required": slot_required,
+            "choices": compat_ids,
+            "allChoices": all_ids,
+            "options": options,
+            "recommended": recommended_id,
+            "missingCompatible": bool(slot_required and not compat_ids),
+        }
+
+    # Preserve original recipe slot order in API payload
+    slots = [slot_results[s["id"]] for s in slot_defs]
+    slot_choices = {s["id"]: s["choices"] for s in slots}
+
+    raw_loras = (
         [
             item["path"]
             for item in caps.get("loras", [])
@@ -344,29 +418,106 @@ def template(
         if supported("lora", True)
         else []
     )
-    models = dict(preset.models) if preset else {}
-    if not models and recipe.get("models"):
-        preset_models = {
-            slot_id: file_id
-            for slot_id, file_id in recipe["models"].items()
-            if isinstance(file_id, str)
-            and file_id in files
-            and file_id in slot_choices.get(slot_id, ())
-        }
-        if len(preset_models) == len(
-            [v for v in recipe["models"].values() if isinstance(v, str) and v]
-        ):
-            models = preset_models
+    preferred_lora_kind = (
+        "qwen_4step"
+        if target.architecture == "qwen_image"
+        else "dmd2"
+        if dmd2_variant or key == "dmd2"
+        else None
+    )
+    lora_compat_scored = []
+    lora_incompat = []
+    for lpath in raw_loras:
+        matched_entry = _match_lora_file_entry(lpath, file_entries)
+        linfo = inspect_component(
+            lpath,
+            "loras",
+            raw_entry=matched_entry,
+            trusted_roots=trusted_roots,
+        )
+        is_compat, score, reason = evaluate_lora_option(
+            target, linfo, preferred_kind=preferred_lora_kind
+        )
+        if is_compat:
+            lora_compat_scored.append((score, linfo))
+        else:
+            lora_incompat.append((reason or "wrongLoraArch", linfo))
+    lora_compat_scored.sort(
+        key=lambda pair: (-pair[0], pair[1].name.lower(), pair[1].id)
+    )
+    lora_incompat.sort(key=lambda pair: (pair[0], pair[1].name.lower(), pair[1].id))
 
-    default_vae = _default_decoder_file(key, "vae", slot_choices.get("vae", []))
-    default_tae = _default_decoder_file(key, "tae", slot_choices.get("tae", []))
+    recommended_lora_id = None
+    if preferred_lora_kind:
+        for _sc, linfo in lora_compat_scored:
+            if linfo.accel_kind == preferred_lora_kind:
+                recommended_lora_id = linfo.id
+                break
+    elif target.architecture == "sdxl":
+        for _sc, linfo in lora_compat_scored:
+            if linfo.lora_role == "accelerator":
+                recommended_lora_id = linfo.id
+                break
+
+    lora_options = [
+        option_dict(
+            linfo,
+            compatible=True,
+            recommended=(linfo.id == recommended_lora_id),
+            reason=None,
+        )
+        for _sc, linfo in lora_compat_scored
+    ] + [
+        option_dict(
+            linfo,
+            compatible=False,
+            recommended=False,
+            reason=reason,
+        )
+        for reason, linfo in lora_incompat
+    ]
+    loras = [linfo.id for _sc, linfo in lora_compat_scored]
+    all_loras = loras + [linfo.id for _r, linfo in lora_incompat]
+
+    # Build recommended components automatically for zero-manual-setup generation
+    models: dict[str, str] = {}
+    if preset:
+        models = dict(preset.models)
+    else:
+        for slot_id, file_id in recipe_models.items():
+            if (
+                isinstance(file_id, str)
+                and file_id in files
+                and file_id in slot_choices.get(slot_id, ())
+            ):
+                models[slot_id] = file_id
+        for s in slots:
+            sid = s["id"]
+            if sid in models:
+                continue
+            if s["required"] and s["recommended"]:
+                models[sid] = s["recommended"]
+        # Automatically attach compatible vision projector (mmproj) when GGUF LLM needs it
+        if (
+            "llm_vision" in slot_results
+            and "llm_vision" not in models
+            and models.get("llm", "").lower().endswith(".gguf")
+            and slot_results["llm_vision"]["recommended"]
+        ):
+            models["llm_vision"] = slot_results["llm_vision"]["recommended"]
+
+    default_vae = slot_results["vae"]["recommended"] if "vae" in slot_results else None
+    default_tae = slot_results["tae"]["recommended"] if "tae" in slot_results else None
     if (
         "vae" in any_slots
         and "vae" not in models
         and "tae" not in models
-        and default_vae
+        and (default_vae or default_tae)
     ):
-        models["vae"] = default_vae
+        if default_vae:
+            models["vae"] = default_vae
+        elif default_tae:
+            models["tae"] = default_tae
 
     initial_loras = (
         [{"path": preset.lora, "multiplier": preset.multiplier}]
@@ -374,10 +525,28 @@ def template(
         else []
     )
     accels = accelerators_for_profile(key, loras)
-    if dmd2_variant and not initial_loras:
-        dmd2_match = accels.get("dmd2")
-        if dmd2_match:
-            initial_loras = [{"path": dmd2_match, "multiplier": 1.0}]
+    if not initial_loras:
+        if dmd2_variant and accels.get("dmd2"):
+            initial_loras = [{"path": accels["dmd2"], "multiplier": 1.0}]
+        elif qwen and accels.get("qwen_4step"):
+            initial_loras = [{"path": accels["qwen_4step"], "multiplier": 1.0}]
+
+    # Collect structured missing component warnings for clear UI feedback
+    missing_components: list[dict[str, str]] = []
+    for s in slots:
+        sid = s["id"]
+        needs_vision = sid == "llm_vision" and models.get("llm", "").lower().endswith(
+            ".gguf"
+        )
+        if (s["required"] or needs_vision) and not s["choices"]:
+            missing_components.append({"slot": sid, "reason": "noCompatibleComponent"})
+    for group in recipe.get("required_any", []):
+        if not any(slot_choices.get(sid) for sid in group):
+            missing_components.append(
+                {"slot": "/".join(group), "reason": "noCompatibleDecoder"}
+            )
+    if key in ACCELERATED and not initial_loras and not loras:
+        missing_components.append({"slot": "lora", "reason": "noCompatibleLora"})
 
     samplers = caps.get("samplers", [])
     schedulers = caps.get("schedulers", [])
@@ -413,7 +582,8 @@ def template(
     return {
         "id": key,
         "name": name,
-        "recipe": recipe.get("id") or RECIPES[key],
+        "architecture": target.architecture,
+        "recipe": recipe.get("id") or RECIPES.get(key, key),
         "slots": slots,
         "requiredAny": recipe.get("required_any", []),
         "decoder": {
@@ -423,7 +593,15 @@ def template(
             "tae": default_tae,
         },
         "loras": loras,
+        "allLoras": all_loras,
+        "loraOptions": lora_options,
         "accelerators": accels,
+        "missingComponents": missing_components,
+        "recommended": {
+            "components": dict(models),
+            "loras": list(initial_loras),
+            "decoderMode": "auto",
+        },
         "needsLora": key in ACCELERATED,
         "negative": supported("negative_prompt", True),
         "tiling": tiling_supported,
@@ -498,9 +676,12 @@ def demo_templates(profiles):
     return items
 
 
-def validate(item, settings, models, loras):
+def validate(item, settings, models, loras, *, allow_incompatible=False):
+    valid_loras = (
+        item.get("allLoras", item["loras"]) if allow_incompatible else item["loras"]
+    )
     if (item["needsLora"] and not loras) or any(
-        entry.path not in item["loras"] for entry in loras
+        entry.path not in valid_loras for entry in loras
     ):
         raise EngineError("missingLora")
     if len({entry.path for entry in loras}) != len(loras):
@@ -512,7 +693,12 @@ def validate(item, settings, models, loras):
         required = slot["required"] or (
             key == "llm_vision" and models.get("llm", "").lower().endswith(".gguf")
         )
-        if (required or key in models) and models.get(key) not in slot["choices"]:
+        allowed = (
+            slot.get("allChoices", slot["choices"])
+            if allow_incompatible
+            else slot["choices"]
+        )
+        if (required or key in models) and models.get(key) not in allowed:
             raise EngineError("selection")
     if any(not set(models).intersection(group) for group in item["requiredAny"]):
         raise EngineError("selection")

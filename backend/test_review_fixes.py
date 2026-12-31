@@ -100,6 +100,11 @@ def _run_install(
 # --- P1-01 & P1-02: install.sh backup integrity & multi-version rollback ---
 
 
+BASE_MIGRATION_VER = max(
+    int(p.stem) for p in (ROOT / "backend" / "migrations").glob("*.sql")
+)
+
+
 def test_p1_01_backup_failure_aborts_before_migration(tmp_path):
     prefix = tmp_path / "opt"
     data = tmp_path / "data"
@@ -117,11 +122,12 @@ def test_p1_01_backup_failure_aborts_before_migration(tmp_path):
         con.execute("INSERT INTO marker VALUES ('from-v1')")
         con.commit()
 
-    # v2 introduces migration 008 that would mutate DB if executed
+    # v2 introduces next migration that would mutate DB if executed
+    next_mig = f"{BASE_MIGRATION_VER + 1:03d}.sql"
     src_v2 = _make_fake_source(
         tmp_path,
         "v2",
-        extra_migration=("008.sql", "INSERT INTO marker VALUES ('migrated-v2');"),
+        extra_migration=(next_mig, "INSERT INTO marker VALUES ('migrated-v2');"),
     )
 
     # Inject backup write failure by locking backups/ read-only
@@ -138,7 +144,7 @@ def test_p1_01_backup_failure_aborts_before_migration(tmp_path):
         rows = [r[0] for r in con.execute("SELECT v FROM marker").fetchall()]
         ver = con.execute("PRAGMA user_version").fetchone()[0]
     assert rows == ["from-v1"]
-    assert ver == 7
+    assert ver == BASE_MIGRATION_VER
 
 
 def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
@@ -148,12 +154,15 @@ def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
     models = tmp_path / "models"
     models.mkdir()
 
+    m_v2 = f"{BASE_MIGRATION_VER + 1:03d}.sql"
+    m_v3 = f"{BASE_MIGRATION_VER + 2:03d}.sql"
+
     src_v1 = _make_fake_source(tmp_path, "v1")
     src_v2 = _make_fake_source(
         tmp_path,
         "v2",
         extra_migration=(
-            "008.sql",
+            m_v2,
             "CREATE TABLE rel_marks(rel TEXT); INSERT INTO rel_marks VALUES ('v2');",
         ),
     )
@@ -161,11 +170,11 @@ def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
         tmp_path,
         "v3",
         extra_migration=(
-            "008.sql",
+            m_v2,
             "CREATE TABLE rel_marks(rel TEXT); INSERT INTO rel_marks VALUES ('v2');",
         ),
     )
-    (src_v3 / "backend" / "migrations" / "009.sql").write_text(
+    (src_v3 / "backend" / "migrations" / m_v3).write_text(
         "INSERT INTO rel_marks VALUES ('v3');", encoding="utf-8"
     )
 
@@ -199,14 +208,14 @@ def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
     post_out = data / "outputs" / "post_upgrade.png"
     post_out.write_bytes(_png_bytes())
 
-    # 1. Direct rollback v3 -> v1 MUST restore v1's DB (schema 7, only col-v1), NOT v2's DB!
+    # 1. Direct rollback v3 -> v1 MUST restore v1's DB (base schema, only col-v1), NOT v2's DB!
     rb1 = _run_install(src_v3, prefix, data, etc, models, "--rollback", "v1")
     assert rb1.returncode == 0, rb1.stderr
     assert "WARNING:" in rb1.stderr
     assert post_out.is_file()
     assert (prefix / "current").read_text().strip() == "v1"
     with sqlite3.connect(db_path) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert con.execute("PRAGMA user_version").fetchone()[0] == BASE_MIGRATION_VER
         cols = [r[0] for r in con.execute("SELECT name FROM collections").fetchall()]
         assert cols == ["col-v1"]
     # Safety backup captured v3 state before rollback
@@ -234,7 +243,9 @@ def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
     assert rb_to_v2.returncode == 0, rb_to_v2.stderr
     assert (prefix / "current").read_text().strip() == "v2"
     with sqlite3.connect(db_path) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert (
+            con.execute("PRAGMA user_version").fetchone()[0] == BASE_MIGRATION_VER + 1
+        )
         cols = [r[0] for r in con.execute("SELECT name FROM collections").fetchall()]
         assert "col-v2-again" in cols
 
@@ -242,7 +253,7 @@ def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
     assert rb_to_v1.returncode == 0, rb_to_v1.stderr
     assert (prefix / "current").read_text().strip() == "v1"
     with sqlite3.connect(db_path) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert con.execute("PRAGMA user_version").fetchone()[0] == BASE_MIGRATION_VER
         cols = [r[0] for r in con.execute("SELECT name FROM collections").fetchall()]
         assert cols == ["col-v1"]
 
@@ -257,13 +268,15 @@ def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
     assert rb_bad.returncode != 0
     assert (prefix / "current").read_text().strip() == "v2"
     with sqlite3.connect(db_path) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert (
+            con.execute("PRAGMA user_version").fetchone()[0] == BASE_MIGRATION_VER + 1
+        )
 
     # 4. Failing migration during upgrade restores DB and keeps current on v2
     src_broken = _make_fake_source(
         tmp_path,
         "broken",
-        extra_migration=("009.sql", "INVALID SQL SYNTAX HERE;"),
+        extra_migration=(m_v3, "INVALID SQL SYNTAX HERE;"),
     )
     r_fail = _run_install(
         src_broken, prefix, data, etc, models, "--version", "v-broken"
@@ -272,7 +285,9 @@ def test_p1_02_multi_version_rollback_sequential_and_faults(tmp_path):
     assert (prefix / "current").read_text().strip() == "v2"
     with sqlite3.connect(db_path) as con:
         assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 8
+        assert (
+            con.execute("PRAGMA user_version").fetchone()[0] == BASE_MIGRATION_VER + 1
+        )
 
 
 # --- P2-01: Exclusive execution lease between Worker and Benchmark ---

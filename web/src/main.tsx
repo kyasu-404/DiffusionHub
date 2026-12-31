@@ -14,17 +14,32 @@ import {
   X,
   Sparkles,
   LoaderCircle,
+  Gauge,
+  Images,
+  SlidersHorizontal,
+  ListOrdered,
+  Pause,
 } from "lucide-react";
 import { Gallery } from "./Gallery";
 import { Performance } from "./Performance";
-import { Gauge, Images, SlidersHorizontal } from "lucide-react";
+import { ServerStatus } from "./ServerStatus";
 import { Generation, type Template } from "./Generation";
 import { Queue, useQueue } from "./Queue";
 import { Art } from "./Art";
-import { formatBuildLabel, formatSeconds, normalizeProfileId } from "./format";
+import {
+  formatBuildLabel,
+  formatCompactDurationMs,
+  formatSeconds,
+  formatStepsCount,
+  normalizeProfileId,
+} from "./format";
 import "./i18n";
 import "@fontsource-variable/manrope";
 import "./style.css";
+
+import { Gate, Account } from "./Owner";
+import { Monitor } from "./Monitor";
+import "./owner.css";
 
 type Config = {
   mode: string;
@@ -36,9 +51,15 @@ type Config = {
   problem: string | null;
 };
 
-import { Gate, Account } from "./Owner";
-import { Monitor } from "./Monitor";
-import "./owner.css";
+type PageId = "generate" | "gallery" | "performance" | "server";
+
+function parseHash(): PageId {
+  if (location.hash === "#gallery") return "gallery";
+  if (location.hash === "#performance") return "performance";
+  if (location.hash === "#server") return "server";
+  return "generate";
+}
+
 function App({ configured }: { configured: boolean }) {
   const { t, i18n } = useTranslation();
   const [dark, setDark] = useState(
@@ -53,30 +74,20 @@ function App({ configured }: { configured: boolean }) {
   const { job } = queue;
   const [galleryJob, setGalleryJob] = useState<string>();
   const [panel, setPanel] = useState("");
-  const [page, setPage] = useState<"generate" | "gallery" | "performance">(
-    () =>
-      location.hash === "#gallery"
-        ? "gallery"
-        : location.hash === "#performance"
-          ? "performance"
-          : "generate",
-  );
+  const [page, setPage] = useState<PageId>(parseHash);
   const gallery = page === "gallery";
   const performance = page === "performance";
+  const serverPage = page === "server";
+
   useEffect(() => {
     function navigate() {
-      setPage(
-        location.hash === "#gallery"
-          ? "gallery"
-          : location.hash === "#performance"
-            ? "performance"
-            : "generate",
-      );
+      setPage(parseHash());
       window.scrollTo(0, 0);
     }
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
+
   const probing = useRef(false);
   const result = useRef<HTMLElement>(null);
   const viewer = useRef<HTMLDialogElement>(null);
@@ -94,6 +105,7 @@ function App({ configured }: { configured: boolean }) {
     visibleTemplates[0];
   const mode = config?.mode ?? "";
   const [tick, setTick] = useState(() => Date.now());
+
   async function connect() {
     if (probing.current) return;
     probing.current = true;
@@ -114,35 +126,45 @@ function App({ configured }: { configured: boolean }) {
       probing.current = false;
     }
   }
+
   useEffect(() => {
     void connect();
     const timer = setInterval(connect, 15000);
     return () => clearInterval(timer);
   }, []);
+
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? "dark" : "light";
     localStorage.setItem("theme", dark ? "dark" : "light");
   }, [dark]);
+
   function show() {
     if (window.matchMedia("(max-width: 850px)").matches) {
       result.current?.focus({ preventScroll: true });
       result.current?.scrollIntoView();
     }
   }
+
   const localDisabled =
     offline || !queue.state || queue.disconnected || queue.busy;
   const disabled = !config?.queueEnabled || localDisabled;
   const src = "/api/jobs/" + job?.id + "/image";
   const size = job?.size;
-  const done = job?.status === "done" && failed !== job.id;
+  const done =
+    job?.status === "done" &&
+    job.hasImage !== false &&
+    !job.trashed &&
+    failed !== job.id;
   const themeLabel = t(dark ? "light" : "dark");
   const active = job?.status === "running" || job?.status === "cancelling";
+
   useEffect(() => {
     if (!active) return;
     setTick(Date.now());
     const id = window.setInterval(() => setTick(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [active, job?.id]);
+
   const buildLabel = formatBuildLabel(config?.engineBuild);
   const engineOnline =
     !offline && !!config?.available && !queue.disconnected;
@@ -152,6 +174,7 @@ function App({ configured }: { configured: boolean }) {
     (!!config?.problem && !config.available) ||
     (!!config?.available && !config.cancel) ||
     (!!config && !["mock", "external", "managed"].includes(mode));
+
   const elapsedSec =
     active && job?.startedAt
       ? Math.max(0, Math.floor(tick / 1000 - job.startedAt))
@@ -164,8 +187,61 @@ function App({ configured }: { configured: boolean }) {
           job &&
           job.progress > 0 &&
           job.progress < 100
-        ? Math.max(0, Math.round((elapsedSec * (100 - job.progress)) / job.progress))
+        ? Math.max(
+            0,
+            Math.round((elapsedSec * (100 - job.progress)) / job.progress),
+          )
         : null;
+
+  const activeCount = queue.active ? 1 : 0;
+  const pendingTotal = activeCount + queue.waitingCount;
+  const queuePaused = !!queue.state?.paused;
+  const queueBadgeLabel = queue.active
+    ? queue.active.progress >= 0
+      ? `${pendingTotal} · ${queue.active.progress}%`
+      : `${pendingTotal}`
+    : `${pendingTotal}`;
+
+  const resultSummary = (() => {
+    if (!done || !job) return "";
+    const parts = [
+      (job.mode === "mock" ? "DEMO · " : "") + job.model,
+      size ? `${size[0]}×${size[1]}` : null,
+      job.steps != null ? formatStepsCount(job.steps, i18n.language) : null,
+      job.durationMs != null
+        ? formatCompactDurationMs(job.durationMs, i18n.language)
+        : null,
+    ].filter(Boolean);
+    return parts.join(" · ");
+  })();
+
+  const navItems: { id: PageId; href: string; label: string; icon: React.ReactNode }[] = [
+    {
+      id: "generate",
+      href: "#generate",
+      label: t("generation"),
+      icon: <SlidersHorizontal />,
+    },
+    {
+      id: "gallery",
+      href: "#gallery",
+      label: t("gallery"),
+      icon: <Images />,
+    },
+    {
+      id: "performance",
+      href: "#performance",
+      label: t("performance"),
+      icon: <Gauge />,
+    },
+    {
+      id: "server",
+      href: "#server",
+      label: t("serverSection"),
+      icon: <Server />,
+    },
+  ];
+
   return (
     <>
       <header
@@ -181,7 +257,8 @@ function App({ configured }: { configured: boolean }) {
               </span>
               DiffusionHub
             </h1>
-            <div
+            <a
+              href="#server"
               className="engineStatus"
               title={
                 mode === "managed"
@@ -206,30 +283,56 @@ function App({ configured }: { configured: boolean }) {
                   {buildLabel}
                 </span>
               )}
-            </div>
+            </a>
           </div>
+          <nav className="primaryNav" aria-label={t("navigation")}>
+            {navItems.map((item) => (
+              <a
+                key={item.id}
+                className="link navLink"
+                href={item.href}
+                aria-label={item.label}
+                aria-current={page === item.id ? "page" : undefined}
+                onClick={queue.clearError}
+              >
+                {item.icon}
+                <span className="navText">{item.label}</span>
+              </a>
+            ))}
+          </nav>
           <div className="actions">
             <a
-              className="link navLink"
-              aria-label={t(gallery ? "generation" : "gallery")}
-              href={gallery ? "#generate" : "#gallery"}
+              href="#generate"
+              className={
+                queue.active
+                  ? "queueIndicator active"
+                  : queuePaused && pendingTotal > 0
+                    ? "queueIndicator paused"
+                    : "queueIndicator"
+              }
+              title={
+                queue.active
+                  ? t("queueIndicatorActive", {
+                      active: activeCount,
+                      queued: queue.waitingCount,
+                    })
+                  : queuePaused
+                    ? t("paused")
+                    : pendingTotal > 0
+                      ? t("queueIndicatorWaiting", { count: pendingTotal })
+                      : t("emptyQueue")
+              }
+              aria-label={t("queue") + ": " + pendingTotal}
               onClick={queue.clearError}
             >
-              {gallery ? <SlidersHorizontal /> : <Images />}
-              <span className="navText">
-                {t(gallery ? "generation" : "gallery")}
-              </span>
-            </a>
-            <a
-              className="link navLink"
-              aria-label={t(performance ? "generation" : "performance")}
-              href={performance ? "#generate" : "#performance"}
-              onClick={queue.clearError}
-            >
-              {performance ? <SlidersHorizontal /> : <Gauge />}
-              <span className="navText">
-                {t(performance ? "generation" : "performance")}
-              </span>
+              {queue.active ? (
+                <LoaderCircle size={15} className="animate-spin" />
+              ) : queuePaused ? (
+                <Pause size={15} />
+              ) : (
+                <ListOrdered size={15} />
+              )}
+              <span>{queueBadgeLabel}</span>
             </a>
             <Monitor
               job={gallery ? galleryJob : job?.id}
@@ -246,6 +349,7 @@ function App({ configured }: { configured: boolean }) {
               {["ru", "en"].map((l) => (
                 <button
                   key={l}
+                  type="button"
                   lang={l}
                   aria-pressed={i18n.language === l}
                   onClick={() => i18n.changeLanguage(l)}
@@ -255,6 +359,7 @@ function App({ configured }: { configured: boolean }) {
               ))}
             </div>
             <button
+              type="button"
               className="icon"
               aria-label={themeLabel}
               title={themeLabel}
@@ -295,7 +400,7 @@ function App({ configured }: { configured: boolean }) {
                 <>
                   {" "}
                   {t("failed")}{" "}
-                  <button className="link" onClick={connect}>
+                  <button type="button" className="link" onClick={connect}>
                     {t("retry")}
                   </button>
                 </>
@@ -308,11 +413,14 @@ function App({ configured }: { configured: boolean }) {
             {t("reconnecting")}
           </div>
         )}
-        {performance ? (
+        {serverPage ? (
+          <ServerStatus />
+        ) : performance ? (
           <Performance />
         ) : gallery ? (
           <Gallery
             onSelect={setGalleryJob}
+            refreshSignal={queue.galleryTick}
             key={mode}
             mode={mode}
             profiles={config?.templates ?? []}
@@ -372,7 +480,7 @@ function App({ configured }: { configured: boolean }) {
             ) : (
               <div className="card fallback">
                 {config ? (
-                  <button className="link" onClick={connect}>
+                  <button type="button" className="link" onClick={connect}>
                     {t("recheck")}
                   </button>
                 ) : (
@@ -396,6 +504,7 @@ function App({ configured }: { configured: boolean }) {
                     {job && <small>{size?.join(" × ")} · PNG</small>}
                     {done && (
                       <button
+                        type="button"
                         className="icon"
                         title={t("zoom")}
                         aria-label={t("zoom")}
@@ -429,7 +538,9 @@ function App({ configured }: { configured: boolean }) {
                         role="progressbar"
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuenow={job.progress >= 0 ? job.progress : undefined}
+                        aria-valuenow={
+                          job.progress >= 0 ? job.progress : undefined
+                        }
                       >
                         <div
                           className={
@@ -439,7 +550,9 @@ function App({ configured }: { configured: boolean }) {
                           }
                           style={
                             job.progress >= 0
-                              ? { width: `${Math.min(100, Math.max(3, job.progress))}%` }
+                              ? {
+                                  width: `${Math.min(100, Math.max(3, job.progress))}%`,
+                                }
                               : undefined
                           }
                         />
@@ -492,9 +605,10 @@ function App({ configured }: { configured: boolean }) {
                 </div>
                 {done && job && (
                   <div className="heading resultbar">
-                    <span>
-                      {job.mode === "mock" ? "DEMO · " : ""}Seed {job.seed}
-                    </span>
+                    <div className="resultSummary">
+                      <span className="resultMetaLine">{resultSummary}</span>
+                      <small className="resultSeed">Seed {job.seed}</small>
+                    </div>
                     <a
                       href={src}
                       download={
@@ -532,6 +646,7 @@ function App({ configured }: { configured: boolean }) {
         }}
       >
         <button
+          type="button"
           className="icon"
           aria-label={t("close")}
           onClick={() => viewer.current?.close()}

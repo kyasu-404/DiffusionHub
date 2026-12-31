@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import {
   SlidersHorizontal,
@@ -15,10 +15,12 @@ import {
   Settings2,
   Lightbulb,
   CircleHelp,
+  AlertTriangle,
+  Wand2,
 } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { Art } from "./Art";
-import { formatComponentName, formatLoraName } from "./format";
+import { formatBytes, formatComponentName, formatLoraName } from "./format";
 
 type Settings = {
   width: number;
@@ -44,18 +46,55 @@ type Draft = Parameters & {
   count: number;
   seed: number | null;
   decoderMode?: DecoderChoice;
+  showAllComponents?: boolean;
 };
 export type Submission = Parameters & {
   prompt: string;
   count: number;
   seed: number | null;
   profile: string;
+  allow_incompatible?: boolean;
+};
+export type ComponentOption = {
+  id: string;
+  name: string;
+  quantization: string | null;
+  sizeBytes: number | null;
+  architecture: string;
+  role: string;
+  compatible: boolean;
+  recommended: boolean;
+  reason: string | null;
+};
+export type LoraOption = {
+  id: string;
+  path: string;
+  name: string;
+  quantization: string | null;
+  sizeBytes: number | null;
+  architecture: string;
+  role: string;
+  loraRole?: string | null;
+  accelKind?: string | null;
+  accelSteps?: number | null;
+  compatible: boolean;
+  recommended: boolean;
+  reason: string | null;
 };
 export type Template = {
   id: string;
   name: string;
+  architecture?: string;
   recipe: string;
-  slots: { id: string; required: boolean; choices: string[] }[];
+  slots: {
+    id: string;
+    required: boolean;
+    choices: string[];
+    allChoices?: string[];
+    options?: ComponentOption[];
+    recommended?: string | null;
+    missingCompatible?: boolean;
+  }[];
   requiredAny: string[][];
   decoder?: {
     default: DecoderChoice;
@@ -72,7 +111,15 @@ export type Template = {
   clip: boolean;
   needsLora: boolean;
   loras: string[];
+  allLoras?: string[];
+  loraOptions?: LoraOption[];
   accelerators?: Record<string, string | null>;
+  missingComponents?: { slot: string; reason: string }[];
+  recommended?: {
+    components: Record<string, string>;
+    loras: Adapter[];
+    decoderMode?: DecoderChoice;
+  };
   multiple: number;
   minWidth: number;
   maxWidth: number;
@@ -81,9 +128,71 @@ export type Template = {
   pixels: number;
   initial: Parameters;
 };
+
+type AspectPreset = {
+  id: "1:1" | "2:3" | "3:2" | "16:9";
+  width: number;
+  height: number;
+};
+
+function alignDown(value: number, step: number): number {
+  return Math.floor(value / step) * step;
+}
+
+function alignNearest(value: number, step: number): number {
+  return Math.round(value / step) * step;
+}
+
+function clampAspect(
+  wRaw: number,
+  hRaw: number,
+  p: Template,
+): { width: number; height: number } {
+  const step = Math.max(1, p.multiple || 8);
+  let w = Math.min(p.maxWidth, Math.max(p.minWidth, alignNearest(wRaw, step)));
+  let h = Math.min(p.maxHeight, Math.max(p.minHeight, alignNearest(hRaw, step)));
+  while (w * h > p.pixels && (w > p.minWidth || h > p.minHeight)) {
+    const scale = Math.sqrt(p.pixels / (w * h));
+    w = Math.max(p.minWidth, alignDown(w * scale, step));
+    h = Math.max(p.minHeight, alignDown(h * scale, step));
+    if (w * h > p.pixels) {
+      if (w >= h && w - step >= p.minWidth) w -= step;
+      else if (h - step >= p.minHeight) h -= step;
+      else break;
+    }
+  }
+  return { width: w, height: h };
+}
+
+export function aspectPresetsForTemplate(p: Template): AspectPreset[] {
+  const step = Math.max(1, p.multiple || 8);
+  const compactBase =
+    p.id === "zimage" ||
+    p.architecture === "z_image" ||
+    p.pixels < 1024 * 1024 ||
+    p.maxWidth < 1024 ||
+    p.maxHeight < 1024;
+  if (compactBase) {
+    return [
+      { id: "1:1", ...clampAspect(768, 768, p) },
+      { id: "2:3", ...clampAspect(640, 960, p) },
+      { id: "3:2", ...clampAspect(960, 640, p) },
+      { id: "16:9", ...clampAspect(1024, 576, p) },
+    ];
+  }
+  const portraitH = step >= 64 ? 1216 : 1248;
+  return [
+    { id: "1:1", ...clampAspect(1024, 1024, p) },
+    { id: "2:3", ...clampAspect(832, portraitH, p) },
+    { id: "3:2", ...clampAspect(portraitH, 832, p) },
+    { id: "16:9", ...clampAspect(1344, 768, p) },
+  ];
+}
+
 function drawSeed() {
   return crypto.getRandomValues(new Uint32Array(1))[0];
 }
+
 function Hint({ text }: { text: string }) {
   return (
     <span className="hint" tabIndex={0} role="note" aria-label={text}>
@@ -92,6 +201,7 @@ function Hint({ text }: { text: string }) {
     </span>
   );
 }
+
 function choices(
   items: string[],
   current: string,
@@ -114,16 +224,101 @@ function choices(
     </>
   );
 }
-function readDraft(key: string, initial: Draft) {
+
+function buildFallbackSlotOptions(
+  slot: Template["slots"][number],
+): ComponentOption[] {
+  if (slot.options && slot.options.length > 0) return slot.options;
+  const compatSet = new Set(slot.choices);
+  const all = slot.allChoices ?? slot.choices;
+  return all.map((id, idx) => ({
+    id,
+    name: formatComponentName(id),
+    quantization: null,
+    sizeBytes: null,
+    architecture: "unknown",
+    role: slot.id,
+    compatible: compatSet.has(id),
+    recommended:
+      slot.recommended != null ? id === slot.recommended : idx === 0 && compatSet.has(id),
+    reason: compatSet.has(id) ? null : "wrongArchitecture",
+  }));
+}
+
+function buildFallbackLoraOptions(p: Template): LoraOption[] {
+  if (p.loraOptions && p.loraOptions.length > 0) return p.loraOptions;
+  const compatSet = new Set(p.loras);
+  const all = p.allLoras ?? p.loras;
+  return all.map((path) => ({
+    id: path,
+    path,
+    name: formatLoraName(path),
+    quantization: null,
+    sizeBytes: null,
+    architecture: "unknown",
+    role: "lora",
+    compatible: compatSet.has(path),
+    recommended: false,
+    reason: compatSet.has(path) ? null : "wrongLoraArch",
+  }));
+}
+
+function reconcileDraft(saved: Draft | null, p: Template, initial: Draft): Draft {
+  if (!saved?.settings || !saved.components || !Array.isArray(saved.loras)) {
+    return initial;
+  }
+  const components = { ...saved.components };
+  const recComps = p.recommended?.components ?? p.initial.components;
+  // Auto-fill missing empty required slots from recommended without clobbering user choices
+  for (const slot of p.slots) {
+    const req =
+      slot.required ||
+      (slot.id === "llm_vision" &&
+        (components.llm || recComps.llm || "").toLowerCase().endsWith(".gguf"));
+    if (req && !components[slot.id] && recComps[slot.id]) {
+      components[slot.id] = recComps[slot.id];
+    }
+  }
+  for (const group of p.requiredAny) {
+    if (!group.some((k) => components[k])) {
+      for (const k of group) {
+        if (recComps[k]) {
+          components[k] = recComps[k];
+          break;
+        }
+      }
+    }
+  }
+  // If an old draft saved an incompatible file while showAllComponents wasn't explicitly set,
+  // detect it so the warning is clearly visible and user can inspect or reset.
+  const hasSavedIncompatible =
+    p.slots.some((slot) => {
+      const val = components[slot.id];
+      if (!val) return false;
+      const all = slot.allChoices ?? slot.choices;
+      return all.includes(val) && !slot.choices.includes(val);
+    }) ||
+    saved.loras.some((l) => {
+      const all = p.allLoras ?? p.loras;
+      return all.includes(l.path) && !p.loras.includes(l.path);
+    });
+  return {
+    ...saved,
+    components,
+    showAllComponents: saved.showAllComponents ?? hasSavedIncompatible,
+  };
+}
+
+function readDraft(key: string, p: Template, initial: Draft): Draft {
   try {
-    const saved = JSON.parse(localStorage.getItem(key) ?? "null");
-    if (saved?.settings && saved.components && Array.isArray(saved.loras))
-      return saved as Draft;
+    const saved = JSON.parse(localStorage.getItem(key) ?? "null") as Draft | null;
+    return reconcileDraft(saved, p, initial);
   } catch {
     /* Storage can be disabled. */
   }
   return initial;
 }
+
 export function Generation({
   profiles,
   profile: p,
@@ -145,7 +340,7 @@ export function Generation({
   refresh: () => void;
   error: string;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const key = "dh.draft.1." + mode + "." + p.id;
   const initial: Draft = {
     ...p.initial,
@@ -153,8 +348,9 @@ export function Generation({
     count: 1,
     seed: null,
     decoderMode: "auto",
+    showAllComponents: false,
   };
-  const [draft, setDraft] = useState<Draft>(() => readDraft(key, initial));
+  const [draft, setDraft] = useState<Draft>(() => readDraft(key, p, initial));
   const [storageFailed, setStorageFailed] = useState(false);
   const [modelOpen, setModelOpen] = useState(false);
   const modelPickerRef = useRef<HTMLDivElement>(null);
@@ -162,6 +358,7 @@ export function Generation({
     typeof CSS !== "undefined" &&
     typeof CSS.supports === "function" &&
     CSS.supports("appearance", "base-select");
+
   useEffect(() => {
     if (!modelOpen) return;
     function onDocClick(e: MouseEvent) {
@@ -175,11 +372,29 @@ export function Generation({
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [modelOpen]);
+
   const { settings: s, components, loras, seed } = draft;
+  const showAll = !!draft.showAllComponents;
+
+  const slotOptionsMap = useMemo(() => {
+    const map: Record<string, ComponentOption[]> = {};
+    for (const slot of p.slots) {
+      map[slot.id] = buildFallbackSlotOptions(slot);
+    }
+    return map;
+  }, [p.slots]);
+
+  const loraOptions = useMemo(() => buildFallbackLoraOptions(p), [p]);
+  const loraOptionByPath = useMemo(() => {
+    const map: Record<string, LoraOption> = {};
+    for (const opt of loraOptions) map[opt.path] = opt;
+    return map;
+  }, [loraOptions]);
+
   const vaeSlot = p.slots.find((slot) => slot.id === "vae");
   const taeSlot = p.slots.find((slot) => slot.id === "tae");
-  const defaultVae = p.decoder?.vae ?? vaeSlot?.choices[0] ?? null;
-  const defaultTae = p.decoder?.tae ?? taeSlot?.choices[0] ?? null;
+  const defaultVae = p.decoder?.vae ?? vaeSlot?.recommended ?? vaeSlot?.choices[0] ?? null;
+  const defaultTae = p.decoder?.tae ?? taeSlot?.recommended ?? taeSlot?.choices[0] ?? null;
   const showDecoder = !!(vaeSlot || taeSlot);
   const activeDecoder: DecoderChoice =
     draft.decoderMode ??
@@ -187,11 +402,18 @@ export function Generation({
   const isExperimental =
     p.id === "dmd2" || p.id === "wai_dmd2" || p.id === "janku_dmd2";
   const effectiveTiling = p.tilingLocked ? true : s.vae_tiling;
-  const fallbackAccel = (kind: "dmd2" | "lightning" | "qwen_4step" | "qwen_8step") => {
+
+  const fallbackAccel = (
+    kind: "dmd2" | "lightning" | "qwen_4step" | "qwen_8step",
+  ) => {
     for (const item of p.loras) {
       const low = item.toLowerCase();
       const compact = low.replace(/[-_\s]+/g, "");
-      if (kind === "dmd2" && low.includes("dmd2") && !/(qwen|flux|zimage)/.test(low))
+      if (
+        kind === "dmd2" &&
+        low.includes("dmd2") &&
+        !/(qwen|flux|zimage)/.test(low)
+      )
         return item;
       if (
         kind === "lightning" &&
@@ -236,6 +458,9 @@ export function Generation({
       ? "lightning"
       : "none";
   const usingTae = !!components.tae && !components.vae;
+
+  const aspectPresets = useMemo(() => aspectPresetsForTemplate(p), [p]);
+
   function presetUnavailable(kind: "quality" | "balanced" | "speed"): string | null {
     if (p.id === "zimage") return null;
     if (p.id === "qwen") {
@@ -255,6 +480,7 @@ export function Generation({
     }
     return null;
   }
+
   const activePreset: "quality" | "balanced" | "speed" | null = (() => {
     if (p.id === "zimage") {
       if (s.steps <= 5) return "speed";
@@ -277,6 +503,21 @@ export function Generation({
     if (!usingTae && !hasAccel && s.cfg >= 3 && s.steps >= 16) return "quality";
     return null;
   })();
+
+  function update(patch: Partial<Draft>) {
+    const next = { ...draft, ...patch };
+    setDraft(next);
+    try {
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch {
+      setStorageFailed(true);
+    }
+  }
+
+  function settings(patch: Partial<Settings>) {
+    update({ settings: { ...s, ...patch } });
+  }
+
   function applyAcceleration(kind: "none" | "dmd2" | "lightning") {
     const pickSampler = (pref: string[]) =>
       pref.find((x) => p.samplers.includes(x)) ?? s.sampler;
@@ -305,30 +546,33 @@ export function Generation({
     }
     update({ settings: nextSettings, loras: nextLoras });
   }
-  const modelDesc = (id: string) =>
-    t("modelDesc_" + id, {
-      defaultValue: id === "qwen" ? "GGUF" : "SDXL",
+
+  const modelDesc = (item: Template) => {
+    const fallbackArch =
+      item.architecture && item.architecture !== "unknown"
+        ? item.architecture.replace("_", "-").toUpperCase()
+        : item.id === "qwen"
+          ? "GGUF"
+          : "SDXL";
+    return t("modelDesc_" + item.id, {
+      defaultValue: fallbackArch,
     });
-  function update(patch: Partial<Draft>) {
-    const next = { ...draft, ...patch };
-    setDraft(next);
-    try {
-      localStorage.setItem(key, JSON.stringify(next));
-    } catch {
-      setStorageFailed(true);
-    }
-  }
-  function settings(patch: Partial<Settings>) {
-    update({ settings: { ...s, ...patch } });
-  }
+  };
+
   function selectDecoder(modeChoice: DecoderChoice) {
     const next = { ...components };
     let nextSettings = s;
     if (modeChoice === "tae" && defaultTae) {
-      next.tae = components.tae || defaultTae;
+      next.tae =
+        components.tae && (taeSlot?.choices.includes(components.tae) || showAll)
+          ? components.tae
+          : defaultTae;
       delete next.vae;
     } else if (modeChoice === "vae" && defaultVae) {
-      next.vae = components.vae || defaultVae;
+      next.vae =
+        components.vae && (vaeSlot?.choices.includes(components.vae) || showAll)
+          ? components.vae
+          : defaultVae;
       delete next.tae;
       if (p.tiling) nextSettings = { ...s, vae_tiling: true };
     } else {
@@ -343,6 +587,7 @@ export function Generation({
     }
     update({ components: next, settings: nextSettings, decoderMode: modeChoice });
   }
+
   function applyPreset(kind: "quality" | "balanced" | "speed") {
     if (presetUnavailable(kind)) return;
     const nextComp = { ...components };
@@ -422,6 +667,7 @@ export function Generation({
       decoderMode: useTae ? "tae" : "vae",
     });
   }
+
   function changeComponent(id: string, value: string) {
     const next = { ...components };
     if (value) next[id] = value;
@@ -435,34 +681,123 @@ export function Generation({
       delete next.vae;
       nextDecoder = "tae";
     }
+    // Auto-select compatible vision projector when switching to a GGUF text encoder
+    if (id === "llm" && value.toLowerCase().endsWith(".gguf")) {
+      const visSlot = p.slots.find((sl) => sl.id === "llm_vision");
+      if (visSlot && !next.llm_vision && visSlot.recommended) {
+        next.llm_vision = visSlot.recommended;
+      }
+    }
     update({ components: next, decoderMode: nextDecoder });
   }
+
   function editAdapter(i: number, patch: Partial<Adapter>) {
     update({ loras: loras.map((l, n) => (n === i ? { ...l, ...patch } : l)) });
   }
+
+  function restoreRecommended() {
+    const recComps = { ...(p.recommended?.components ?? p.initial.components) };
+    let recLoras = [...(p.recommended?.loras ?? p.initial.loras)];
+    // Respect active acceleration choice on SDXL if user explicitly picked DMD2 or Lightning
+    if (p.id !== "qwen" && p.id !== "zimage") {
+      if (activeAccel === "dmd2" && dmd2Lora) {
+        recLoras = [{ path: dmd2Lora, multiplier: 1 }];
+      } else if (activeAccel === "lightning" && lightningLora) {
+        recLoras = [{ path: lightningLora, multiplier: 1 }];
+      }
+    }
+    update({
+      components: recComps,
+      loras: recLoras,
+      decoderMode: "auto",
+      showAllComponents: false,
+    });
+  }
+
   const slotName = (id: string) => t("slot_" + id, { defaultValue: id });
   const required = (slot: Template["slots"][number]) =>
     slot.required ||
     (slot.id === "llm_vision" &&
       components.llm?.toLowerCase().endsWith(".gguf"));
+
+  const formatOptLabel = (opt: ComponentOption | LoraOption) => {
+    const sizeText = formatBytes(opt.sizeBytes, i18n.language);
+    const meta = [opt.name, opt.quantization, sizeText].filter(Boolean).join(" · ");
+    if (!opt.compatible) {
+      const reasonText = opt.reason
+        ? t("compatReason_" + opt.reason, { defaultValue: opt.reason })
+        : t("incompatibleComponent");
+      return `⚠ ${meta} — ${reasonText}`;
+    }
+    return opt.recommended ? `${meta} ★ ${t("recommendedTag")}` : meta;
+  };
+
+  // Detect incompatible manual overrides
+  const incompatibleSelections: { label: string; reason: string }[] = [];
+  for (const slot of p.slots) {
+    const val = components[slot.id];
+    if (!val) continue;
+    const opt = slotOptionsMap[slot.id]?.find((o) => o.id === val);
+    if (opt && !opt.compatible) {
+      incompatibleSelections.push({
+        label: `${slotName(slot.id)}: ${opt.name}`,
+        reason: opt.reason
+          ? t("compatReason_" + opt.reason, { defaultValue: opt.reason })
+          : t("incompatibleComponent"),
+      });
+    }
+  }
+  for (const l of loras) {
+    if (!l.path) continue;
+    const opt = loraOptionByPath[l.path];
+    if (opt && !opt.compatible) {
+      incompatibleSelections.push({
+        label: `LoRA: ${opt.name}`,
+        reason: opt.reason
+          ? t("compatReason_" + opt.reason, { defaultValue: opt.reason })
+          : t("incompatibleComponent"),
+      });
+    }
+  }
+
+  const recBase = p.recommended?.components ?? p.initial.components;
+  const componentsCustomized =
+    showAll ||
+    Object.keys({ ...recBase, ...components }).some(
+      (k) => (components[k] ?? "") !== (recBase[k] ?? ""),
+    );
+
   const missing = p.slots
-    .filter(
-      (slot) =>
+    .filter((slot) => {
+      const allowed = showAll ? (slot.allChoices ?? slot.choices) : slot.choices;
+      return (
         (required(slot) || components[slot.id]) &&
-        !slot.choices.includes(components[slot.id]),
-    )
-    .map((slot) => components[slot.id] || slotName(slot.id));
+        !allowed.includes(components[slot.id])
+      );
+    })
+    .map((slot) => {
+      const val = components[slot.id];
+      if (val) return formatComponentName(val);
+      return slotName(slot.id);
+    });
   for (const group of p.requiredAny)
     if (!group.some((k) => components[k]))
       missing.push(group.map(slotName).join(" / "));
-  const badLora = loras.find((l) => !p.loras.includes(l.path));
+
+  const allowedLoras = showAll ? (p.allLoras ?? p.loras) : p.loras;
+  const badLora = loras.find((l) => !allowedLoras.includes(l.path));
   const needLora = p.needsLora && !loras.length;
   const componentPanel = useRef<HTMLDetailsElement>(null);
-  const needsAttention = missing.length > 0 || !!badLora || needLora;
+  const needsAttention =
+    missing.length > 0 ||
+    !!badLora ||
+    needLora ||
+    incompatibleSelections.length > 0;
   useEffect(() => {
     if (needsAttention && componentPanel.current)
       componentPanel.current.open = true;
   }, [needsAttention]);
+
   const sizeOK =
     s.width >= p.minWidth &&
     s.width <= p.maxWidth &&
@@ -486,6 +821,7 @@ export function Generation({
     incompatible ? t("unsupported") : "",
   ].filter(Boolean);
   const blocked = disabled || !draft.prompt.trim() || !!problems.length;
+
   function numeric(
     id: "width" | "height" | "steps" | "cfg",
     min: number,
@@ -509,18 +845,25 @@ export function Generation({
       </div>
     );
   }
+
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
         if (!blocked) {
-          const { decoderMode: _unused, ...cleanDraft } = draft;
+          const {
+            decoderMode: _unusedDec,
+            showAllComponents: _unusedAll,
+            ...cleanDraft
+          } = draft;
+          const allowIncompat = showAll && incompatibleSelections.length > 0;
           submit({
             ...cleanDraft,
             settings: p.tilingLocked
               ? { ...cleanDraft.settings, vae_tiling: true }
               : cleanDraft.settings,
             profile: p.id,
+            ...(allowIncompat ? { allow_incompatible: true } : {}),
           });
         }
       }}
@@ -579,7 +922,7 @@ export function Generation({
                       {item.name}
                       <span className="sr-only">. </span>
                     </span>
-                    <span className="modelOptDesc">{modelDesc(item.id)}</span>
+                    <span className="modelOptDesc">{modelDesc(item)}</span>
                   </span>
                 </option>
               ))}
@@ -613,7 +956,7 @@ export function Generation({
               </span>
               <span className="modelOptText">
                 <span className="modelOptTitle">{p.name}</span>
-                <span className="modelOptDesc">{modelDesc(p.id)}</span>
+                <span className="modelOptDesc">{modelDesc(p)}</span>
               </span>
               <ChevronDown className={modelOpen ? "rotated" : ""} />
             </button>
@@ -645,7 +988,7 @@ export function Generation({
                     </span>
                     <span className="modelOptText">
                       <span className="modelOptTitle">{item.name}</span>
-                      <span className="modelOptDesc">{modelDesc(item.id)}</span>
+                      <span className="modelOptDesc">{modelDesc(item)}</span>
                     </span>
                   </button>
                 ))}
@@ -697,46 +1040,50 @@ export function Generation({
           {p.id !== "qwen" &&
             p.id !== "zimage" &&
             (dmd2Lora || lightningLora) && (
-            <div className="accelRow">
-              <small>{t("accelProfile")}</small>
-              <div className="accelPills">
-                <button
-                  type="button"
-                  aria-pressed={activeAccel === "none"}
-                  className={activeAccel === "none" ? "accelPill active" : "accelPill"}
-                  onClick={() => applyAcceleration("none")}
-                >
-                  {t("accel_none")}
-                </button>
-                {dmd2Lora && (
+              <div className="accelRow">
+                <small>{t("accelProfile")}</small>
+                <div className="accelPills">
                   <button
                     type="button"
-                    aria-pressed={activeAccel === "dmd2"}
+                    aria-pressed={activeAccel === "none"}
                     className={
-                      activeAccel === "dmd2" ? "accelPill active" : "accelPill"
+                      activeAccel === "none" ? "accelPill active" : "accelPill"
                     }
-                    onClick={() => applyAcceleration("dmd2")}
+                    onClick={() => applyAcceleration("none")}
                   >
-                    {t("accel_dmd2")}
+                    {t("accel_none")}
                   </button>
-                )}
-                {lightningLora && (
-                  <button
-                    type="button"
-                    aria-pressed={activeAccel === "lightning"}
-                    className={
-                      activeAccel === "lightning"
-                        ? "accelPill active"
-                        : "accelPill"
-                    }
-                    onClick={() => applyAcceleration("lightning")}
-                  >
-                    {t("accel_lightning")}
-                  </button>
-                )}
+                  {dmd2Lora && (
+                    <button
+                      type="button"
+                      aria-pressed={activeAccel === "dmd2"}
+                      className={
+                        activeAccel === "dmd2"
+                          ? "accelPill active"
+                          : "accelPill"
+                      }
+                      onClick={() => applyAcceleration("dmd2")}
+                    >
+                      {t("accel_dmd2")}
+                    </button>
+                  )}
+                  {lightningLora && (
+                    <button
+                      type="button"
+                      aria-pressed={activeAccel === "lightning"}
+                      className={
+                        activeAccel === "lightning"
+                          ? "accelPill active"
+                          : "accelPill"
+                      }
+                      onClick={() => applyAcceleration("lightning")}
+                    >
+                      {t("accel_lightning")}
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )}
         </div>
       )}
       <div>
@@ -773,6 +1120,32 @@ export function Generation({
           />
         </div>
       )}
+      <div className="aspectRow" role="group" aria-label={t("aspectRatios")}>
+        <small>{t("aspectRatios")}</small>
+        <div className="aspectPills">
+          {aspectPresets.map((preset) => {
+            const matched =
+              s.width === preset.width && s.height === preset.height;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                className={matched ? "aspectBtn active" : "aspectBtn"}
+                aria-pressed={matched}
+                title={`${preset.id} · ${preset.width}×${preset.height}`}
+                onClick={() =>
+                  settings({ width: preset.width, height: preset.height })
+                }
+              >
+                <span>{preset.id}</span>
+                <small>
+                  {preset.width}×{preset.height}
+                </small>
+              </button>
+            );
+          })}
+        </div>
+      </div>
       <div className="dimensions">
         {numeric("width", p.minWidth, p.maxWidth, p.multiple)}
         <button
@@ -896,50 +1269,139 @@ export function Generation({
           <summary>
             <Layers />
             {t("components")}
-            <span>{loras.length ? loras.length + " LoRA" : ""}</span>
+            <span>
+              {incompatibleSelections.length > 0
+                ? t("componentStatusIncompatible")
+                : componentsCustomized
+                  ? t("componentStatusCustom")
+                  : t("componentStatusAuto")}
+              {loras.length ? ` · ${loras.length} LoRA` : ""}
+            </span>
             <ChevronDown />
           </summary>
           <div className="expanded">
-            {mode === "external" && (
-              <div className="heading">
-                <small>{p.recipe}</small>
-                <button type="button" className="link" onClick={refresh}>
-                  {t("recheck")}
+            <div className="componentToolbar">
+              <label className="showAllToggle">
+                <input
+                  id="show-all-components"
+                  type="checkbox"
+                  checked={showAll}
+                  onChange={(e) =>
+                    update({ showAllComponents: e.target.checked })
+                  }
+                />
+                {t("showAllComponents")}
+              </label>
+              <div className="componentActions">
+                <button
+                  type="button"
+                  className="link"
+                  onClick={restoreRecommended}
+                  title={t("restoreRecommendedHelp")}
+                >
+                  <Wand2 size={14} />
+                  {t("restoreRecommended")}
                 </button>
+                {mode === "external" && (
+                  <button type="button" className="link" onClick={refresh}>
+                    {t("recheck")}
+                  </button>
+                )}
+              </div>
+            </div>
+            {showAll && (
+              <div className="incompatBanner" role="note">
+                <AlertTriangle size={15} />
+                <span>{t("showAllComponentsWarning")}</span>
               </div>
             )}
-            {p.slots.map((slot) => (
-              <label key={slot.id}>
-                {slotName(slot.id)}
-                {required(slot) ? " *" : ""}
-                <select
-                  id={"slot-" + slot.id}
-                  value={components[slot.id] ?? ""}
-                  onChange={(e) => changeComponent(slot.id, e.target.value)}
-                >
-                  <option value="">
-                    {!slot.choices.length
-                      ? t("noneFound")
-                      : required(slot)
-                        ? t("choose")
-                        : t("auto")}
-                  </option>
-                  {choices(
-                    slot.choices,
-                    components[slot.id] ?? "",
-                    formatComponentName,
+            {incompatibleSelections.length > 0 && (
+              <div className="incompatBanner danger" role="alert">
+                <AlertTriangle size={15} />
+                <div>
+                  <strong>{t("incompatibleSelectionTitle")}</strong>
+                  {incompatibleSelections.map((item, idx) => (
+                    <small key={idx}>
+                      {item.label} — {item.reason}
+                    </small>
+                  ))}
+                </div>
+              </div>
+            )}
+            {p.slots.map((slot) => {
+              const allOpts = slotOptionsMap[slot.id] ?? [];
+              const compatOpts = allOpts.filter((o) => o.compatible);
+              const incompatOpts = allOpts.filter((o) => !o.compatible);
+              const current = components[slot.id] ?? "";
+              const visibleOpts = showAll ? allOpts : compatOpts;
+              const currentMissing =
+                !!current && !visibleOpts.some((o) => o.id === current);
+              const currentIncompat = allOpts.find(
+                (o) => o.id === current && !o.compatible,
+              );
+              const isReq = required(slot);
+              return (
+                <div key={slot.id} className="slotField">
+                  <label htmlFor={"slot-" + slot.id}>
+                    {slotName(slot.id)}
+                    {isReq ? " *" : ""}
+                  </label>
+                  <select
+                    id={"slot-" + slot.id}
+                    value={current}
+                    className={currentIncompat ? "selectIncompatible" : undefined}
+                    onChange={(e) => changeComponent(slot.id, e.target.value)}
+                  >
+                    <option value="">
+                      {!visibleOpts.length
+                        ? t("noCompatibleFound")
+                        : isReq
+                          ? t("choose")
+                          : t("auto")}
+                    </option>
+                    {currentMissing && (
+                      <option value={current} disabled title={current}>
+                        ⚠ {formatComponentName(current)}
+                      </option>
+                    )}
+                    {compatOpts.map((opt) => (
+                      <option key={opt.id} value={opt.id} title={opt.id}>
+                        {formatOptLabel(opt)}
+                      </option>
+                    ))}
+                    {showAll && incompatOpts.length > 0 && (
+                      <optgroup label={t("incompatibleGroup")}>
+                        {incompatOpts.map((opt) => (
+                          <option key={opt.id} value={opt.id} title={opt.id}>
+                            {formatOptLabel(opt)}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  {!compatOpts.length && (
+                    <small className={isReq ? "warning" : undefined}>
+                      {incompatOpts.length > 0
+                        ? t("noCompatibleSlotWithOthers", {
+                            count: incompatOpts.length,
+                          })
+                        : t("noCompatibleSlotEmpty")}
+                    </small>
                   )}
-                </select>
-              </label>
-            ))}
-            {(p.needsLora || p.loras.length > 0 || loras.length > 0) && (
+                </div>
+              );
+            })}
+            {(p.needsLora ||
+              p.loras.length > 0 ||
+              (showAll && loraOptions.length > 0) ||
+              loras.length > 0) && (
               <>
                 <div className="heading">
                   <span>
                     LoRA{p.needsLora ? " *" : ""}
                     <Hint text={t("loraHelp")} />
                   </span>
-                  {loras.length < Math.min(p.loras.length, 8) && (
+                  {loras.length < Math.min(allowedLoras.length, 8) && (
                     <button
                       type="button"
                       className="link"
@@ -957,49 +1419,98 @@ export function Generation({
                 {p.needsLora && (
                   <small>{t(p.id === "qwen" ? "fourSteps" : "dmdHint")}</small>
                 )}
-                {loras.map((l, i) => (
-                  <div className="adapter" key={i}>
-                    <select
-                      aria-label={"LoRA " + (i + 1)}
-                      value={l.path}
-                      onChange={(e) => editAdapter(i, { path: e.target.value })}
-                    >
-                      <option value="">{t("choose")}</option>
-                      {choices(
-                        p.loras.filter(
-                          (v) =>
-                            v === l.path ||
-                            !loras.some((item) => item.path === v),
-                        ),
-                        l.path,
-                        formatLoraName,
-                      )}
-                    </select>
-                    <input
-                      aria-label={t("weight") + " " + (i + 1)}
-                      type="number"
-                      required
-                      min="-4"
-                      max="4"
-                      step=".01"
-                      value={Number.isFinite(l.multiplier) ? l.multiplier : ""}
-                      onChange={(e) =>
-                        editAdapter(i, { multiplier: e.target.valueAsNumber })
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="icon"
-                      title={t("remove")}
-                      aria-label={t("remove") + " " + (i + 1)}
-                      onClick={() =>
-                        update({ loras: loras.filter((_, n) => n !== i) })
-                      }
-                    >
-                      <X />
-                    </button>
-                  </div>
-                ))}
+                {!p.loras.length && loraOptions.length > 0 && !showAll && (
+                  <small className={p.needsLora ? "warning" : undefined}>
+                    {t("noCompatibleLoraWithOthers", {
+                      count: loraOptions.length,
+                    })}
+                  </small>
+                )}
+                {loras.map((l, i) => {
+                  const taken = new Set(
+                    loras
+                      .filter((_, idx) => idx !== i)
+                      .map((item) => item.path),
+                  );
+                  const compatLoras = loraOptions.filter(
+                    (o) => o.compatible && !taken.has(o.path),
+                  );
+                  const incompatLoras = loraOptions.filter(
+                    (o) => !o.compatible && !taken.has(o.path),
+                  );
+                  const visibleLoras = showAll
+                    ? [...compatLoras, ...incompatLoras]
+                    : compatLoras;
+                  const missingCurrent =
+                    !!l.path && !visibleLoras.some((o) => o.path === l.path);
+                  const currentOpt = loraOptionByPath[l.path];
+                  return (
+                    <div className="adapter" key={i}>
+                      <select
+                        aria-label={"LoRA " + (i + 1)}
+                        value={l.path}
+                        className={
+                          currentOpt && !currentOpt.compatible
+                            ? "selectIncompatible"
+                            : undefined
+                        }
+                        onChange={(e) =>
+                          editAdapter(i, { path: e.target.value })
+                        }
+                      >
+                        <option value="">{t("choose")}</option>
+                        {missingCurrent && (
+                          <option value={l.path} disabled title={l.path}>
+                            ⚠ {formatLoraName(l.path)}
+                          </option>
+                        )}
+                        {compatLoras.map((opt) => (
+                          <option key={opt.path} value={opt.path} title={opt.path}>
+                            {formatOptLabel(opt)}
+                          </option>
+                        ))}
+                        {showAll && incompatLoras.length > 0 && (
+                          <optgroup label={t("incompatibleGroup")}>
+                            {incompatLoras.map((opt) => (
+                              <option
+                                key={opt.path}
+                                value={opt.path}
+                                title={opt.path}
+                              >
+                                {formatOptLabel(opt)}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                      <input
+                        aria-label={t("weight") + " " + (i + 1)}
+                        type="number"
+                        required
+                        min="-4"
+                        max="4"
+                        step=".01"
+                        value={
+                          Number.isFinite(l.multiplier) ? l.multiplier : ""
+                        }
+                        onChange={(e) =>
+                          editAdapter(i, { multiplier: e.target.valueAsNumber })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="icon"
+                        title={t("remove")}
+                        aria-label={t("remove") + " " + (i + 1)}
+                        onClick={() =>
+                          update({ loras: loras.filter((_, n) => n !== i) })
+                        }
+                      >
+                        <X />
+                      </button>
+                    </div>
+                  );
+                })}
               </>
             )}
           </div>

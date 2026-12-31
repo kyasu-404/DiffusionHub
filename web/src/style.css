@@ -134,7 +134,343 @@ header .wrap,
   gap: 8px;
 }
 header .wrap {
-  height: 64px;
+  min-height: 64px;
+  height: auto;
+  padding-block: 8px;
+  gap: 10px;
+}
+.primaryNav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+.primaryNav .navLink {
+  padding: 6px 11px;
+  border-radius: 8px;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+  position: relative;
+  border: 1px solid transparent;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.primaryNav .navLink:hover {
+  text-decoration: none;
+  color: var(--text);
+  background: color-mix(in srgb, var(--soft) 55%, transparent);
+}
+.primaryNav .navLink[aria-current="page"] {
+  background: var(--soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  font-weight: 800;
+}
+.primaryNav .navLink[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 10px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.queueIndicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--input);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 750;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  text-decoration: none;
+}
+.queueIndicator:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.queueIndicator.active {
+  background: var(--soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.queueIndicator.paused {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+}
+.aspectRow {
+  display: grid;
+  gap: 6px;
+}
+.aspectPills {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.aspectBtn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 4px;
+  border-radius: 9px;
+  border: 1px solid var(--stroke);
+  background: var(--input);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 750;
+  line-height: 1.2;
+  transition: border-color 0.14s, background 0.14s;
+}
+.aspectBtn small {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.aspectBtn:hover {
+  border-color: var(--accent);
+}
+.aspectBtn.active {
+  background: var(--soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.aspectBtn.active small {
+  color: var(--accent);
+}
+.componentToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: var(--input);
+  border: 1px solid var(--border);
+}
+.showAllToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.componentActions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.incompatBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--warn) 12%, var(--input));
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.incompatBanner.danger {
+  background: color-mix(in srgb, var(--warn) 18%, var(--input));
+  border-color: var(--warn);
+}
+.incompatBanner strong {
+  display: block;
+  margin-bottom: 2px;
+}
+.slotField {
+  display: grid;
+  gap: 2px;
+}
+.selectIncompatible {
+  border-color: var(--warn) !important;
+}
+.queueHeaderActions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.subtleAction {
+  color: var(--muted);
+  font-weight: 650;
+}
+.subtleAction:hover {
+  color: var(--warn);
+}
+.resultSummary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.resultMetaLine {
+  font-weight: 700;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.resultSeed {
+  font-size: 12px;
+  color: var(--muted);
+}
+[data-trashed="true"] .entry span {
+  color: var(--muted);
+}
+/* Server section */
+.serverPage {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+  padding-bottom: 28px;
+}
+.serverGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.serverModelsCard {
+  grid-column: 1 / -1;
+}
+.serverCard {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.serverCard h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+}
+.serverCard h3 svg {
+  color: var(--accent);
+}
+.serverMetaRow,
+.modelAvailMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.metaChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+.metaChip b {
+  color: var(--text);
+}
+.statusPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 750;
+}
+.statusPill.ok {
+  background: color-mix(in srgb, var(--green) 16%, transparent);
+  color: var(--green);
+}
+.statusPill.warn {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+.serverList {
+  display: grid;
+  gap: 8px;
+}
+.serverListItem {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--input);
+  border: 1px solid var(--border);
+}
+.serverListItem.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--soft) 45%, var(--input));
+}
+.serverItemTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.storageBlock {
+  display: grid;
+  gap: 8px;
+}
+.diskFreeValue {
+  color: var(--green);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.diskBar {
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.diskBarFill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8557f7, var(--green));
+}
+.diskBarFill.warn {
+  background: var(--warn);
+}
+.storageStats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.storageStats b {
+  color: var(--text);
+}
+.serverModelsGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
+  gap: 10px;
+}
+.modelAvailCard {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 11px;
+  background: var(--input);
+  border: 1px solid var(--border);
+}
+.modelAvailCard.missing {
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+}
+.modelAvailHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 h1,
 h2 {
@@ -1024,7 +1360,18 @@ dialog .icon {
     gap: 12px;
   }
 }
+@media (max-width: 1160px) {
+  .primaryNav .navText {
+    display: none;
+  }
+  .primaryNav .navLink {
+    padding: 7px 9px;
+  }
+}
 @media (max-width: 850px) {
+  .serverGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .wrap {
     width: min(94%, 620px);
   }
@@ -1037,8 +1384,43 @@ dialog .icon {
     gap: 12px;
   }
   header .wrap {
-    height: 58px;
+    min-height: 54px;
+    height: auto;
+    flex-wrap: wrap;
+    padding-block: 6px;
   }
+  .primaryNav {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+    overflow: hidden;
+  }
+  .primaryNav .navLink {
+    flex: 1;
+    min-width: 0;
+    justify-content: center;
+    padding: 6px 4px;
+    gap: 5px;
+  }
+  .primaryNav .navText {
+    display: inline;
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+@media (max-width: 560px) {
+  .primaryNav .navText {
+    display: none;
+  }
+  .primaryNav .navLink {
+    padding: 7px 4px;
+  }
+  .aspectPills {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 850px) {
   h1 {
     font-size: 18px;
     gap: 7px;

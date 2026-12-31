@@ -31,6 +31,7 @@ class Request(BaseModel):
     loras: tuple[Adapter, ...] = Field(default=(), max_length=8)
     seed: int | None = Field(default=None, ge=0, lt=2**32, strict=True)
     count: int = Field(default=1, ge=1, le=16, strict=True)
+    allow_incompatible: bool = False
 
     @model_validator(mode="after")
     def check_options(self):
@@ -61,6 +62,7 @@ class Snapshot(BaseModel):
     profile: str
     prompt: str
     seed: int
+    allow_incompatible: bool = False
 
 
 def snapshot(prompt: str, profile: str, seed: int) -> str:
@@ -84,9 +86,17 @@ def configured_snapshot(
     mode: str,
     target: str | None,
     recipe: str | None = None,
+    *,
+    model_name: str | None = None,
+    model_format: str | None = None,
 ):
     settings = request.settings
-    name, fmt, top, bottom = PROFILES[request.profile]
+    if request.profile in PROFILES:
+        name, fmt, top, bottom = PROFILES[request.profile]
+    else:
+        name = model_name or request.profile
+        fmt = model_format or (recipe or "Custom")
+        top, bottom = "5b6ba8", "e7c6a9"
     first = request.loras[0] if request.loras else None
     return Snapshot(
         mode=mode,
@@ -100,11 +110,12 @@ def configured_snapshot(
         lora=first.path if first else None,
         multiplier=first.multiplier if first else 1,
         palette=(top, bottom) if mode == "mock" else None,
-        recipe=recipe or RECIPES[request.profile],
+        recipe=recipe or RECIPES.get(request.profile, request.profile),
         target=target,
         components=tuple(request.components.items()),
         settings=settings,
         loras=request.loras,
+        allow_incompatible=request.allow_incompatible,
     ).model_dump_json()
 
 

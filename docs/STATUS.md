@@ -10,6 +10,7 @@
 | LAN HTTP | Доступ исключительно из домашней подсети `192.168.0.0/24` по HTTP без Nginx/HTTPS | Выполнен |
 | UI + Vega | Переключение сервера `hs` на `vega-current`, доработки UI/UX и исправление метрик бенчмарков | Выполнен |
 | Code review | Исправление всех 19 замечаний ревью (`P1-01..P1-02`, `P2-01..P2-15`, `P3-01..P3-02`), деплой `0.1.5-review-fixes` | Выполнен |
+| UX + Компоненты | Доработки UX (история, пропорции, SSE-галерея, миниатюры, навигация, компактный мониторинг, «Сервер», длительность) и автоподбор компонентов моделей, деплой `0.1.6-ux-components` | Выполнен |
 
 ## Проверено
 
@@ -109,11 +110,39 @@
   - `PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable uv run --locked python -m pytest -q tests/browser_acceptance.py tests/browser_review_fixes.py tests/browser_gallery.py tests/browser_external.py` — **4 passed** (включая `tests/browser_review_fixes.py` для P2-11, P2-14 и P3-02).
   - Развёрнут релиз `0.1.5-review-fixes` (`sudo bash deploy/install.sh --source /home/kyasu/dh-work --version 0.1.5-review-fixes`): `diffusionhub.service` `active`, `uvicorn` слушает `192.168.0.100:8000`, `vega-current/bin/sd-server` — `127.0.0.1:8370` с `--vae-tiling`, `SHA256SUMS` (`vega-current` и `vanilla`) `OK`, `GET / -> 200`, `GET /api/auth -> 200`, сохранён проверенный pre-migrate бэкап `0.1.4-zimage` (`db_snapshot` + `metadata.json`), владелец/пароль/модели не затронуты.
 
+### 8. Доработки UX и система выбора компонентов моделей (`0.1.6-ux-components`)
+- **Очистка истории и корзина галереи (`backend/migrations/008.sql`, `backend/store.py`, `backend/gallery.py`, `backend/main.py`, `web/src/Queue.tsx`, `web/src/Gallery.tsx`):**
+  - Миграция `008.sql` добавляет `jobs.duration_ms`, `jobs.archived` и триггер `removed` на `DELETE` для обновления `queue.revision`.
+  - В очереди добавлены действия `clear_history` («Очистить историю») и `remove` (удалить запись из истории): связанные с галереей задания архивируются (`archived=1`) с сохранением неискажённых снимков в галерее, несвязанные удаляются; активные/ожидающие задания не затрагиваются.
+  - Перенос изображения в корзину (`PATCH /api/gallery/{id}`) немедленно блокирует `GET /api/jobs/{id}/image` (`404`), помечает запись в очереди как удалённую и обновляет клиентов через SSE. В корзине добавлены безвозвратное удаление (`DELETE /api/gallery/{id}`) и «Очистить корзину» (`DELETE /api/gallery/trash`) с очисткой PNG, sidecar JSON, миниатюры WebP и записей БД.
+- **Пропорции, время генерации, SSE-галерея, миниатюры и технические сведения (`web/src/Generation.tsx`, `web/src/Gallery.tsx`, `web/src/main.tsx`, `web/src/format.ts`):**
+  - Быстрый выбор пропорций `1:1`, `2:3`, `3:2`, `16:9` с автоматическим вычислением допустимых разрешений с учётом `multiple`, `min/max` и `max_generation_pixels` модели.
+  - Автоматическое фоновое обновление галереи по SSE (`galleryTick` в `useQueue()` при завершении задания или изменении корзины).
+  - Переключатель размера миниатюр `S / M / L / XL` (сохраняется в `localStorage`) и сворачиваемый блок `<details>` «Технические сведения» в правой панели галереи.
+  - Под результатом генерации выводится компактная строка вида `Janku v5 · 1024×1024 · 4 шага · 49 с` (+ Seed), а в очереди рядом со статусом — `Готово · 49 с`.
+- **Навигация, индикатор очереди, компактный мониторинг и раздел «Сервер» (`web/src/main.tsx`, `web/src/Monitor.tsx`, `web/src/ServerStatus.tsx`, `backend/server_info.py`):**
+  - В шапке на всех страницах закреплены постоянные вкладки «Генерация», «Галерея», «Производительность», «Сервер» (`aria-current="page"`) и живой индикатор очереди (`.queueIndicator`).
+  - Мониторинг в шапке и раскрытой панели сфокусирован на 4 ключевых показателях (`GPU`, температура, доступная RAM, активность swap), а остальные 18 метрик вынесены в сворачиваемый раздел «Подробные метрики».
+  - Добавлен маршрут `GET /api/server` и вкладка `#server` с версиями и `SHA256SUMS` установленных движков, доступностью и размером моделей и свободным местом на диске.
+- **Автоматический подбор компонентов моделей (`backend/components.py`, `backend/profiles.py`, `backend/external.py`, `web/src/Generation.tsx`, `web/src/i18n.ts`):**
+  - Совместимость, квантизация, размер файла и роль определяются по рецептам движка (включая смежные user-рецепты), заголовкам локальных GGUF/safetensors (с кэшированием по `stat`) и структурированному разбору имён (для удалённого `external` и `mock`), с автообнаружением новых моделей/рецептов в будущем.
+  - Исключены ошибочная подстановка `mmproj` в слот текстового энкодера (`mmprojInTextSlot`) и смешивание архитектур (`Qwen3VL-8B` + `mmproj` для Qwen-Image 2.1, `Qwen3-4B` + FLUX AE для Z-Image, CLIP-L/G + 4-ch VAE/TAESDXL + SDXL LoRA для SDXL).
+  - По умолчанию в списках отображаются только совместимые компоненты с читаемыми названиями (без `@hash/` и служебных путей), типом квантизации, размером и отметкой `★ Рекомендуется`; переключатель «Показать все компоненты» открывает несовместимые с явными предупреждениями и флагом `allow_incompatible`. Ручной выбор сохраняется отдельно для каждой модели между сеансами, доступна кнопка «Восстановить рекомендуемые», локализация RU/EN.
+- **Проверено на `hs` (`~/dh-work`) и живом сервисе (`0.1.6-ux-components`):**
+  - `uvx ruff check backend tests engine` — **All checks passed!**
+  - `uvx ruff format --check backend tests engine` — **39 files already formatted**.
+  - `npm --prefix web run typecheck && npm --prefix web run build` — **0 ошибок**, сборка за `399 мс`.
+  - `uv run --locked pytest -q backend` — **80 passed in 46.17s** (включая новый `backend/test_components_and_ux.py`).
+  - `node --test tests/perf_chart.test.mjs` — **4 passed**.
+  - `PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable uv run --locked python -m pytest -q tests/browser_acceptance.py tests/browser_review_fixes.py tests/browser_gallery.py tests/browser_external.py tests/browser_ux_components.py` — **6 passed in 47.01s** (включая новый `tests/browser_ux_components.py` для всех 8 UX-пунктов, мобильной ширины 390 px, RU/EN и умного подбора компонентов).
+  - Развёрнут релиз `0.1.6-ux-components` (`sudo bash deploy/install.sh --source /home/kyasu/dh-work --version 0.1.6-ux-components`): `diffusionhub.service` `active`, `uvicorn` слушает `192.168.0.100:8000`, `vega-current/bin/sd-server` — `127.0.0.1:8370`, `SHA256SUMS` (`vega-current`, `vanilla`) `OK`, SQLite `user_version=8` + `integrity_check=ok`, `GET / -> 200`, `GET /api/auth -> 200`, 0 ошибок в `journalctl` и консоли Chrome; на реальных весах `hs` подтверждён корректный автоподбор для `qwen`, `wai`, `janku`, `zimage` и корректный ответ `/api/server`.
+
 ## Пропущено
 
 - Публикация релиза, `git commit` / `git push` и слияние веток — не выполнялись (ожидают отдельной команды владельца).
 - Повтор заведомо аварийного прогона 1024×1024 без `--vae-tiling` и симуляция перегрева на реальном железе — сознательно пропущены (проверено на фикстурах и fake-сенсоре).
 - Реальная компиляция `vega-current` внутри GitHub Actions — не запускалась (проверено локально через `package_archive` + `sha256sum -c` + `resolve_engine_binary` и проверку workflow-файлов; локальный `vega-current` уже собран и проверен на `hs`).
+- Повторный полный GPU-прогон генерации на реальных весах в рамках `0.1.6-ux-components` не требовался, так как бинарники `vega-current` и протокол `wire_models`/`native_settings` сохранены без регрессий; проверка реального каталога весов (`sd-server`) выполнена напрямую.
 
 ## Заблокировано / Ограничения
 
@@ -122,5 +151,5 @@
 
 ## Следующий шаг
 
-1. При желании закоммитить и отправить правки (`0.1.4-zimage` + `0.1.5-review-fixes`) в GitHub (по отдельной команде владельца) и запустить workflow `engine.yml` для облачной проверки компиляции `vega-current`.
-2. При необходимости отката релиза — выполнить `sudo bash deploy/install.sh --rollback 0.1.4-zimage`; для отката только движка на `vanilla` — заменить `DIFFUSIONHUB_ENGINE=vanilla` в `/etc/diffusionhub/config.env` и выполнить `sudo systemctl restart diffusionhub.service`.
+1. При желании закоммитить и отправить правки (`0.1.4-zimage` + `0.1.5-review-fixes` + `0.1.6-ux-components`) в GitHub по отдельной команде владельца.
+2. При необходимости отката релиза — выполнить `sudo bash deploy/install.sh --rollback 0.1.5-review-fixes`; для отката только движка на `vanilla` — заменить `DIFFUSIONHUB_ENGINE=vanilla` в `/etc/diffusionhub/config.env` и выполнить `sudo systemctl restart diffusionhub.service`.

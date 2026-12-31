@@ -162,6 +162,87 @@ def edit(request: Request, key: str, change: Edit):
                 "DELETE FROM memberships WHERE image_id=? AND collection_id=?",
                 (key, change.remove),
             )
+        if change.trash is not None:
+            db.execute("UPDATE queue SET revision=revision+1")
+    return Response(status_code=204)
+
+
+def _purge_items(store, db, keys: list[str]) -> list[str]:
+    if not keys:
+        return []
+    has_legacy = (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_jobs'"
+        ).fetchone()
+        is not None
+    )
+    purged: list[str] = []
+    for key in keys:
+        row = db.execute("SELECT id, job_id FROM gallery WHERE id=?", (key,)).fetchone()
+        if not row:
+            continue
+        job_id = row["job_id"]
+        db.execute("DELETE FROM memberships WHERE image_id=?", (key,))
+        db.execute("DELETE FROM gallery WHERE id=?", (key,))
+        if has_legacy:
+            db.execute("DELETE FROM legacy_jobs WHERE id=?", (key,))
+        if job_id:
+            jrow = db.execute(
+                "SELECT status FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if jrow and jrow["status"] not in ("queued", "running", "cancelling"):
+                db.execute("DELETE FROM job_peaks WHERE job_id=?", (job_id,))
+                db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+                if has_legacy:
+                    db.execute("DELETE FROM legacy_jobs WHERE id=?", (job_id,))
+        purged.append(key)
+    if purged:
+        db.execute("UPDATE queue SET revision=revision+1")
+    return purged
+
+
+def _unlink_media_files(store, keys: list[str]) -> None:
+    for key in keys:
+        if not ID.fullmatch(key):
+            continue
+        for path in (
+            store.image(key),
+            store.image(key).with_suffix(".json"),
+            store.thumbs / (key + ".webp"),
+        ):
+            try:
+                if not path.is_symlink():
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+@router.delete("/trash")
+def empty_trash(
+    request: Request,
+    mode: Literal["external", "managed", "mock"] | None = None,
+):
+    store = request.app.state.store
+    with store.connect(write=True) as db:
+        if mode is not None:
+            rows = db.execute(
+                "SELECT id FROM gallery WHERE trash=1 AND mode=?", (mode,)
+            ).fetchall()
+        else:
+            rows = db.execute("SELECT id FROM gallery WHERE trash=1").fetchall()
+        keys = [r["id"] for r in rows]
+        purged = _purge_items(store, db, keys)
+    _unlink_media_files(store, purged)
+    return {"deleted": len(purged)}
+
+
+@router.delete("/{key}")
+def delete_item(request: Request, key: str):
+    store = request.app.state.store
+    with store.connect(write=True) as db:
+        lookup(db, key)
+        purged = _purge_items(store, db, [key])
+    _unlink_media_files(store, purged)
     return Response(status_code=204)
 
 

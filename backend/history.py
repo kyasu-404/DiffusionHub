@@ -362,7 +362,10 @@ def restore(store):
                 continue
             if (
                 r.id != path.stem
-                or r.profile not in PROFILES
+                or (
+                    r.profile not in PROFILES
+                    and not r.profile.startswith(("recipe_", "model_"))
+                )
                 or portable(r) != r
                 or (r.engine_version or "").startswith("DiffusionHub mock")
                 or any(l.path.startswith("DEMO ·") for l in r.loras)
