@@ -36,6 +36,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageMath, ImageStat
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import components as comp_mod
 from . import history, monitor
 from .engine import PROFILES
 from .external import External
@@ -947,6 +948,110 @@ def _find_lora_in_dirs(dirs: list[Path], profile: str, kind: str) -> Path | None
     return None
 
 
+def _scan_cli_catalog(
+    search_dirs: list[Path],
+) -> tuple[dict[str, comp_mod.ComponentInfo], dict[str, Path]]:
+    """Inspect local model directories using the unified metadata-driven component catalog."""
+    infos: dict[str, comp_mod.ComponentInfo] = {}
+    id_to_path: dict[str, Path] = {}
+    categories = (
+        "diffusion_models",
+        "checkpoints",
+        "text_encoders",
+        "clip_vision",
+        "vae",
+        "vae_approx",
+        "loras",
+    )
+    roots = tuple(d.resolve() for d in search_dirs if d.is_dir())
+    for idx, base in enumerate(search_dirs):
+        if not base.is_dir():
+            continue
+        for cat in categories:
+            folder = base / cat
+            if not folder.is_dir():
+                continue
+            for path in sorted(folder.rglob("*")):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                if path.suffix.lower() not in (".gguf", ".safetensors", ".ckpt", ".pt"):
+                    continue
+                rel = path.relative_to(base).as_posix()
+                cid = rel if idx == 0 or rel not in infos else f"@extra{idx}/{rel}"
+                info = comp_mod.inspect_component(
+                    cid,
+                    cat,
+                    raw_entry={"id": cid, "category": cat, "path": str(path)},
+                    trusted_roots=roots,
+                )
+                infos[cid] = info
+                id_to_path[cid] = path
+    return infos, id_to_path
+
+
+def _pick_cli_slot(
+    target: comp_mod.TargetContext,
+    slot_id: str,
+    categories: tuple[str, ...],
+    infos: dict[str, comp_mod.ComponentInfo],
+    id_to_path: dict[str, Path],
+    *,
+    requested_id: str | None = None,
+    selected_llm: comp_mod.ComponentInfo | None = None,
+) -> tuple[str | None, Path | None, comp_mod.ComponentInfo | None]:
+    if requested_id:
+        for cid, info in infos.items():
+            if cid == requested_id or comp_mod.strip_dir_prefix(
+                cid
+            ) == comp_mod.strip_dir_prefix(requested_id):
+                return cid, id_to_path[cid], info
+    scored: list[tuple[int, str, comp_mod.ComponentInfo]] = []
+    for cid, info in infos.items():
+        if info.category not in categories:
+            continue
+        ok, score, _reason = comp_mod.evaluate_slot_option(
+            target, slot_id, info, selected_llm=selected_llm
+        )
+        if ok:
+            scored.append((score, cid, info))
+    if not scored:
+        return None, None, None
+    scored.sort(key=lambda item: (-item[0], item[2].name.lower(), item[1]))
+    _sc, best_id, best_info = scored[0]
+    return best_id, id_to_path[best_id], best_info
+
+
+def _pick_cli_lora(
+    target: comp_mod.TargetContext,
+    infos: dict[str, comp_mod.ComponentInfo],
+    id_to_path: dict[str, Path],
+    kind: str,
+) -> tuple[str | None, Path | None, comp_mod.ComponentInfo | None]:
+    candidates: list[tuple[int, str, comp_mod.ComponentInfo]] = []
+    for cid, info in infos.items():
+        if info.category != "loras" or info.lora_role != "accelerator":
+            continue
+        ok, score, _reason = comp_mod.evaluate_lora_option(
+            target, info, preferred_kind=None if kind == "configured" else kind
+        )
+        if not ok:
+            continue
+        if kind != "configured" and info.accel_kind != kind:
+            continue
+        candidates.append((score, cid, info))
+    if not candidates:
+        return None, None, None
+    if kind == "configured":
+        order = {"lightning": 0, "dmd2": 1, "qwen_4step": 2, "qwen_8step": 3}
+        candidates.sort(
+            key=lambda x: (order.get(x[2].accel_kind or "", 9), -x[0], x[1])
+        )
+    else:
+        candidates.sort(key=lambda x: (-x[0], x[1]))
+    _sc, best_id, best_info = candidates[0]
+    return best_id, id_to_path[best_id], best_info
+
+
 def _resolve_model_cli_args(
     profile: str,
     models_dir: Path,
@@ -955,102 +1060,139 @@ def _resolve_model_cli_args(
     *,
     effective_out: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Build deterministic sd-cli argv for wai/janku/qwen without mixing weights."""
+    """Build deterministic sd-cli argv using the unified metadata-driven component catalog."""
     args: list[str] = []
     hashed_files: dict[str, Path] = {}
+    resolved_ids: dict[str, str] = {}
     prompt = req.prompt
     search_dirs = _all_model_dirs(models_dir)
+    infos, id_to_path = _scan_cli_catalog(search_dirs)
     resolved_loras: list[dict] = []
     resolved_decoder = "vae"
+    req_comps = req.components or {}
 
     if profile in ("wai", "janku"):
-        unet = models_dir / "diffusion_models" / profile / "unet.safetensors"
-        clip_l = models_dir / "text_encoders" / profile / "clip_l.safetensors"
-        clip_g = models_dir / "text_encoders" / profile / "clip_g.safetensors"
-        vae = models_dir / "vae" / profile / "vae.safetensors"
-        for label, p in (
-            ("diffusion_model", unet),
-            ("clip_l", clip_l),
-            ("clip_g", clip_g),
+        target = comp_mod.TargetContext(
+            profile_key=profile,
+            recipe_id=f"{profile}-sdxl-flex",
+            architecture="sdxl",
+            vae_arch="sdxl",
+            tae_arch="sdxl",
+            brand=profile,
+        )
+        for slot_id, flag, cats in (
+            ("diffusion_model", "--diffusion-model", ("diffusion_models",)),
+            ("clip_l", "--clip_l", ("text_encoders",)),
+            ("clip_g", "--clip_g", ("text_encoders",)),
         ):
-            if not p.is_file():
-                raise ValueError(f"missingModel:{label}")
-            hashed_files[label] = p
-        args += [
-            "--diffusion-model",
-            str(unet),
-            "--clip_l",
-            str(clip_l),
-            "--clip_g",
-            str(clip_g),
-        ]
+            cid, path, _info = _pick_cli_slot(
+                target,
+                slot_id,
+                cats,
+                infos,
+                id_to_path,
+                requested_id=req_comps.get(slot_id),
+            )
+            if not path or not path.is_file():
+                raise ValueError(f"missingModel:{slot_id}")
+            hashed_files[slot_id] = path
+            resolved_ids[slot_id] = cid or path.name
+            args += [flag, str(path)]
+
         if variant_params.get("vae_type") == "taesdxl":
-            tae = _find_in_model_dirs(search_dirs, ("vae_approx", "vae"), "*taesdxl*")
-            if not tae:
+            cid, tae, _info = _pick_cli_slot(
+                target,
+                "tae",
+                ("vae_approx", "vae"),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("tae"),
+            )
+            if not tae or not tae.is_file():
                 raise ValueError("missingTaesdxl")
             args += ["--taesd", str(tae)]
             hashed_files["tae"] = tae
+            resolved_ids["tae"] = cid or tae.name
             resolved_decoder = "tae"
         else:
-            if not vae.is_file():
+            cid, vae, _info = _pick_cli_slot(
+                target,
+                "vae",
+                ("vae",),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("vae"),
+            )
+            if not vae or not vae.is_file():
                 raise ValueError("missingModel:vae")
             args += ["--vae", str(vae)]
             hashed_files["vae"] = vae
+            resolved_ids["vae"] = cid or vae.name
+
         lora_mode = variant_params.get("lora_mode")
         if lora_mode in ("configured", "lightning", "dmd2"):
-            lora_file = _find_lora_in_dirs(search_dirs, profile, lora_mode)
-            if not lora_file:
+            cid, lora_file, linfo = _pick_cli_lora(target, infos, id_to_path, lora_mode)
+            if not lora_file or not lora_file.is_file():
                 raise ValueError(f"missingLora:{lora_mode}")
             args += ["--lora-model-dir", str(lora_file.parent)]
             prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
             hashed_files["lora"] = lora_file
+            resolved_ids["lora"] = cid or lora_file.name
             resolved_loras.append(
                 {
-                    "id": lora_file.name,
+                    "id": cid or lora_file.name,
                     "multiplier": 1.0,
                     "sha256": file_sha256(lora_file) or "",
-                    **classify_lora(lora_file.name),
+                    "family": "sdxl",
+                    "role": linfo.lora_role if linfo else "accelerator",
+                    "kind": linfo.accel_kind if linfo else lora_mode,
+                    "steps": linfo.accel_steps if linfo else None,
                 }
             )
     elif profile == "qwen":
-        diff = next(
-            (
-                p
-                for p in sorted((models_dir / "diffusion_models").glob("*qwen*.gguf"))
-                if p.is_file()
-            ),
-            None,
+        target = comp_mod.TargetContext(
+            profile_key="qwen",
+            recipe_id="qwen-image-21",
+            architecture="qwen_image",
+            llm_variant="qwen3vl",
+            vae_arch="qwen_image",
+            tae_arch="qwen_image",
+            needs_vision=True,
         )
-        llm = next(
-            (
-                p
-                for p in sorted((models_dir / "text_encoders").glob("*Qwen3VL*.gguf"))
-                if p.is_file() and "mmproj" not in p.name.lower()
-            ),
-            None,
+        diff_id, diff, _ = _pick_cli_slot(
+            target,
+            "diffusion_model",
+            ("diffusion_models",),
+            infos,
+            id_to_path,
+            requested_id=req_comps.get("diffusion_model"),
         )
-        mmproj = next(
-            (
-                p
-                for p in sorted(
-                    (models_dir / "text_encoders").glob("*mmproj*Qwen3VL*.gguf")
-                )
-                if p.is_file()
-            ),
-            None,
+        llm_id, llm, llm_info = _pick_cli_slot(
+            target,
+            "llm",
+            ("text_encoders",),
+            infos,
+            id_to_path,
+            requested_id=req_comps.get("llm"),
         )
-        vae = next(
-            (p for p in sorted((models_dir / "vae").glob("*qwen*")) if p.is_file()),
-            None,
+        mm_id, mmproj, _ = _pick_cli_slot(
+            target,
+            "llm_vision",
+            ("text_encoders", "clip_vision"),
+            infos,
+            id_to_path,
+            requested_id=req_comps.get("llm_vision"),
+            selected_llm=llm_info,
         )
-        for label, p in (
-            ("diffusion_model", diff),
-            ("llm", llm),
-            ("llm_vision", mmproj),
+        for label, cid, p in (
+            ("diffusion_model", diff_id, diff),
+            ("llm", llm_id, llm),
+            ("llm_vision", mm_id, mmproj),
         ):
             if not p or not p.is_file():
                 raise ValueError(f"missingModel:{label}")
             hashed_files[label] = p
+            resolved_ids[label] = cid or p.name
         args += [
             "--diffusion-model",
             str(diff),
@@ -1060,32 +1202,55 @@ def _resolve_model_cli_args(
             str(mmproj),
         ]
         if variant_params.get("vae_type") == "taeqi2_1":
-            tae = _find_in_model_dirs(search_dirs, ("vae_approx", "vae"), "*taeqi*")
-            if not tae:
+            cid, tae, _ = _pick_cli_slot(
+                target,
+                "tae",
+                ("vae_approx", "vae"),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("tae"),
+            )
+            if not tae or not tae.is_file():
                 raise ValueError("missingTaeqi2_1")
             args += ["--taesd", str(tae)]
             hashed_files["tae"] = tae
+            resolved_ids["tae"] = cid or tae.name
             resolved_decoder = "tae"
         else:
+            cid, vae, _ = _pick_cli_slot(
+                target,
+                "vae",
+                ("vae",),
+                infos,
+                id_to_path,
+                requested_id=req_comps.get("vae"),
+            )
             if not vae or not vae.is_file():
                 raise ValueError("missingModel:vae")
             args += ["--vae", str(vae)]
             hashed_files["vae"] = vae
+            resolved_ids["vae"] = cid or vae.name
         lora_mode = variant_params.get("lora_mode", "qwen_4step")
         if lora_mode != "none":
             target_kind = "qwen_8step" if lora_mode == "qwen_8step" else "qwen_4step"
-            lora_file = _find_lora_in_dirs(search_dirs, profile, target_kind)
-            if not lora_file:
+            cid, lora_file, linfo = _pick_cli_lora(
+                target, infos, id_to_path, target_kind
+            )
+            if not lora_file or not lora_file.is_file():
                 raise ValueError(f"missingLora:{target_kind}")
             args += ["--lora-model-dir", str(lora_file.parent)]
             prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
             hashed_files["lora"] = lora_file
+            resolved_ids["lora"] = cid or lora_file.name
             resolved_loras.append(
                 {
-                    "id": lora_file.name,
+                    "id": cid or lora_file.name,
                     "multiplier": 1.0,
                     "sha256": file_sha256(lora_file) or "",
-                    **classify_lora(lora_file.name),
+                    "family": "qwen",
+                    "role": linfo.lora_role if linfo else "accelerator",
+                    "kind": linfo.accel_kind if linfo else target_kind,
+                    "steps": linfo.accel_steps if linfo else None,
                 }
             )
 
@@ -1124,7 +1289,10 @@ def _resolve_model_cli_args(
             {
                 "profile": profile,
                 "decoder": resolved_decoder,
-                "components": {k: p.name for k, p in hashed_files.items()},
+                "components": {
+                    k: resolved_ids.get(k, p.name) for k, p in hashed_files.items()
+                },
+                "component_files": {k: p.name for k, p in hashed_files.items()},
                 "loras": resolved_loras,
                 "width": req.width,
                 "height": req.height,
@@ -1257,7 +1425,7 @@ class Runner:
     def _queue_busy(self) -> bool:
         with self.store.connect() as db:
             row = db.execute(
-                "SELECT 1 FROM jobs WHERE status IN ('running','cancelling') LIMIT 1"
+                "SELECT 1 FROM jobs WHERE status IN ('running','cancelling','review') LIMIT 1"
             ).fetchone()
             return row is not None
 
@@ -1471,11 +1639,23 @@ class Runner:
                     )
                 if result.get("stop_unconfirmed"):
                     # Do not allow subsequent GPU jobs until remote execution is reconciled.
-                    self.store.lease.block("stopUnconfirmed")
+                    raw_info = result.get("raw") or {}
+                    block_reason = (
+                        result.get("error")
+                        if result.get("error") in ("stopUnconfirmed", "uncertainSubmit")
+                        else "stopUnconfirmed"
+                    )
+                    eng = self.engine_getter() if self.engine_getter else None
+                    self.store.lease.block(
+                        block_reason,
+                        job_id=bench_id,
+                        engine_id=raw_info.get("remote_job_id"),
+                        target=raw_info.get("target") or getattr(eng, "target", None),
+                    )
                     with self.store.connect(write=True) as db:
                         db.execute("UPDATE queue SET paused=1")
                     final_status = "aborted"
-                    final_error = "stopUnconfirmed"
+                    final_error = block_reason
                     break
                 if result["status"] == "overheat":
                     final_status = "aborted"
@@ -1781,6 +1961,7 @@ class Runner:
                         "effective": effective,
                         "trigger": trigger,
                         "remote_job_id": job_id,
+                        "target": getattr(engine, "target", None),
                     },
                 }
 
@@ -1930,6 +2111,18 @@ class Runner:
                     }
                 self._cancel.wait(self.poll_interval_s)
         except EngineError as exc:
+            if exc.uncertain:
+                return {
+                    "status": "failed",
+                    "error": "uncertainSubmit",
+                    "stop_unconfirmed": True,
+                    "uncertain": True,
+                    "raw": {
+                        "trigger": exc.code,
+                        "remote_job_id": None,
+                        "target": getattr(engine, "target", None),
+                    },
+                }
             return {"status": "failed", "error": exc.code}
 
     def _load_runs(self, bench_id: str) -> list[dict]:

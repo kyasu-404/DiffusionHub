@@ -63,8 +63,13 @@ export type ComponentOption = {
   architecture: string;
   role: string;
   compatible: boolean;
+  compatibilityStatus?: "compatible" | "unknown" | "incompatible";
   recommended: boolean;
   reason: string | null;
+  embeddingLength?: number;
+  projectionDim?: number;
+  llmVariant?: string;
+  llmSizeLabel?: string;
 };
 export type LoraOption = {
   id: string;
@@ -78,6 +83,7 @@ export type LoraOption = {
   accelKind?: string | null;
   accelSteps?: number | null;
   compatible: boolean;
+  compatibilityStatus?: "compatible" | "unknown" | "incompatible";
   recommended: boolean;
   reason: string | null;
 };
@@ -239,6 +245,7 @@ function buildFallbackSlotOptions(
     architecture: "unknown",
     role: slot.id,
     compatible: compatSet.has(id),
+    compatibilityStatus: compatSet.has(id) ? "unknown" : "incompatible",
     recommended:
       slot.recommended != null ? id === slot.recommended : idx === 0 && compatSet.has(id),
     reason: compatSet.has(id) ? null : "wrongArchitecture",
@@ -258,9 +265,93 @@ function buildFallbackLoraOptions(p: Template): LoraOption[] {
     architecture: "unknown",
     role: "lora",
     compatible: compatSet.has(path),
+    compatibilityStatus: compatSet.has(path) ? "unknown" : "incompatible",
     recommended: false,
     reason: compatSet.has(path) ? null : "wrongLoraArch",
   }));
+}
+
+function evaluateVisionAgainstLlm(
+  opt: ComponentOption,
+  selectedLlm: ComponentOption | undefined,
+  isDefaultLlm: boolean,
+): ComponentOption {
+  if (
+    opt.role !== "vision_projector" ||
+    opt.reason === "textEncoderInVisionSlot" ||
+    opt.reason === "wrongArchitecture"
+  ) {
+    return opt;
+  }
+  if (!selectedLlm) return opt;
+  if (
+    selectedLlm.embeddingLength != null &&
+    opt.projectionDim != null &&
+    selectedLlm.embeddingLength !== opt.projectionDim
+  ) {
+    return {
+      ...opt,
+      compatible: false,
+      compatibilityStatus: "incompatible",
+      recommended: false,
+      reason: "dimMismatch",
+    };
+  }
+  if (
+    selectedLlm.llmVariant &&
+    opt.llmVariant &&
+    selectedLlm.llmVariant.split("_")[0] !== opt.llmVariant.split("_")[0]
+  ) {
+    return {
+      ...opt,
+      compatible: false,
+      compatibilityStatus: "incompatible",
+      recommended: false,
+      reason: "wrongEncoderArch",
+    };
+  }
+  if (
+    !opt.compatible &&
+    (opt.reason === "dimMismatch" || opt.reason === "wrongEncoderArch")
+  ) {
+    const verified =
+      opt.architecture !== "unknown" || opt.projectionDim != null;
+    return {
+      ...opt,
+      compatible: true,
+      compatibilityStatus: verified ? "compatible" : "unknown",
+      recommended: false,
+      reason: null,
+    };
+  }
+  if (!isDefaultLlm) {
+    return { ...opt, recommended: false };
+  }
+  return opt;
+}
+
+function pickBestVisionForLlm(
+  visOpts: ComponentOption[],
+  selectedLlm: ComponentOption | undefined,
+): ComponentOption | undefined {
+  const compat = visOpts.filter((o) => o.compatible);
+  if (!compat.length) return undefined;
+  if (selectedLlm?.embeddingLength != null) {
+    const dimExact = compat.find(
+      (o) => o.projectionDim === selectedLlm.embeddingLength,
+    );
+    if (dimExact) return dimExact;
+  }
+  return compat.find((o) => o.compatibilityStatus === "compatible") ?? compat[0];
+}
+
+function shortTaeLabel(id: string | null): string {
+  if (!id) return "TAE";
+  const low = id.toLowerCase();
+  if (low.includes("taesdxl")) return "TAESDXL";
+  if (low.includes("taeqi2_1") || low.includes("taeqi2.1")) return "TAEQI2.1";
+  if (low.includes("taef1")) return "TAEF1";
+  return formatComponentName(id);
 }
 
 function reconcileDraft(saved: Draft | null, p: Template, initial: Draft): Draft {
@@ -376,13 +467,43 @@ export function Generation({
   const { settings: s, components, loras, seed } = draft;
   const showAll = !!draft.showAllComponents;
 
-  const slotOptionsMap = useMemo(() => {
+  const rawSlotOptionsMap = useMemo(() => {
     const map: Record<string, ComponentOption[]> = {};
     for (const slot of p.slots) {
       map[slot.id] = buildFallbackSlotOptions(slot);
     }
     return map;
   }, [p.slots]);
+
+  const defaultRecommendedLlm = useMemo(
+    () =>
+      p.slots.find((slot) => slot.id === "llm")?.recommended ??
+      p.recommended?.components?.llm ??
+      null,
+    [p.slots, p.recommended],
+  );
+
+  // Dynamically re-evaluate llm_vision compatibility against the CURRENTLY selected llm
+  const slotOptionsMap = useMemo(() => {
+    const visRaw = rawSlotOptionsMap.llm_vision;
+    if (!visRaw) return rawSlotOptionsMap;
+    const selectedLlm = components.llm
+      ? rawSlotOptionsMap.llm?.find((o) => o.id === components.llm)
+      : undefined;
+    const isDefaultLlm =
+      !components.llm || components.llm === defaultRecommendedLlm;
+    const evaluated = visRaw.map((opt) =>
+      evaluateVisionAgainstLlm(opt, selectedLlm, isDefaultLlm),
+    );
+    if (!isDefaultLlm) {
+      const best = pickBestVisionForLlm(evaluated, selectedLlm);
+      if (best && best.compatibilityStatus === "compatible") {
+        const idx = evaluated.findIndex((o) => o.id === best.id);
+        if (idx >= 0) evaluated[idx] = { ...evaluated[idx], recommended: true };
+      }
+    }
+    return { ...rawSlotOptionsMap, llm_vision: evaluated };
+  }, [rawSlotOptionsMap, components.llm, defaultRecommendedLlm]);
 
   const loraOptions = useMemo(() => buildFallbackLoraOptions(p), [p]);
   const loraOptionByPath = useMemo(() => {
@@ -461,46 +582,236 @@ export function Generation({
 
   const aspectPresets = useMemo(() => aspectPresetsForTemplate(p), [p]);
 
-  function presetUnavailable(kind: "quality" | "balanced" | "speed"): string | null {
-    if (p.id === "zimage") return null;
+  type ResolvedPreset = {
+    available: boolean;
+    unavailableReason: string | null;
+    hint: string;
+    decoderMode: "vae" | "tae";
+    decoderSlot: "vae" | "tae" | null;
+    decoderFile: string | null;
+    width: number;
+    height: number;
+    steps: number;
+    cfg: number;
+    sampler: string;
+    scheduler: string;
+    loras: Adapter[];
+  };
+
+  function resolvePreset(
+    kind: "quality" | "balanced" | "speed",
+  ): ResolvedPreset {
+    const pickSampler = (pref: string[]) =>
+      pref.find((x) => p.samplers.includes(x)) ?? s.sampler;
+    const pickScheduler = (pref: string[]) =>
+      pref.find((x) => p.schedulers.includes(x)) ?? s.scheduler;
+
+    if (p.id === "zimage") {
+      const useTae = kind === "speed" && !!defaultTae;
+      const decoderSlot: "vae" | "tae" | null = useTae
+        ? "tae"
+        : defaultVae
+          ? "vae"
+          : null;
+      const decoderFile = useTae ? defaultTae : defaultVae;
+      const unavailableReason =
+        showDecoder && !decoderFile ? t("presetNeedsFullVae") : null;
+      const width = kind === "quality" ? 1024 : 768;
+      const height = kind === "quality" ? 1024 : 768;
+      const steps = kind === "speed" ? 4 : 8;
+      const decoderPrefix =
+        decoderSlot === "tae"
+          ? `${shortTaeLabel(defaultTae)} · `
+          : showDecoder && kind !== "speed"
+            ? "Full VAE · "
+            : "";
+      return {
+        available: unavailableReason === null,
+        unavailableReason,
+        hint: `${decoderPrefix}${width}×${height} · ${t("presetSteps", { n: steps })}`,
+        decoderMode: useTae ? "tae" : "vae",
+        decoderSlot,
+        decoderFile,
+        width,
+        height,
+        steps,
+        cfg: 1,
+        sampler: pickSampler(["euler"]),
+        scheduler: pickScheduler(["discrete"]),
+        loras: [],
+      };
+    }
+
     if (p.id === "qwen") {
-      if (kind === "quality" && !qwen8Lora) return t("presetNeedsQwen8");
-      if (kind === "balanced" && !qwen4Lora) return t("presetNeedsQwen4");
       if (kind === "speed") {
-        if (!qwen4Lora) return t("presetNeedsQwen4");
-        if (!defaultTae) return t("decoderNoTae");
+        const unavailableReason = !qwen4Lora
+          ? t("presetNeedsQwen4")
+          : !defaultTae
+            ? t("decoderNoTae")
+            : null;
+        return {
+          available: unavailableReason === null,
+          unavailableReason,
+          hint: `${shortTaeLabel(defaultTae)} · ${t("presetSteps", { n: 4 })}`,
+          decoderMode: "tae",
+          decoderSlot: "tae",
+          decoderFile: defaultTae,
+          width: 1024,
+          height: 1024,
+          steps: 4,
+          cfg: 1,
+          sampler: pickSampler(["euler"]),
+          scheduler: s.scheduler,
+          loras: qwen4Lora ? [{ path: qwen4Lora, multiplier: 1 }] : [],
+        };
       }
-      return null;
+      const needLora = kind === "quality" ? qwen8Lora : qwen4Lora;
+      const steps = kind === "quality" ? 8 : 4;
+      const unavailableReason =
+        showDecoder && !defaultVae
+          ? t("presetNeedsFullVae")
+          : !needLora
+            ? t(kind === "quality" ? "presetNeedsQwen8" : "presetNeedsQwen4")
+            : null;
+      return {
+        available: unavailableReason === null,
+        unavailableReason,
+        hint: `${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: steps })}`,
+        decoderMode: "vae",
+        decoderSlot: defaultVae ? "vae" : null,
+        decoderFile: defaultVae,
+        width: 1024,
+        height: 1024,
+        steps,
+        cfg: 1,
+        sampler: pickSampler(["euler"]),
+        scheduler: s.scheduler,
+        loras: needLora ? [{ path: needLora, multiplier: 1 }] : [],
+      };
     }
-    if (kind === "balanced" && !dmd2Lora && !lightningLora)
-      return t("presetNeedsSdxlAccel");
-    if (kind === "speed") {
-      if (!dmd2Lora && !lightningLora) return t("presetNeedsSdxlAccel");
-      if (!defaultTae) return t("decoderNoTae");
+
+    // SDXL profiles (wai, janku, etc.)
+    if (kind === "quality") {
+      const unavailableReason =
+        showDecoder && !defaultVae ? t("presetNeedsFullVae") : null;
+      return {
+        available: unavailableReason === null,
+        unavailableReason,
+        hint: `${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: 20 })} · ${t("presetNoLora")}`,
+        decoderMode: "vae",
+        decoderSlot: defaultVae ? "vae" : null,
+        decoderFile: defaultVae,
+        width: 1024,
+        height: 1024,
+        steps: 20,
+        cfg: 5,
+        sampler: pickSampler(["euler_a", "euler"]),
+        scheduler: pickScheduler(["discrete", "karras"]),
+        loras: [],
+      };
     }
-    return null;
+
+    const accel = dmd2Lora ?? lightningLora;
+    const isDmd2 = !!dmd2Lora && accel === dmd2Lora;
+    const accelLabel = isDmd2 ? "DMD2" : "Lightning";
+    const accelSteps = isDmd2 ? 4 : 8;
+    const sampler = pickSampler(
+      isDmd2 ? ["lcm", "euler"] : ["euler", "euler_a"],
+    );
+    const scheduler = pickScheduler(
+      isDmd2 ? ["discrete", "sgm_uniform"] : ["sgm_uniform", "discrete"],
+    );
+
+    if (kind === "balanced") {
+      const unavailableReason =
+        showDecoder && !defaultVae
+          ? t("presetNeedsFullVae")
+          : !accel
+            ? t("presetNeedsSdxlAccel")
+            : null;
+      return {
+        available: unavailableReason === null,
+        unavailableReason,
+        hint: `${showDecoder ? "Full VAE · " : ""}${accelLabel} · ${t("presetSteps", { n: accelSteps })}`,
+        decoderMode: "vae",
+        decoderSlot: defaultVae ? "vae" : null,
+        decoderFile: defaultVae,
+        width: 1024,
+        height: 1024,
+        steps: accelSteps,
+        cfg: 1,
+        sampler,
+        scheduler,
+        loras: accel ? [{ path: accel, multiplier: 1 }] : [],
+      };
+    }
+
+    const unavailableReason = !accel
+      ? t("presetNeedsSdxlAccel")
+      : !defaultTae
+        ? t("decoderNoTae")
+        : null;
+    return {
+      available: unavailableReason === null,
+      unavailableReason,
+      hint: `${shortTaeLabel(defaultTae)} · ${accelLabel} · ${t("presetSteps", { n: accelSteps })}`,
+      decoderMode: "tae",
+      decoderSlot: "tae",
+      decoderFile: defaultTae,
+      width: 1024,
+      height: 1024,
+      steps: accelSteps,
+      cfg: 1,
+      sampler,
+      scheduler,
+      loras: accel ? [{ path: accel, multiplier: 1 }] : [],
+    };
   }
 
+  const resolvedPresets = {
+    quality: resolvePreset("quality"),
+    balanced: resolvePreset("balanced"),
+    speed: resolvePreset("speed"),
+  };
+
   const activePreset: "quality" | "balanced" | "speed" | null = (() => {
-    if (p.id === "zimage") {
-      if (s.steps <= 5) return "speed";
-      if (s.width >= 1024 || s.height >= 1024) return "quality";
-      if (s.steps >= 6 && s.steps <= 10 && s.cfg <= 2) return "balanced";
-      return null;
+    for (const kind of ["speed", "balanced", "quality"] as const) {
+      const rp = resolvedPresets[kind];
+      if (!rp.available) continue;
+      const decoderOk =
+        rp.decoderSlot === "tae"
+          ? usingTae
+          : rp.decoderSlot === "vae"
+            ? !usingTae && (!showDecoder || !!components.vae)
+            : true;
+      if (!decoderOk) continue;
+      const loraOk =
+        rp.loras.length === 0
+          ? loras.length === 0
+          : loras.some((l) => l.path === rp.loras[0].path);
+      if (!loraOk) continue;
+      if (p.id === "zimage") {
+        if (kind === "speed" && s.steps <= 5) return "speed";
+        if (kind === "quality" && (s.width >= 1024 || s.height >= 1024))
+          return "quality";
+        if (
+          kind === "balanced" &&
+          s.steps >= 6 &&
+          s.steps <= 10 &&
+          s.cfg <= 2 &&
+          s.width < 1024 &&
+          s.height < 1024
+        )
+          return "balanced";
+        continue;
+      }
+      if (p.id === "qwen") return kind;
+      if (kind === "quality") {
+        if (s.cfg >= 3 && s.steps >= 16) return "quality";
+      } else if (s.steps === rp.steps && s.cfg <= 2) {
+        return kind;
+      }
     }
-    if (p.id === "qwen") {
-      if (usingTae && !!qwen4Lora && loras.some((l) => l.path === qwen4Lora))
-        return "speed";
-      if (!usingTae && !!qwen8Lora && loras.some((l) => l.path === qwen8Lora))
-        return "quality";
-      if (!usingTae && !!qwen4Lora && loras.some((l) => l.path === qwen4Lora))
-        return "balanced";
-      return null;
-    }
-    const hasAccel = hasDmd2 || hasLightning;
-    if (usingTae && hasAccel) return "speed";
-    if (!usingTae && hasAccel) return "balanced";
-    if (!usingTae && !hasAccel && s.cfg >= 3 && s.steps >= 16) return "quality";
     return null;
   })();
 
@@ -589,82 +900,33 @@ export function Generation({
   }
 
   function applyPreset(kind: "quality" | "balanced" | "speed") {
-    if (presetUnavailable(kind)) return;
+    const rp = resolvedPresets[kind];
+    if (!rp.available) return;
     const nextComp = { ...components };
-    let nextLoras = [...loras];
-    const nextSettings: Settings = { ...s };
-    const pickSampler = (pref: string[]) =>
-      pref.find((x) => p.samplers.includes(x)) ?? s.sampler;
-    const pickScheduler = (pref: string[]) =>
-      pref.find((x) => p.schedulers.includes(x)) ?? s.scheduler;
-    const useTae = kind === "speed" && !!defaultTae;
-    if (useTae && defaultTae) {
-      nextComp.tae = defaultTae;
+    if (rp.decoderSlot === "tae" && rp.decoderFile) {
+      nextComp.tae = rp.decoderFile;
       delete nextComp.vae;
-    } else if (defaultVae) {
-      nextComp.vae = defaultVae;
+    } else if (rp.decoderSlot === "vae" && rp.decoderFile) {
+      nextComp.vae = rp.decoderFile;
       delete nextComp.tae;
     }
-    if (p.tiling) nextSettings.vae_tiling = p.tilingLocked ? true : !useTae;
-    if (p.id === "zimage") {
-      nextSettings.cfg = 1;
-      nextSettings.sampler = pickSampler(["euler"]);
-      nextSettings.scheduler = pickScheduler(["discrete"]);
-      nextLoras = [];
-      if (kind === "quality") {
-        nextSettings.width = 1024;
-        nextSettings.height = 1024;
-        nextSettings.steps = 8;
-      } else if (kind === "balanced") {
-        nextSettings.width = 768;
-        nextSettings.height = 768;
-        nextSettings.steps = 8;
-      } else {
-        nextSettings.width = 768;
-        nextSettings.height = 768;
-        nextSettings.steps = 4;
-      }
-    } else if (p.id === "qwen") {
-      nextSettings.width = 1024;
-      nextSettings.height = 1024;
-      nextSettings.cfg = 1;
-      nextSettings.sampler = pickSampler(["euler"]);
-      if (kind === "quality" && qwen8Lora) {
-        nextSettings.steps = 8;
-        nextLoras = [{ path: qwen8Lora, multiplier: 1 }];
-      } else if (qwen4Lora) {
-        nextSettings.steps = 4;
-        nextLoras = [{ path: qwen4Lora, multiplier: 1 }];
-      }
-    } else {
-      nextSettings.width = 1024;
-      nextSettings.height = 1024;
-      if (kind === "quality") {
-        nextSettings.steps = 20;
-        nextSettings.cfg = 5;
-        nextSettings.sampler = pickSampler(["euler_a", "euler"]);
-        nextSettings.scheduler = pickScheduler(["discrete", "karras"]);
-        nextLoras = [];
-      } else {
-        const accel = dmd2Lora ?? lightningLora;
-        if (!accel) return;
-        const isDmd2 = !!dmd2Lora && accel === dmd2Lora;
-        nextSettings.steps = isDmd2 ? 4 : 8;
-        nextSettings.cfg = 1;
-        nextSettings.sampler = pickSampler(
-          isDmd2 ? ["lcm", "euler"] : ["euler", "euler_a"],
-        );
-        nextSettings.scheduler = pickScheduler(
-          isDmd2 ? ["discrete", "sgm_uniform"] : ["sgm_uniform", "discrete"],
-        );
-        nextLoras = [{ path: accel, multiplier: 1 }];
-      }
+    const nextSettings: Settings = {
+      ...s,
+      width: rp.width,
+      height: rp.height,
+      steps: rp.steps,
+      cfg: rp.cfg,
+      sampler: rp.sampler,
+      scheduler: rp.scheduler,
+    };
+    if (p.tiling) {
+      nextSettings.vae_tiling = p.tilingLocked ? true : rp.decoderSlot !== "tae";
     }
     update({
       components: nextComp,
-      loras: nextLoras,
+      loras: rp.loras,
       settings: nextSettings,
-      decoderMode: useTae ? "tae" : "vae",
+      decoderMode: rp.decoderMode,
     });
   }
 
@@ -681,11 +943,27 @@ export function Generation({
       delete next.vae;
       nextDecoder = "tae";
     }
-    // Auto-select compatible vision projector when switching to a GGUF text encoder
-    if (id === "llm" && value.toLowerCase().endsWith(".gguf")) {
-      const visSlot = p.slots.find((sl) => sl.id === "llm_vision");
-      if (visSlot && !next.llm_vision && visSlot.recommended) {
-        next.llm_vision = visSlot.recommended;
+    // Reconcile vision projector pair compatibility whenever the text encoder changes
+    if (id === "llm" && rawSlotOptionsMap.llm_vision) {
+      const newLlm = value
+        ? rawSlotOptionsMap.llm?.find((o) => o.id === value)
+        : undefined;
+      const evaluatedVis = rawSlotOptionsMap.llm_vision.map((o) =>
+        evaluateVisionAgainstLlm(o, newLlm, false),
+      );
+      const bestVis = pickBestVisionForLlm(evaluatedVis, newLlm);
+      const currentVisOpt = next.llm_vision
+        ? evaluatedVis.find((o) => o.id === next.llm_vision)
+        : undefined;
+      if (next.llm_vision && currentVisOpt && !currentVisOpt.compatible) {
+        if (bestVis) next.llm_vision = bestVis.id;
+        else if (!showAll) delete next.llm_vision;
+      } else if (
+        value.toLowerCase().endsWith(".gguf") &&
+        !next.llm_vision &&
+        bestVis
+      ) {
+        next.llm_vision = bestVis.id;
       }
     }
     update({ components: next, decoderMode: nextDecoder });
@@ -729,7 +1007,10 @@ export function Generation({
         : t("incompatibleComponent");
       return `⚠ ${meta} — ${reasonText}`;
     }
-    return opt.recommended ? `${meta} ★ ${t("recommendedTag")}` : meta;
+    if (opt.recommended) return `${meta} ★ ${t("recommendedTag")}`;
+    if (opt.compatibilityStatus === "unknown")
+      return `${meta} (${t("unknownCompatTag")})`;
+    return meta;
   };
 
   // Detect incompatible manual overrides
@@ -769,7 +1050,10 @@ export function Generation({
 
   const missing = p.slots
     .filter((slot) => {
-      const allowed = showAll ? (slot.allChoices ?? slot.choices) : slot.choices;
+      const opts = slotOptionsMap[slot.id] ?? [];
+      const allowed = (showAll ? opts : opts.filter((o) => o.compatible)).map(
+        (o) => o.id,
+      );
       return (
         (required(slot) || components[slot.id]) &&
         !allowed.includes(components[slot.id])
@@ -1012,26 +1296,20 @@ export function Generation({
           <div className="presetButtons">
             {(["quality", "balanced", "speed"] as const).map((kind) => {
               const isSelected = activePreset === kind;
-              const unavailable = presetUnavailable(kind);
-              const family =
-                p.id === "qwen"
-                  ? "qwen"
-                  : p.id === "zimage"
-                    ? "zimage"
-                    : "sdxl";
+              const rp = resolvedPresets[kind];
               return (
                 <button
                   key={kind}
                   type="button"
-                  disabled={!!unavailable}
-                  title={unavailable ?? undefined}
+                  disabled={!rp.available}
+                  title={rp.unavailableReason ?? undefined}
                   aria-pressed={isSelected}
                   className={isSelected ? "presetBtn active" : "presetBtn"}
                   onClick={() => applyPreset(kind)}
                 >
                   <span className="presetTitle">{t("preset_" + kind)}</span>
                   <span className="presetSub">
-                    {unavailable ?? t(`presetHint_${kind}_${family}`)}
+                    {rp.unavailableReason ?? rp.hint}
                   </span>
                 </button>
               );

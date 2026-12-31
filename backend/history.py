@@ -290,7 +290,7 @@ def index(db, r, linked=True, *, local_snap=None):
             *[l.path for l in r.loras],
         ]
     ).casefold()
-    return db.execute(
+    inserted = db.execute(
         """INSERT INTO gallery(id,job_id,mode,created,profile,search,digest,metadata)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
         (
@@ -304,6 +304,9 @@ def index(db, r, linked=True, *, local_snap=None):
             r.model_dump_json(),
         ),
     ).rowcount
+    if inserted:
+        db.execute("UPDATE queue SET gallery_revision=gallery_revision+1")
+    return inserted
 
 
 def backfill(store):
@@ -314,20 +317,32 @@ def backfill(store):
             ).fetchone()
             is not None
         )
+        has_purges = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gallery_purges'"
+            ).fetchone()
+            is not None
+        )
+        purge_clause = (
+            " AND NOT EXISTS (SELECT 1 FROM gallery_purges p WHERE p.id=j.id)"
+            if has_purges
+            else ""
+        )
+        # Fetch only metadata and legacy BLOB byte length; never pull all BLOBs into RAM at once.
         if has_legacy:
             rows = db.execute(
-                """SELECT j.id,j.snapshot,l.png AS legacy_png
+                f"""SELECT j.id, j.snapshot, length(l.png) AS legacy_size
                 FROM jobs j
                 LEFT JOIN gallery g ON j.id=g.id
                 LEFT JOIN legacy_jobs l ON j.id=l.id
-                WHERE j.status='done' AND g.id IS NULL"""
+                WHERE j.status='done' AND g.id IS NULL{purge_clause}"""
             ).fetchall()
         else:
             rows = db.execute(
-                """SELECT j.id,j.snapshot,NULL AS legacy_png
+                f"""SELECT j.id, j.snapshot, NULL AS legacy_size
                 FROM jobs j
                 LEFT JOIN gallery g ON j.id=g.id
-                WHERE j.status='done' AND g.id IS NULL"""
+                WHERE j.status='done' AND g.id IS NULL{purge_clause}"""
             ).fetchall()
     for row in rows:
         try:
@@ -335,13 +350,20 @@ def backfill(store):
             if not ID.fullmatch(job_id):
                 continue
             img_path = store.image(job_id)
-            legacy_png = row["legacy_png"]
-            if not img_path.exists() and legacy_png:
-                blob = bytes(legacy_png)
-                if len(blob) > PNG_LIMIT:
+            legacy_size = row["legacy_size"]
+            if not img_path.exists() and legacy_size:
+                if legacy_size > PNG_LIMIT:
                     raise ValueError("Legacy PNG exceeds size limit")
-                inspect_png(blob)
-                atomic(img_path, blob)
+                with store.connect() as db:
+                    blob_row = db.execute(
+                        "SELECT png FROM legacy_jobs WHERE id=?", (job_id,)
+                    ).fetchone()
+                if blob_row and blob_row["png"]:
+                    blob = bytes(blob_row["png"])
+                    if len(blob) > PNG_LIMIT:
+                        raise ValueError("Legacy PNG exceeds size limit")
+                    inspect_png(blob)
+                    atomic(img_path, blob)
             snap = Snapshot.model_validate_json(row["snapshot"])
             record = prepare(store, job_id, snap)
             with store.connect(write=True) as db:
@@ -351,12 +373,31 @@ def backfill(store):
 
 
 def restore(store):
+    from .gallery import reconcile_purges
+
+    reconcile_purges(store)
     counts = {"imported": 0, "duplicate": 0, "invalid": 0, "demo": 0}
     for path in sorted(store.images.glob("*.png")):
         try:
             if not ID.fullmatch(path.stem):
                 raise ValueError()
             r = Record.model_validate_json(read(path.with_suffix(".json"), 256 * 1024))
+            with store.connect() as db:
+                has_purges = (
+                    db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gallery_purges'"
+                    ).fetchone()
+                    is not None
+                )
+                if (
+                    has_purges
+                    and db.execute(
+                        "SELECT 1 FROM gallery_purges WHERE id=? OR digest=?",
+                        (path.stem, r.sha256),
+                    ).fetchone()
+                ):
+                    counts["purged"] = counts.get("purged", 0) + 1
+                    continue
             if r.mode == "mock":
                 counts["demo"] += 1
                 continue
@@ -380,6 +421,21 @@ def restore(store):
             ):
                 raise ValueError()
             with store.connect(write=True) as db:
+                has_purges = (
+                    db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gallery_purges'"
+                    ).fetchone()
+                    is not None
+                )
+                if (
+                    has_purges
+                    and db.execute(
+                        "SELECT 1 FROM gallery_purges WHERE id=? OR digest=?",
+                        (r.id, r.sha256),
+                    ).fetchone()
+                ):
+                    counts["purged"] = counts.get("purged", 0) + 1
+                    continue
                 if (
                     db.execute(
                         "SELECT 1 FROM gallery WHERE id=? OR digest=?", (r.id, r.sha256)

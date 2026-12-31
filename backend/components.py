@@ -117,6 +117,7 @@ class ComponentInfo:
     role: str = "unknown"
     architecture: str = "unknown"
     llm_variant: str | None = None
+    llm_size_label: str | None = None
     embedding_length: int | None = None
     projection_dim: int | None = None
     latent_channels: int | None = None
@@ -125,6 +126,7 @@ class ComponentInfo:
     lora_role: str | None = None
     accel_kind: str | None = None
     accel_steps: int | None = None
+    model_variant: str | None = None
 
 
 @dataclass
@@ -133,6 +135,8 @@ class TargetContext:
     recipe_id: str
     architecture: str = "unknown"
     llm_variant: str | None = None
+    llm_size_label: str | None = None
+    llm_embedding_length: int | None = None
     vae_arch: str = "unknown"
     tae_arch: str = "unknown"
     brand: str | None = None
@@ -570,12 +574,35 @@ def classify_lora_meta(
     compact = re.sub(r"[-_\s]+", "", name)
     is_sdxl = "sdxl" in name or header_arch == "sdxl"
     is_qwen_name = any(k in name for k in ("qwen", "omni"))
-    is_flux_or_z = any(k in name for k in ("flux", "zimage", "z-image", "z_image"))
-    is_qwen_or_flux = (
-        is_qwen_name or is_flux_or_z or header_arch in ("qwen_image", "flux", "z_image")
+    is_flux_or_z = any(
+        k in name for k in ("flux", "zimage", "z-image", "z_image", "lumina")
+    )
+    is_sd15 = (
+        "sd15" in compact
+        or "sd1.5" in name
+        or bool(re.search(r"(^|[-_])sd1([-_.]|$)", name))
+    )
+    is_sd2 = (
+        "sd21" in compact
+        or "sd2.1" in name
+        or bool(re.search(r"(^|[-_])sd2([-_.]|$)", name))
+    )
+    is_sd3 = "sd3" in name
+    is_other_arch = (
+        is_flux_or_z
+        or is_sd15
+        or is_sd2
+        or is_sd3
+        or any(k in name for k in ("wan2", "chroma", "hidream", "pixart"))
+        or header_arch not in ("unknown", "qwen_image", "sdxl")
     )
 
-    if "dmd2" in name and not is_qwen_or_flux:
+    if (
+        "dmd2" in name
+        and not is_qwen_name
+        and not is_other_arch
+        and header_arch in ("unknown", "sdxl")
+    ):
         steps = 8 if "8step" in compact else 4
         return {
             "path": path,
@@ -587,7 +614,12 @@ def classify_lora_meta(
             "quantization": quant or extract_quant_from_name(path),
             "sizeBytes": size_bytes,
         }
-    if "lightning" in name and not is_qwen_or_flux:
+    if (
+        "lightning" in name
+        and not is_qwen_name
+        and not is_other_arch
+        and header_arch in ("unknown", "sdxl")
+    ):
         steps = 4 if "4step" in compact else 8
         return {
             "path": path,
@@ -600,11 +632,10 @@ def classify_lora_meta(
             "sizeBytes": size_bytes,
         }
 
-    is_qwen_hint = not is_sdxl and (
-        header_arch == "qwen_image"
-        or is_qwen_name
-        or ("turbo" in name and not is_flux_or_z)
-        or name.startswith("demo")
+    is_qwen_hint = (
+        not is_sdxl
+        and not is_other_arch
+        and (header_arch == "qwen_image" or is_qwen_name or name.startswith("demo"))
     )
     if is_qwen_hint and "4step" in compact:
         return {
@@ -639,10 +670,12 @@ def classify_lora_meta(
         arch = "z_image"
     elif "flux" in name:
         arch = "flux"
-    elif "sd3" in name:
+    elif is_sd3:
         arch = "sd3"
-    elif "sd15" in compact or "sd1.5" in name:
+    elif is_sd15:
         arch = "sd15"
+    elif is_sd2:
+        arch = "sd2"
     else:
         arch = "unknown"
 
@@ -653,6 +686,7 @@ def classify_lora_meta(
         "flux": "flux",
         "sd3": "sd3",
         "sd15": "sd15",
+        "sd2": "sd2",
     }
     return {
         "path": path,
@@ -692,7 +726,17 @@ def inspect_component(
     size_bytes: int | None = (
         int(entry["size"]) if isinstance(entry.get("size"), int) else None
     )
-    local_size, hdr = _inspect_local_file(entry.get("path"), trusted_roots)
+    raw_path = entry.get("path")
+    if not raw_path and trusted_roots:
+        for root in trusted_roots:
+            cand = root / clean
+            try:
+                if cand.is_file():
+                    raw_path = str(cand)
+                    break
+            except OSError:
+                continue
+    local_size, hdr = _inspect_local_file(raw_path, trusted_roots)
     if local_size is not None:
         size_bytes = local_size
 
@@ -701,6 +745,7 @@ def inspect_component(
     role = "unknown"
     arch = "unknown"
     llm_variant: str | None = None
+    llm_size_label: str | None = None
     emb_len: int | None = None
     proj_dim: int | None = None
     latent_ch: int | None = None
@@ -708,6 +753,7 @@ def inspect_component(
     lora_role = None
     accel_kind = None
     accel_steps = None
+    model_variant: str | None = None
 
     # 1. Inspect binary header evidence (highest accuracy)
     if hdr.get("format") == "gguf":
@@ -718,10 +764,13 @@ def inspect_component(
         g_arch = str(kv.get("general.architecture") or "").lower()
         g_type = str(kv.get("general.type") or "").lower()
         g_size = str(kv.get("general.size_label") or "").lower()
+        g_name = str(kv.get("general.name") or kv.get("general.basename") or "").lower()
         has_vision = bool(kv.get("clip.has_vision_encoder"))
         proj_type = str(kv.get("clip.projector_type") or "").lower()
-        if isinstance(kv.get("clip.vision.projection_dim"), int):
-            proj_dim = kv["clip.vision.projection_dim"]
+        for pk in ("clip.vision.projection_dim", "clip.projection_dim"):
+            if isinstance(kv.get(pk), int):
+                proj_dim = kv[pk]
+                break
         for k, v in kv.items():
             if k.endswith(".embedding_length") and isinstance(v, int):
                 emb_len = v
@@ -741,16 +790,26 @@ def inspect_component(
         elif g_arch.startswith("flux"):
             role = "diffusion_model"
             arch = "flux"
+            model_variant = _detect_model_variant(
+                f"{g_arch} {g_name} {g_size} {stem_low}"
+            )
         elif g_arch in ("sdxl", "sd3", "sd1", "sd2", "wan", "chroma"):
             role = "diffusion_model"
             arch = "sd15" if g_arch == "sd1" else g_arch
+            model_variant = _detect_model_variant(
+                f"{g_arch} {g_name} {g_size} {stem_low}"
+            )
         elif g_arch in ("qwen3vl", "qwen2vl", "qwen25vl", "qwen2_vl"):
             role = "llm"
             arch = "qwen_image"
             llm_variant = "qwen3vl" if "3" in g_arch else "qwen2vl"
+            if g_size:
+                llm_size_label = g_size
         elif g_arch in ("qwen3", "qwen2"):
             role = "llm"
             llm_variant = f"{g_arch}_{g_size}" if g_size else g_arch
+            if g_size:
+                llm_size_label = g_size
             # Pure non-VL Qwen3-4B is used by Z-Image / FLUX.2 Klein
             if g_arch == "qwen3":
                 arch = "z_image"
@@ -759,6 +818,8 @@ def inspect_component(
         elif g_arch in ("llama", "mistral", "gemma", "gemma2", "gemma3"):
             role = "llm"
             llm_variant = g_arch
+            if g_size:
+                llm_size_label = g_size
 
     elif hdr.get("format") == "safetensors":
         quant = _norm_quant(hdr.get("dtype"))
@@ -775,7 +836,12 @@ def inspect_component(
             role = "tae"
             latent_ch = int(hdr["tae_dec0_shape"][1])
             if latent_ch == 4:
-                arch = "sdxl"
+                if "taesdxl" in compact or "sdxl" in compact:
+                    arch = "sdxl"
+                elif "taesd" in compact:
+                    arch = "sd15"
+                else:
+                    arch = "sd_4ch"
             elif latent_ch == 16:
                 arch = "flux"
             elif latent_ch == 64:
@@ -874,23 +940,32 @@ def inspect_component(
             else:
                 role = "llm"
 
-    # Refine LLM variant from filename when headers unavailable
-    if role in ("llm", "vision_projector") and llm_variant is None:
-        if "qwen3vl" in compact or "qwen3-vl" in stem_low or "qwen3_vl" in stem_low:
-            llm_variant = "qwen3vl"
-        elif "qwen2vl" in compact or "qwen25vl" in compact or "qwen2.5vl" in compact:
-            llm_variant = "qwen2vl"
-        elif "qwen3" in compact:
-            m_sz = re.search(r"(\d+b)", compact)
-            llm_variant = f"qwen3_{m_sz.group(1)}" if m_sz else "qwen3"
-        elif "qwen2" in compact:
-            llm_variant = "qwen2"
-        elif "llama" in compact:
-            llm_variant = "llama"
-        elif "mistral" in compact:
-            llm_variant = "mistral"
-        elif "gemma" in compact:
-            llm_variant = "gemma"
+    # Refine LLM variant & size label from filename when headers unavailable
+    if role in ("llm", "vision_projector"):
+        if llm_size_label is None:
+            m_sz = re.search(r"(?<![a-z0-9])(\d+(?:\.\d+)?b)(?![a-z0-9])", stem_low)
+            if m_sz:
+                llm_size_label = m_sz.group(1).lower()
+        if llm_variant is None:
+            if "qwen3vl" in compact or "qwen3-vl" in stem_low or "qwen3_vl" in stem_low:
+                llm_variant = "qwen3vl"
+            elif (
+                "qwen2vl" in compact or "qwen25vl" in compact or "qwen2.5vl" in compact
+            ):
+                llm_variant = "qwen2vl"
+            elif "qwen3" in compact:
+                llm_variant = f"qwen3_{llm_size_label}" if llm_size_label else "qwen3"
+            elif "qwen2" in compact:
+                llm_variant = "qwen2"
+            elif "llama" in compact:
+                llm_variant = "llama"
+            elif "mistral" in compact:
+                llm_variant = "mistral"
+            elif "gemma" in compact:
+                llm_variant = "gemma"
+
+    if role in ("diffusion_model", "checkpoint") and model_variant is None:
+        model_variant = _detect_model_variant(stem_low)
 
     # Refine architecture from filename if still unknown
     if arch == "unknown":
@@ -949,6 +1024,7 @@ def inspect_component(
         role=role,
         architecture=arch,
         llm_variant=llm_variant,
+        llm_size_label=llm_size_label,
         embedding_length=emb_len,
         projection_dim=proj_dim,
         latent_channels=latent_ch,
@@ -957,7 +1033,56 @@ def inspect_component(
         lora_role=lora_role,
         accel_kind=accel_kind,
         accel_steps=accel_steps,
+        model_variant=model_variant,
     )
+
+
+def _detect_model_variant(text: str) -> str | None:
+    low = text.lower()
+    compact = re.sub(r"[-_\s]+", "", low)
+    if "flux" in low:
+        if "klein" in low:
+            is_base = "base" in low
+            if "9b" in compact:
+                return "flux2-klein-base-9b" if is_base else "flux2-klein-9b"
+            if "4b" in compact:
+                return "flux2-klein-base-4b" if is_base else "flux2-klein-4b"
+            if "flux3" in compact:
+                return "flux3-klein-base" if is_base else "flux3-klein"
+            return None
+        if "flux2" in compact or "flux.2" in low:
+            if "dev" in low:
+                return "flux2-dev"
+            return None
+        if "schnell" in low:
+            return "flux1-schnell"
+        if "kontext" in low:
+            return "flux1-kontext"
+        if "fill" in low:
+            return "flux1-fill"
+        if "canny" in low:
+            return "flux1-canny"
+        if "depth" in low:
+            return "flux1-depth"
+        if "dev" in low:
+            return "flux1-dev"
+        return None
+    if "sd3" in compact or "sd3.5" in low:
+        if "35" in compact or "3.5" in low:
+            if "large" in low:
+                return "sd35-large"
+            if "medium" in low:
+                return "sd35-medium"
+            return None
+        if "medium" in low:
+            return "sd3-medium"
+        return None
+    if "sd2" in compact:
+        if "512" in low:
+            return "sd2-512-checkpoint"
+        if "768" in low:
+            return "sd2-768-checkpoint"
+    return None
 
 
 def infer_recipe_architecture(
@@ -1021,10 +1146,15 @@ def infer_recipe_architecture(
         elif profile_key in ("wai", "wai_dmd2", "janku", "janku_dmd2", "dmd2"):
             arch = "sdxl"
 
-    # 3. Infer LLM variant expectation from llm slot label / architecture / bound llm
+    # 3. Infer LLM variant & size/dimension expectation from llm slot / bound llm / arch
     llm_label = str((slots.get("llm") or {}).get("label") or "").lower()
+    llm_size_label = None
+    llm_emb_len = None
     if infos and isinstance(models.get("llm"), str) and models["llm"] in infos:
-        llm_variant = infos[models["llm"]].llm_variant
+        bound_llm = infos[models["llm"]]
+        llm_variant = bound_llm.llm_variant
+        llm_size_label = bound_llm.llm_size_label
+        llm_emb_len = bound_llm.embedding_length
     if llm_variant is None:
         if "qwen 3 vl" in llm_label or "qwen3vl" in llm_label or arch == "qwen_image":
             llm_variant = "qwen3vl"
@@ -1038,6 +1168,21 @@ def infer_recipe_architecture(
             llm_variant = "mistral"
         elif "gemma" in llm_label:
             llm_variant = "gemma"
+    if llm_size_label is None:
+        m_lbl_sz = re.search(
+            r"(?<![a-z0-9])(\d+(?:\.\d+)?b)(?![a-z0-9])", f"{llm_label} {rid}"
+        )
+        if m_lbl_sz:
+            llm_size_label = m_lbl_sz.group(1).lower()
+        elif arch == "z_image":
+            llm_size_label = "4b"
+        elif arch == "qwen_image":
+            llm_size_label = "8b"
+    if llm_emb_len is None:
+        if arch == "z_image" and llm_size_label == "4b":
+            llm_emb_len = 2560
+        elif arch == "qwen_image" and llm_size_label == "8b":
+            llm_emb_len = 4096
 
     # 4. Decoder family expectations
     if arch in ("z_image", "flux", "chroma"):
@@ -1046,9 +1191,12 @@ def infer_recipe_architecture(
     elif arch == "qwen_image":
         vae_arch = "qwen_image"
         tae_arch = "qwen_image"
-    elif arch in ("sdxl", "sd15", "sd2"):
+    elif arch == "sdxl":
         vae_arch = "sdxl"
         tae_arch = "sdxl"
+    elif arch in ("sd15", "sd2"):
+        vae_arch = "sdxl"
+        tae_arch = "sd15"
     elif arch == "sd3":
         vae_arch = "sd3"
         tae_arch = "sd3"
@@ -1067,6 +1215,8 @@ def infer_recipe_architecture(
         recipe_id=str(recipe.get("id") or ""),
         architecture=arch,
         llm_variant=llm_variant,
+        llm_size_label=llm_size_label,
+        llm_embedding_length=llm_emb_len,
         vae_arch=vae_arch,
         tae_arch=tae_arch,
         brand=brand,
@@ -1126,11 +1276,26 @@ def evaluate_slot_option(
             and info.architecture != target.architecture
         ):
             return False, -80, "wrongArchitecture"
+        # Hard gate: known projector dim MUST match known text encoder embedding length
+        if (
+            selected_llm
+            and selected_llm.embedding_length is not None
+            and info.projection_dim is not None
+            and selected_llm.embedding_length != info.projection_dim
+        ):
+            return False, -120, "dimMismatch"
+        if (
+            selected_llm
+            and selected_llm.llm_variant
+            and info.llm_variant
+            and selected_llm.llm_variant.split("_")[0] != info.llm_variant.split("_")[0]
+        ):
+            return False, -110, "wrongEncoderArch"
         score += 60
         if (
             selected_llm
-            and selected_llm.embedding_length
-            and info.projection_dim
+            and selected_llm.embedding_length is not None
+            and info.projection_dim is not None
             and selected_llm.embedding_length == info.projection_dim
         ):
             score += 40
@@ -1157,7 +1322,7 @@ def evaluate_slot_option(
             if info.llm_variant and "vl" in info.llm_variant:
                 score += 65
         elif target.llm_variant and target.llm_variant.startswith("qwen3"):
-            # Pure Qwen3 (e.g. Z-Image 4B) must not accept Qwen3VL 8B
+            # Pure Qwen3 (e.g. Z-Image 4B / FLUX.2 Klein) must not accept Qwen3VL
             if info.llm_variant and "vl" in info.llm_variant:
                 return False, -90, "wrongEncoderArch"
             if info.llm_variant and not info.llm_variant.startswith("qwen3"):
@@ -1168,6 +1333,19 @@ def evaluate_slot_option(
             if not info.llm_variant.startswith(target.llm_variant):
                 return False, -90, "wrongEncoderArch"
             score += 60
+        # Hard gate on known embedding length / parameter size (e.g. 0.6B/8B vs 4B on Z-Image)
+        if (
+            target.llm_embedding_length is not None
+            and info.embedding_length is not None
+            and info.embedding_length != target.llm_embedding_length
+        ):
+            return False, -110, "wrongEncoderSize"
+        if (
+            target.llm_size_label is not None
+            and info.llm_size_label is not None
+            and info.llm_size_label != target.llm_size_label
+        ):
+            return False, -105, "wrongEncoderSize"
         if (
             info.architecture == target.architecture
             and target.architecture != "unknown"
@@ -1243,11 +1421,19 @@ def evaluate_slot_option(
         if info.role != "tae" and info.category != "vae_approx":
             return False, -150, "vaeInTaeSlot"
         if target.tae_arch == "sdxl":
-            if info.architecture not in ("sdxl", "sd15", "sd2", "unknown"):
+            # Reject pure SD1.5 taesd on SDXL; accept sdxl, generic 4ch, or unknown 4ch
+            if info.architecture not in ("sdxl", "sd_4ch", "unknown"):
                 return False, -100, "wrongTaeArch"
             if info.latent_channels is not None and info.latent_channels != 4:
                 return False, -100, "wrongTaeArch"
-            if info.architecture == "sdxl":
+            if info.architecture in ("sdxl", "sd_4ch"):
+                score += 65
+        elif target.tae_arch == "sd15":
+            if info.architecture not in ("sd15", "sd_4ch", "unknown"):
+                return False, -100, "wrongTaeArch"
+            if info.latent_channels is not None and info.latent_channels != 4:
+                return False, -100, "wrongTaeArch"
+            if info.architecture in ("sd15", "sd_4ch"):
                 score += 65
         elif target.tae_arch == "qwen_image":
             if info.architecture != "qwen_image":
@@ -1326,13 +1512,45 @@ def evaluate_lora_option(
     return True, score, None
 
 
+def compatibility_status(
+    target: TargetContext,
+    slot_id: str,
+    info: ComponentInfo,
+    *,
+    compatible: bool,
+    recipe_default: str | None = None,
+) -> str:
+    """Return 'compatible', 'unknown', or 'incompatible' so unverified files aren't marked verified."""
+    if not compatible:
+        return "incompatible"
+    if info.id.startswith("DEMO"):
+        return "compatible"
+    if recipe_default and info.id == recipe_default:
+        return "compatible"
+    if info.id in target.peer_defaults.get(slot_id, ()):
+        return "compatible"
+    if slot_id in ("clip_l", "clip_g", "t5xxl"):
+        return "compatible" if info.role == slot_id else "unknown"
+    if slot_id in ("llm_vision", "clip_vision"):
+        if info.architecture != "unknown" or info.projection_dim is not None:
+            return "compatible"
+        return "unknown"
+    if slot_id == "lora":
+        return "compatible" if info.architecture != "unknown" else "unknown"
+    if info.architecture != "unknown":
+        return "compatible"
+    return "unknown"
+
+
 def option_dict(
     info: ComponentInfo,
     *,
     compatible: bool,
     recommended: bool,
     reason: str | None,
+    compat_status: str | None = None,
 ) -> dict[str, Any]:
+    status = compat_status or ("compatible" if compatible else "incompatible")
     out: dict[str, Any] = {
         "id": info.id,
         "name": info.name,
@@ -1341,9 +1559,18 @@ def option_dict(
         "architecture": info.architecture,
         "role": info.role,
         "compatible": compatible,
+        "compatibilityStatus": status,
         "recommended": recommended,
         "reason": reason,
     }
+    if info.embedding_length is not None:
+        out["embeddingLength"] = info.embedding_length
+    if info.projection_dim is not None:
+        out["projectionDim"] = info.projection_dim
+    if info.llm_variant is not None:
+        out["llmVariant"] = info.llm_variant
+    if info.llm_size_label is not None:
+        out["llmSizeLabel"] = info.llm_size_label
     if info.role == "lora":
         out["path"] = info.id
         out["loraRole"] = info.lora_role
@@ -1359,8 +1586,8 @@ def discover_extra_recipes(
 ) -> list[tuple[str, str, dict[str, Any]]]:
     """Discover newly installed models/user recipes beyond built-in profiles.
 
-    Avoids duplicating models already covered by built-in profiles (e.g. resolution-only
-    variants pointing at the same primary diffusion model).
+    Uses exact variant matching for multi-variant families (e.g. FLUX Dev vs Schnell vs Klein)
+    so incompatible steps/encoders are never bound silently.
     """
     covered_primary: set[str] = set()
     covered_recipes: set[str] = set()
@@ -1384,19 +1611,15 @@ def discover_extra_recipes(
             continue
         if primary in covered_primary:
             continue
-        # Only expose recipes whose required slots exist in the catalog
         profile_id = f"recipe_{re.sub(r'[^a-zA-Z0-9_-]+', '_', rid)}"
         display = str(recipe.get("name") or rid)
         covered_primary.add(primary)
         covered_recipes.add(rid)
         discovered.append((profile_id, display, recipe))
 
-    # 2. Uncovered standalone diffusion models or checkpoints mapped to a built-in recipe
-    arch_to_builtin = {
-        "flux": ("flux1-dev", "flux1-schnell"),
-        "sd3": ("sd35-large", "sd35-medium", "sd3-medium"),
+    # 2. Uncovered standalone diffusion models or checkpoints mapped strictly by variant
+    single_arch_builtin = {
         "sd15": ("sd1-checkpoint",),
-        "sd2": ("sd2-768-checkpoint", "sd2-512-checkpoint"),
         "chroma": ("chroma",),
     }
     for fid, info in sorted(infos.items()):
@@ -1404,15 +1627,21 @@ def discover_extra_recipes(
             continue
         if fid in covered_primary:
             continue
-        candidates = arch_to_builtin.get(info.architecture, ())
-        matched_recipe = next(
-            (
-                recipes[r]
-                for r in candidates
-                if r in recipes and "video_frames" not in recipes[r].get("defaults", {})
-            ),
-            None,
-        )
+        matched_recipe = None
+        if info.model_variant and info.model_variant in recipes:
+            cand = recipes[info.model_variant]
+            if "video_frames" not in cand.get("defaults", {}):
+                matched_recipe = cand
+        elif info.architecture in single_arch_builtin:
+            matched_recipe = next(
+                (
+                    recipes[r]
+                    for r in single_arch_builtin[info.architecture]
+                    if r in recipes
+                    and "video_frames" not in recipes[r].get("defaults", {})
+                ),
+                None,
+            )
         if not matched_recipe:
             continue
         slug = re.sub(r"[^a-zA-Z0-9]+", "_", Path(strip_dir_prefix(fid)).stem).strip(

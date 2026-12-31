@@ -244,9 +244,20 @@ export function Gallery({
     if (!window.confirm(t("confirmDeleteForever"))) return;
     try {
       const res = await api(base + item.id, { method: "DELETE" });
+      if (res.status === 409) {
+        fail("notInTrash");
+        reload((v) => v + 1);
+        return;
+      }
+      if (res.status === 503) {
+        fail("purgeIncomplete");
+        reload((v) => v + 1);
+        return;
+      }
       if (!res.ok) throw Error();
       pick([]);
       if (selected === item.id) select("");
+      fail("");
       reload((v) => v + 1);
     } catch {
       fail("commandError");
@@ -260,9 +271,15 @@ export function Gallery({
         base + "trash?mode=" + encodeURIComponent(scope),
         { method: "DELETE" },
       );
+      if (res.status === 503) {
+        fail("purgeIncomplete");
+        reload((v) => v + 1);
+        return;
+      }
       if (!res.ok) throw Error();
       pick([]);
       select("");
+      fail("");
       reload((v) => v + 1);
     } catch {
       fail("commandError");

@@ -451,11 +451,13 @@ def test_history_cleanup_trash_blocks_image_and_permanent_delete(tmp_path, monke
         assert q_j1_trashed["trashed"] is True
         assert q_j1_trashed["hasImage"] is False
 
-        # Untrashing restores access
+        # Untrashing restores access; deleting a non-trashed image MUST return 409
         assert c.patch(f"/api/gallery/{j1}", json={"trash": False}).status_code == 204
         assert c.get(f"/api/jobs/{j1}/image").status_code == 200
+        assert c.delete(f"/api/gallery/{j1}").status_code == 409
 
-        # Permanently deleting j1 from gallery removes files, DB row, and queue entry!
+        # Permanently deleting a trashed image removes files, DB row, and queue entry!
+        assert c.patch(f"/api/gallery/{j1}", json={"trash": True}).status_code == 204
         store = main.app.state.store
         assert store.image(j1).is_file()
         assert c.delete(f"/api/gallery/{j1}").status_code == 204

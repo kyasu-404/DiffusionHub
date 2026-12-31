@@ -54,6 +54,11 @@ type ServerInfo = {
   vaeTilingLocked: boolean;
   fp16Enabled: boolean | null;
   activeJobs: number;
+  gpuBlock?: {
+    reason: string;
+    jobId?: string | null;
+    engineId?: string | null;
+  } | null;
   engines: EngineBuild[];
   models: ModelAvailability[];
   storage: {
@@ -184,6 +189,12 @@ export function ServerStatus() {
             {info.problem && (
               <p className="warning" role="status">
                 {t(info.problem)}
+              </p>
+            )}
+            {info.gpuBlock && (
+              <p className="warning" role="alert">
+                {t("gpuBlockedBanner")}: {t(info.gpuBlock.reason, { defaultValue: info.gpuBlock.reason })}
+                {info.gpuBlock.engineId ? ` (#${info.gpuBlock.engineId})` : ""}
               </p>
             )}
             <div className="serverList">

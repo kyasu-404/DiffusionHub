@@ -2,16 +2,19 @@
 
 import hashlib
 import json
+import logging
 from io import BytesIO
 from threading import BoundedSemaphore
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from .history import ID, PNG_LIMIT, atomic, clean_png, read
 
+log = logging.getLogger(__name__)
 thumbnail_slots = BoundedSemaphore(2)
 router = APIRouter(prefix="/api/gallery")
 
@@ -163,7 +166,11 @@ def edit(request: Request, key: str, change: Edit):
                 (key, change.remove),
             )
         if change.trash is not None:
-            db.execute("UPDATE queue SET revision=revision+1")
+            db.execute(
+                "UPDATE queue SET revision=revision+1, gallery_revision=gallery_revision+1"
+            )
+        else:
+            db.execute("UPDATE queue SET gallery_revision=gallery_revision+1")
     return Response(status_code=204)
 
 
@@ -178,10 +185,17 @@ def _purge_items(store, db, keys: list[str]) -> list[str]:
     )
     purged: list[str] = []
     for key in keys:
-        row = db.execute("SELECT id, job_id FROM gallery WHERE id=?", (key,)).fetchone()
-        if not row:
+        row = db.execute(
+            "SELECT id, job_id, digest, trash FROM gallery WHERE id=?", (key,)
+        ).fetchone()
+        if not row or not row["trash"]:
             continue
         job_id = row["job_id"]
+        db.execute(
+            """INSERT OR REPLACE INTO gallery_purges(id, digest, completed, last_error)
+            VALUES(?, ?, 0, NULL)""",
+            (key, row["digest"]),
+        )
         db.execute("DELETE FROM memberships WHERE image_id=?", (key,))
         db.execute("DELETE FROM gallery WHERE id=?", (key,))
         if has_legacy:
@@ -197,24 +211,72 @@ def _purge_items(store, db, keys: list[str]) -> list[str]:
                     db.execute("DELETE FROM legacy_jobs WHERE id=?", (job_id,))
         purged.append(key)
     if purged:
-        db.execute("UPDATE queue SET revision=revision+1")
+        db.execute(
+            "UPDATE queue SET revision=revision+1, gallery_revision=gallery_revision+1"
+        )
     return purged
 
 
-def _unlink_media_files(store, keys: list[str]) -> None:
-    for key in keys:
-        if not ID.fullmatch(key):
-            continue
-        for path in (
-            store.image(key),
-            store.image(key).with_suffix(".json"),
-            store.thumbs / (key + ".webp"),
-        ):
-            try:
-                if not path.is_symlink():
-                    path.unlink(missing_ok=True)
-            except OSError:
-                pass
+def _unlink_single(store, key: str) -> str | None:
+    """Delete media/sidecar/thumbnail files for key. Return error string if any file remains."""
+    if not ID.fullmatch(key):
+        return "Invalid ID"
+    errors: list[str] = []
+    for path in (
+        store.image(key),
+        store.image(key).with_suffix(".json"),
+        store.thumbs / (key + ".webp"),
+    ):
+        try:
+            if path.is_symlink():
+                errors.append(f"symlink:{path.name}")
+                continue
+            if path.exists():
+                path.unlink()
+            if path.exists():
+                errors.append(f"remains:{path.name}")
+        except OSError as exc:
+            errors.append(f"{path.name}:{exc}")
+    return "; ".join(errors) if errors else None
+
+
+def reconcile_purges(
+    store, keys: list[str] | None = None
+) -> tuple[list[str], list[str]]:
+    """Retry file deletion for pending tombstones. Returns (completed_ids, pending_ids)."""
+    with store.connect() as db:
+        has_table = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gallery_purges'"
+            ).fetchone()
+            is not None
+        )
+        if not has_table:
+            return [], []
+        if keys is not None:
+            targets = list(keys)
+        else:
+            targets = [
+                r["id"]
+                for r in db.execute(
+                    "SELECT id FROM gallery_purges WHERE completed=0"
+                ).fetchall()
+            ]
+    completed: list[str] = []
+    pending: list[str] = []
+    for key in targets:
+        err = _unlink_single(store, key)
+        if err is None:
+            completed.append(key)
+        else:
+            log.warning("Deferred gallery purge for %s: %s", key, err)
+            pending.append(key)
+        with store.connect(write=True) as db:
+            db.execute(
+                "UPDATE gallery_purges SET completed=?, last_error=? WHERE id=?",
+                (1 if err is None else 0, err, key),
+            )
+    return completed, pending
 
 
 @router.delete("/trash")
@@ -232,17 +294,30 @@ def empty_trash(
             rows = db.execute("SELECT id FROM gallery WHERE trash=1").fetchall()
         keys = [r["id"] for r in rows]
         purged = _purge_items(store, db, keys)
-    _unlink_media_files(store, purged)
-    return {"deleted": len(purged)}
+    completed, pending = reconcile_purges(store, purged)
+    if pending:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "purgeIncomplete",
+                "deleted": len(completed),
+                "pending": len(pending),
+            },
+        )
+    return {"deleted": len(completed), "pending": 0}
 
 
 @router.delete("/{key}")
 def delete_item(request: Request, key: str):
     store = request.app.state.store
     with store.connect(write=True) as db:
-        lookup(db, key)
+        row = lookup(db, key)
+        if not row["trash"]:
+            raise HTTPException(409, "notInTrash")
         purged = _purge_items(store, db, [key])
-    _unlink_media_files(store, purged)
+    _completed, pending = reconcile_purges(store, purged)
+    if pending:
+        raise HTTPException(503, "purgeIncomplete")
     return Response(status_code=204)
 
 
@@ -250,6 +325,17 @@ def original(store, key, *, allow_unindexed=False):
     if not ID.fullmatch(key):
         raise HTTPException(404)
     with store.connect() as db:
+        has_purges = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gallery_purges'"
+            ).fetchone()
+            is not None
+        )
+        if (
+            has_purges
+            and db.execute("SELECT 1 FROM gallery_purges WHERE id=?", (key,)).fetchone()
+        ):
+            raise HTTPException(404)
         row = db.execute("SELECT digest FROM gallery WHERE id=?", (key,)).fetchone()
         if not row and not allow_unindexed:
             raise HTTPException(404)

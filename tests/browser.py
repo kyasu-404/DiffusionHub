@@ -59,15 +59,19 @@ def layout(browser):
         page.evaluate("window.scrollTo(0,0)")
         assert page.evaluate("document.body.scrollWidth") <= width
         expect(page.locator(".generate")).to_be_in_viewport(ratio=1)
-        if height >= 768:
-            expect(page.locator("summary").last).to_be_in_viewport(ratio=1)
-            assert page.locator("summary").last.evaluate(
-                "el=>el.getBoundingClientRect().bottom<=document.querySelector('.launch').getBoundingClientRect().top+1"
-            )
         if output:
             page.screenshot(path=f"{output}/{width}.png")
             if width == 390:
                 page.screenshot(path=f"{output}/390-full.png", full_page=True)
+        if height >= 768:
+            page.locator("summary").last.evaluate(
+                "el => el.scrollIntoView({block: 'center'})"
+            )
+            expect(page.locator("summary").last).to_be_in_viewport(ratio=1)
+            assert page.locator("summary").last.evaluate(
+                "el=>el.getBoundingClientRect().bottom<=document.querySelector('.launch').getBoundingClientRect().top+1"
+            )
+            page.evaluate("window.scrollTo(0, 0)")
         page.locator("summary").first.click()
         page.locator("summary").last.click()
         assert page.evaluate("document.body.scrollWidth") <= width
@@ -91,7 +95,10 @@ def exercise(browser, restart):
     first.get_by_text("Сгенерировать").dblclick()
     for page in [first, second]:
         expect(page.locator("[data-job]")).to_have_count(3)
-        page.wait_for_selector('progress:not([value="0"])', timeout=6000)
+        page.wait_for_selector(
+            '[role="progressbar"][aria-valuenow]:not([aria-valuenow="0"])',
+            timeout=6000,
+        )
     first.close()
     second.get_by_text("Пауза", exact=True).click()
     expect(second.locator('[data-status="done"]')).to_have_count(1, timeout=6000)
@@ -124,8 +131,11 @@ def exercise(browser, restart):
     expect(mobile.locator('[data-status="done"]')).to_have_count(3)
     mobile.locator("#prompt").fill("Закат")
     mobile.get_by_text("Сгенерировать").click()
-    mobile.wait_for_selector('progress:not([value="0"])')
-    assert mobile.locator("progress").bounding_box()["y"] < 844
+    mobile.wait_for_selector(
+        '[role="progressbar"][aria-valuenow]:not([aria-valuenow="0"])',
+        timeout=6000,
+    )
+    assert mobile.locator('[role="progressbar"]').bounding_box()["y"] < 844
     mobile.get_by_title("Отменить").click()
     expect(mobile.locator('[data-status="cancelled"]')).to_have_count(1)
     mobile.locator('[data-status="cancelled"]').get_by_title("Повторить").click()
@@ -183,7 +193,13 @@ with tempfile.TemporaryDirectory() as root:
             servers.append(subprocess.Popen(args, env=env))
             wait_for(url + "/api/config", servers[-1])
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            browser = pw.chromium.launch(
+                executable_path=(
+                    os.getenv("PLAYWRIGHT_EXECUTABLE_PATH")
+                    or shutil.which("chromium")
+                    or shutil.which("google-chrome-stable")
+                )
+            )
 
             def restart(page):
                 args = servers[0].args

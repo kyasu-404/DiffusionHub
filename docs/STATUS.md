@@ -11,6 +11,7 @@
 | UI + Vega | Переключение сервера `hs` на `vega-current`, доработки UI/UX и исправление метрик бенчмарков | Выполнен |
 | Code review | Исправление всех 19 замечаний ревью (`P1-01..P1-02`, `P2-01..P2-15`, `P3-01..P3-02`), деплой `0.1.5-review-fixes` | Выполнен |
 | UX + Компоненты | Доработки UX (история, пропорции, SSE-галерея, миниатюры, навигация, компактный мониторинг, «Сервер», длительность) и автоподбор компонентов моделей, деплой `0.1.6-ux-components` | Выполнен |
+| Повторное ревью + CI | Исправление всех замечаний повторного ревью v0.1.6 (`P1`, `P2-1..P2-11`, `P3`), починка `tests/browser.py` и GitHub CI, деплой `0.1.7-review-fixes` | Выполнен |
 
 ## Проверено
 
@@ -137,12 +138,42 @@
   - `PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable uv run --locked python -m pytest -q tests/browser_acceptance.py tests/browser_review_fixes.py tests/browser_gallery.py tests/browser_external.py tests/browser_ux_components.py` — **6 passed in 47.01s** (включая новый `tests/browser_ux_components.py` для всех 8 UX-пунктов, мобильной ширины 390 px, RU/EN и умного подбора компонентов).
   - Развёрнут релиз `0.1.6-ux-components` (`sudo bash deploy/install.sh --source /home/kyasu/dh-work --version 0.1.6-ux-components`): `diffusionhub.service` `active`, `uvicorn` слушает `192.168.0.100:8000`, `vega-current/bin/sd-server` — `127.0.0.1:8370`, `SHA256SUMS` (`vega-current`, `vanilla`) `OK`, SQLite `user_version=8` + `integrity_check=ok`, `GET / -> 200`, `GET /api/auth -> 200`, 0 ошибок в `journalctl` и консоли Chrome; на реальных весах `hs` подтверждён корректный автоподбор для `qwen`, `wai`, `janku`, `zimage` и корректный ответ `/api/server`.
 
+### 9. Исправление замечаний повторного ревью v0.1.6 и починка CI (`0.1.7-review-fixes`)
+- **P1 — Защитная копия при откате (`deploy/install.sh`):** в `backup_db()` добавлены явные проверки (`mkdir`, `python3` online backup через `if ! python3 ...`, наличие `database.sqlite3` + `metadata.json`, `verify_sqlite_backup`), исключающие пропуск ошибок внутри `if ! safety_backup="$(backup_db ...)"`; в `do_rollback()` добавлена внешняя проверка существования, `metadata.json` и `verify_sqlite_backup` перед `restore_db_atomic` с восстановлением сервиса и выходом `1` без изменения текущей БД при ошибке.
+- **P2-1, P2-2, P2-3, P2-9 — Атомарное удаление, защита корзины, сохранность истории и независимый `galleryRevision` (`backend/migrations/009.sql`, `backend/gallery.py`, `backend/history.py`, `backend/store.py`, `backend/main.py`, `web/src/Gallery.tsx`, `web/src/Queue.tsx`):**
+  - Добавлена таблица `gallery_purges` (долговечные tombstones) и колонка `queue.gallery_revision`.
+  - `DELETE /api/gallery/{id}` атомарно проверяет `trash=1` (возвращает `409 notInTrash` при конфликте с другой вкладкой и обновляет список), записывает tombstone в транзакции и при ошибке `unlink` возвращает `503 purgeIncomplete`; `reconcile_purges()` повторяет очистку при старте и перед `history.restore()`, а `restore()` и `original()` блокируют возврат удалённых PNG по `id`/`sha256`.
+  - `clear_history` всегда архивирует `done` (`archived=1`) без удаления `jobs`/`legacy_jobs`, не трогает `review` и активные задания; `remove` возвращает `409 unresolvedReview` для `review`; `backfill` читает `legacy_jobs` потоково с проверкой `length(png) <= PNG_LIMIT` до загрузки BLOB.
+  - Каждая мутация галереи увеличивает `queue.gallery_revision`, пробуждая SSE `/api/events` и `Queue.tsx` независимо от окна последних 50 заданий.
+- **P2-4, P2-7 — Персистентная блокировка GPU и единый каталог для CLI-бенчмарков (`backend/lease.py`, `backend/benchmark.py`, `backend/main.py`):**
+  - `ExecutionLease` атомарно сохраняет состояние блокировки в `<lock>.block.json` (`fsync` + `os.replace`, fail-closed при повреждении), доступное между процессами и рестартами.
+  - Неопределённый `POST` (`EngineError.uncertain`) в `_exec_real_server` переводит прогон в `stop_unconfirmed=True` (`uncertainSubmit`) и блокирует GPU; `_queue_busy()` учитывает неразобранные `review`; `POST /api/queue {action:"resume"}` сверяет удалённый `engine_id` на `sd-server` и отказывает (`409 stopUnconfirmed`), пока задача не завершится.
+  - `_resolve_model_cli_args()` переведён на единый инспектор `backend/components.py` (`_scan_cli_catalog`, `_pick_cli_slot`, `_pick_cli_lora`), поддерживающий переименованные GGUF/safetensors по заголовкам и `req.components` с записью ID и имён файлов в эффективные метаданные.
+- **P2-5, P2-6, P2-8 — Жёсткие проверки совместимости, точный выбор вариантов FLUX и честность пресетов (`backend/components.py`, `backend/profiles.py`, `web/src/Generation.tsx`, `web/src/i18n.ts`):**
+  - Жёсткие барьеры совместимости: проверка `embedding_length == projection_dim` (`dimMismatch`) и базового семейства `llm_variant` на сервере (`template`/`validate`) и динамически в UI при ручной смене энкодера; проверка размерности/размера LLM (`wrongEncoderSize`, Z-Image отклоняет Qwen3 0.6B/8B); исключение `sd15/sd3-turbo-*step` из Qwen-ускорителей и чистого `taesd` из SDXL; статус `compatibilityStatus: "unknown"` (без отметки `★`) для файлов неизвестной архитектуры; fallback поиска файлов в `trusted_roots`.
+  - `discover_extra_recipes()` сопоставляет варианты `flux1-dev`, `flux1-schnell`, `flux2-klein-4b`/`9b` строго по `_detect_model_variant()` и не подставляет `flux1-dev` для неоднозначных файлов.
+  - В `Generation.tsx` введена единая функция `resolvePreset()`: при отсутствии Full VAE пресеты `Quality`/`Balanced` отключены с подсказкой `Требуется полноценный VAE`, а при наличии только Lightning подпись и применяемые параметры честно указывают `Lightning · 8 ш.`.
+- **P2-10, P2-11, P3 (`backend/server_info.py`, `backend/monitor.py`, `web/src/Monitor.tsx`, `web/src/ServerStatus.tsx`, `tests/browser.py`, `.github/workflows/ci.yml`):**
+  - `server_info.py` проверяет `SHA256SUMS` для **всех** присутствующих бинарников (`sd-server` и `sd-cli`), отклоняет симлинки/выход за каталог, читает пассивные манифесты (`BUILD_INFO.json`/`VERSION`) и никогда не запускает `--version` у неактивных или непроверенных бинарников; дополнительно возвращает `gpuBlock`.
+  - `Sampler.sample()` вычисляет синхронный `swapActivity = swapIn + swapOut` для точного пика в `Monitor.tsx`; расширена подсказка `seedHelp` (RU/EN).
+  - Исправлен `tests/browser.py` (`[role="progressbar"][aria-valuenow]:not([aria-valuenow="0"])`, центрирование `summary.last` при проверке перекрытия `.launch`, поддержка `PLAYWRIGHT_EXECUTABLE_PATH`); в `.github/workflows/ci.yml` добавлены `node --test tests/perf_chart.test.mjs`, `tests/browser_review_fixes.py` и `tests/browser_ux_components.py`.
+- **Проверено на `hs` (`~/dh-work`) и живом сервисе (`0.1.7-review-fixes`):**
+  - `bash -n deploy/install.sh` — OK.
+  - `uvx ruff check backend tests engine` — **All checks passed!**
+  - `uvx ruff format --check backend tests engine` — **40 files left unchanged**.
+  - `npm --prefix web run typecheck` — **0 ошибок**; `node --test tests/perf_chart.test.mjs` — **4/4 passed**; `npm --prefix web run build` — **built in 394ms**.
+  - `uv run --locked pytest -q` — **90 passed in 56.04s** (включая новый регрессионный набор `backend/test_review_v017.py` по всем пунктам P1, P2-1..P2-10, P3).
+  - `PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable uv run --locked python tests/browser.py` — **OK** (`Two clients... PNG OK`, `layout OK 1366×768`, `390×844`, `2048×1152`).
+  - `PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable uv run --locked python -m pytest -q tests/browser_gallery.py tests/browser_external.py tests/browser_acceptance.py tests/browser_review_fixes.py tests/browser_ux_components.py` — **7 passed in 48.88s** (включая новый тест честности пресетов P2-8).
+  - Прогон чистой установки/обновления/отката/удаления из CI (`deploy/install.sh` `--dry-run`, `v1`, `v2`, `--rollback -> v1`, `--uninstall` с сохранением БД и `config.env`) — **PASSED**.
+  - Развёрнут релиз `0.1.7-review-fixes` (`sudo -n bash deploy/install.sh --source /home/kyasu/dh-work --version 0.1.7-review-fixes`): создан проверенный pre-migrate бэкап `0.1.6-ux-components`, `diffusionhub.service` `active`, `uvicorn` слушает `192.168.0.100:8000` (`GET /api/auth` → `200`, unauthenticated `/api/config` → `401`), `vega-current/bin/sd-server` — `127.0.0.1:8370`, `SHA256SUMS` (`vega-current`, `vanilla`) `OK`, SQLite `user_version=9` + `integrity_check=ok` + `gallery_purges` + `queue.gallery_revision`, 0 ошибок в `journalctl`. На живых реальных весах `hs` (`sd-server`) подтверждён точный автоподбор без ошибок для `wai`, `janku`, `qwen` и `zimage`, а также пассивная инвентаризация движков (`SERVER_ENGINES`: `vega-current` активен с версией `400a530`, неактивные сборки не запускались, `checksumOk=true`).
+
 ## Пропущено
 
 - Публикация релиза, `git commit` / `git push` и слияние веток — не выполнялись (ожидают отдельной команды владельца).
-- Повтор заведомо аварийного прогона 1024×1024 без `--vae-tiling` и симуляция перегрева на реальном железе — сознательно пропущены (проверено на фикстурах и fake-сенсоре).
+- Повтор заведомо аварийного прогона 1024×1024 без `--vae-tiling`, симуляция перегрева на реальном железе и параллельная GPU-генерация — сознательно пропущены (проверено на фикстурах и fake-клиентах).
 - Реальная компиляция `vega-current` внутри GitHub Actions — не запускалась (проверено локально через `package_archive` + `sha256sum -c` + `resolve_engine_binary` и проверку workflow-файлов; локальный `vega-current` уже собран и проверен на `hs`).
-- Повторный полный GPU-прогон генерации на реальных весах в рамках `0.1.6-ux-components` не требовался, так как бинарники `vega-current` и протокол `wire_models`/`native_settings` сохранены без регрессий; проверка реального каталога весов (`sd-server`) выполнена напрямую.
+- Повторная полная GPU-генерация на реальных весах в рамках `0.1.7-review-fixes` не запускалась (бинарники `vega-current` и протокол генерации не менялись; реальный каталог весов `wai`/`janku`/`qwen`/`zimage` на живом `sd-server` проверен напрямую).
 
 ## Заблокировано / Ограничения
 
@@ -151,5 +182,5 @@
 
 ## Следующий шаг
 
-1. При желании закоммитить и отправить правки (`0.1.4-zimage` + `0.1.5-review-fixes` + `0.1.6-ux-components`) в GitHub по отдельной команде владельца.
-2. При необходимости отката релиза — выполнить `sudo bash deploy/install.sh --rollback 0.1.5-review-fixes`; для отката только движка на `vanilla` — заменить `DIFFUSIONHUB_ENGINE=vanilla` в `/etc/diffusionhub/config.env` и выполнить `sudo systemctl restart diffusionhub.service`.
+1. При желании закоммитить и отправить исправления (`0.1.7-review-fixes`) в GitHub по отдельной команде владельца (после пуша GitHub CI прогонит обновлённый `tests/browser.py`, все 5 browser pytest-наборов, `perf_chart.test.mjs` и installer smoke-тест).
+2. При необходимости отката релиза — выполнить `sudo bash deploy/install.sh --rollback 0.1.6-ux-components`; для отката только движка на `vanilla` — заменить `DIFFUSIONHUB_ENGINE=vanilla` в `/etc/diffusionhub/config.env` и выполнить `sudo systemctl restart diffusionhub.service`.

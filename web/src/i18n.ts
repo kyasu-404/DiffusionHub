@@ -75,6 +75,16 @@ const ru = {
     "Удалить изображение, миниатюру и метаданные с диска навсегда?",
   confirmEmptyTrash:
     "Очистить корзину и безвозвратно удалить все файлы в ней?",
+  notInTrash:
+    "Изображение уже восстановлено из корзины в другой вкладке. Список обновлён.",
+  purgeIncomplete:
+    "Не удалось полностью удалить файлы с диска. Очистка будет повторена автоматически.",
+  unresolvedReview:
+    "Задание требует проверки на сервере и не может быть удалено из истории.",
+  uncertainSubmit:
+    "Не удалось подтвердить отправку задания движку; GPU заблокирован до проверки.",
+  gpuBlockedBanner:
+    "Запуск новых GPU-операций заблокирован до проверки незавершённой задачи",
   thumbSize: "Размер миниатюр",
   techDetails: "Технические сведения",
   componentsShort: "комп.",
@@ -86,6 +96,7 @@ const ru = {
   restoreRecommendedHelp:
     "Вернуть автоматически подобранные совместимые компоненты для этой модели",
   recommendedTag: "Рекомендуется",
+  unknownCompatTag: "совместимость не подтверждена",
   incompatibleGroup: "Несовместимые (эксперимент)",
   incompatibleComponent: "несовместим",
   incompatibleSelectionTitle: "Выбраны несовместимые компоненты:",
@@ -106,6 +117,10 @@ const ru = {
   compatReason_wrongEncoderSlot: "неподходящий тип энкодера для этого слота",
   compatReason_wrongEncoderArch:
     "несовместимая архитектура текстового энкодера",
+  compatReason_wrongEncoderSize:
+    "неподходящий размер / размерность текстового энкодера для этой модели",
+  compatReason_dimMismatch:
+    "размерность проектора не совпадает с выбранным текстовым энкодером",
   compatReason_taeInVaeSlot: "TAE нельзя выбрать в слоте полноценного VAE",
   compatReason_vaeInTaeSlot: "полноценный VAE нельзя выбрать в слоте TAE",
   compatReason_wrongVaeArch: "VAE от другой архитектуры / числа каналов",
@@ -196,6 +211,9 @@ const ru = {
   presetNeedsQwen4: "Нет ускоряющей LoRA Qwen 4-step",
   presetNeedsQwen8: "Нет ускоряющей LoRA Qwen 8-step",
   presetNeedsSdxlAccel: "Нет ускоряющей LoRA SDXL (DMD2/Lightning)",
+  presetNeedsFullVae: "Требуется полноценный VAE",
+  presetSteps: "{{n}} ш.",
+  presetNoLora: "без LoRA",
   modelDesc_wai: "SDXL · Аниме и иллюстрации",
   modelDesc_janku: "SDXL · Художественный стиль",
   modelDesc_qwen: "GGUF · Фотореализм и текст",
@@ -254,7 +272,7 @@ const ru = {
   auto: "Авто",
   random: "Случайный",
   seedHelp:
-    "Замок фиксирует seed результата или случайный. В серии seed растёт на 1.",
+    "Начальное число генератора шума — один и тот же seed даёт воспроизводимый результат. Замок фиксирует seed; в серии каждый следующий кадр увеличивает seed на 1.",
   lock: "Зафиксировать seed",
   unlock: "Случайный seed при запуске",
   roll: "Выбрать новый seed",
@@ -486,6 +504,16 @@ const en: Record<keyof typeof ru, string> = {
     "Permanently delete this image, thumbnail, and metadata from disk?",
   confirmEmptyTrash:
     "Empty trash and permanently delete all files inside it?",
+  notInTrash:
+    "This image was restored from trash in another tab. The list has been refreshed.",
+  purgeIncomplete:
+    "Could not finish removing files from disk. Cleanup will be retried automatically.",
+  unresolvedReview:
+    "This job still needs verification on the engine and cannot be removed from history.",
+  uncertainSubmit:
+    "Could not confirm job submission to the engine; GPU execution is blocked until verified.",
+  gpuBlockedBanner:
+    "New GPU operations are blocked until the unconfirmed engine job is verified",
   thumbSize: "Thumbnail size",
   techDetails: "Technical details",
   componentsShort: "comp.",
@@ -497,6 +525,7 @@ const en: Record<keyof typeof ru, string> = {
   restoreRecommendedHelp:
     "Restore automatically matched compatible components for this model",
   recommendedTag: "Recommended",
+  unknownCompatTag: "compatibility unverified",
   incompatibleGroup: "Incompatible (experimental)",
   incompatibleComponent: "incompatible",
   incompatibleSelectionTitle: "Incompatible components selected:",
@@ -516,6 +545,10 @@ const en: Record<keyof typeof ru, string> = {
     "this is a text encoder, not a vision projector (mmproj)",
   compatReason_wrongEncoderSlot: "wrong encoder type for this slot",
   compatReason_wrongEncoderArch: "incompatible text encoder architecture",
+  compatReason_wrongEncoderSize:
+    "text encoder size / hidden dimension does not match this model",
+  compatReason_dimMismatch:
+    "projector dimension does not match the selected text encoder",
   compatReason_taeInVaeSlot: "TAE cannot be used in the full VAE slot",
   compatReason_vaeInTaeSlot: "full VAE cannot be used in the TAE slot",
   compatReason_wrongVaeArch: "VAE from another architecture / latent channels",
@@ -605,6 +638,9 @@ const en: Record<keyof typeof ru, string> = {
   presetNeedsQwen4: "Requires Qwen 4-step acceleration LoRA",
   presetNeedsQwen8: "Requires Qwen 8-step acceleration LoRA",
   presetNeedsSdxlAccel: "Requires SDXL acceleration LoRA (DMD2/Lightning)",
+  presetNeedsFullVae: "Requires full VAE",
+  presetSteps: "{{n}} steps",
+  presetNoLora: "no LoRA",
   modelDesc_wai: "SDXL · Anime & illustration",
   modelDesc_janku: "SDXL · Artistic style",
   modelDesc_qwen: "GGUF · Photorealism & text",
@@ -661,7 +697,8 @@ const en: Record<keyof typeof ru, string> = {
   schedulerHelp: "Noise schedule across steps.",
   auto: "Auto",
   random: "Random",
-  seedHelp: "Lock the result seed or a random seed. Each batch item adds 1.",
+  seedHelp:
+    "Starting number for the random noise generator — reusing the same seed reproduces the composition. Lock fixes the seed; each batch item increments it by 1.",
   lock: "Lock seed",
   unlock: "Random seed on submit",
   roll: "Roll a new seed",

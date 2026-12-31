@@ -72,10 +72,14 @@ class Store:
 
     def state(self, last=None, *, compact=False):
         with self.connect() as db:
-            paused, revision = db.execute(
-                "SELECT paused,revision FROM queue"
+            row_q = db.execute(
+                "SELECT paused,revision,gallery_revision FROM queue"
             ).fetchone()
-            if revision == last:
+            paused, revision, gallery_revision = row_q[0], row_q[1], row_q[2]
+            if isinstance(last, tuple):
+                if (revision, gallery_revision) == last:
+                    return None
+            elif revision == last:
                 return None
             scope = (
                 """WHERE j.status IN ('queued','running','cancelling') OR j.id IN (
@@ -100,6 +104,7 @@ class Store:
             return {
                 "paused": bool(paused),
                 "revision": revision,
+                "galleryRevision": gallery_revision,
                 "jobs": [
                     public(row, compact, self.get_live(row["id"])) for row in rows
                 ],

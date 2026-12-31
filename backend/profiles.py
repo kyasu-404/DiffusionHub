@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .components import (
     classify_lora_meta,
     collect_peer_defaults,
+    compatibility_status,
     evaluate_lora_option,
     evaluate_slot_option,
     infer_recipe_architecture,
@@ -358,37 +359,51 @@ def template(
                 recipe_default=r_default,
                 selected_llm=selected_llm_info if sid == "llm_vision" else None,
             )
+            c_status = compatibility_status(
+                target,
+                sid,
+                info,
+                compatible=is_compat,
+                recipe_default=r_default,
+            )
             if is_compat:
-                compat_scored.append((score, info))
+                verified_rank = 1 if c_status == "compatible" else 0
+                compat_scored.append((verified_rank, score, c_status, info))
             else:
                 incompat_list.append((reason or "incompatible", info))
         compat_scored.sort(
-            key=lambda pair: (-pair[0], pair[1].name.lower(), pair[1].id)
+            key=lambda item: (-item[0], -item[1], item[3].name.lower(), item[3].id)
         )
         incompat_list.sort(key=lambda pair: (pair[0], pair[1].name.lower(), pair[1].id))
 
-        recommended_id = compat_scored[0][1].id if compat_scored else None
-        if sid == "llm" and recommended_id:
-            selected_llm_info = infos[recommended_id]
+        # Only mark verified-compatible (or recipe-default) candidates as recommended ★
+        top_verified = next(
+            (item[3].id for item in compat_scored if item[0] == 1), None
+        )
+        recommended_id = top_verified
+        if sid == "llm" and compat_scored:
+            selected_llm_info = infos[recommended_id or compat_scored[0][3].id]
 
         options = [
             option_dict(
                 info,
                 compatible=True,
-                recommended=(idx == 0),
+                recommended=(recommended_id is not None and info.id == recommended_id),
                 reason=None,
+                compat_status=c_status,
             )
-            for idx, (_sc, info) in enumerate(compat_scored)
+            for _vr, _sc, c_status, info in compat_scored
         ] + [
             option_dict(
                 info,
                 compatible=False,
                 recommended=False,
                 reason=reason,
+                compat_status="incompatible",
             )
             for reason, info in incompat_list
         ]
-        compat_ids = [info.id for _sc, info in compat_scored]
+        compat_ids = [info.id for _vr, _sc, _cs, info in compat_scored]
         all_ids = compat_ids + [info.id for _r, info in incompat_list]
         slot_required = bool(
             slot.get("required")
@@ -465,6 +480,7 @@ def template(
             compatible=True,
             recommended=(linfo.id == recommended_lora_id),
             reason=None,
+            compat_status=compatibility_status(target, "lora", linfo, compatible=True),
         )
         for _sc, linfo in lora_compat_scored
     ] + [
@@ -473,6 +489,7 @@ def template(
             compatible=False,
             recommended=False,
             reason=reason,
+            compat_status="incompatible",
         )
         for reason, linfo in lora_incompat
     ]
@@ -506,8 +523,26 @@ def template(
         ):
             models["llm_vision"] = slot_results["llm_vision"]["recommended"]
 
-    default_vae = slot_results["vae"]["recommended"] if "vae" in slot_results else None
-    default_tae = slot_results["tae"]["recommended"] if "tae" in slot_results else None
+    default_vae = (
+        slot_results["vae"]["recommended"]
+        or (
+            slot_results["vae"]["choices"][0]
+            if slot_results["vae"]["choices"]
+            else None
+        )
+        if "vae" in slot_results
+        else None
+    )
+    default_tae = (
+        slot_results["tae"]["recommended"]
+        or (
+            slot_results["tae"]["choices"][0]
+            if slot_results["tae"]["choices"]
+            else None
+        )
+        if "tae" in slot_results
+        else None
+    )
     if (
         "vae" in any_slots
         and "vae" not in models
@@ -524,7 +559,48 @@ def template(
         if preset and preset.lora
         else []
     )
-    accels = accelerators_for_profile(key, loras)
+    # Build accelerators directly from inspected compatible ComponentInfo (not filename re-guessing)
+    family = profile_family(key)
+    if family == "qwen":
+        accels = {
+            "qwen_4step": next(
+                (
+                    li.id
+                    for _sc, li in lora_compat_scored
+                    if li.lora_role == "accelerator" and li.accel_kind == "qwen_4step"
+                ),
+                None,
+            ),
+            "qwen_8step": next(
+                (
+                    li.id
+                    for _sc, li in lora_compat_scored
+                    if li.lora_role == "accelerator" and li.accel_kind == "qwen_8step"
+                ),
+                None,
+            ),
+        }
+    elif family == "zimage":
+        accels = {}
+    else:
+        accels = {
+            "dmd2": next(
+                (
+                    li.id
+                    for _sc, li in lora_compat_scored
+                    if li.lora_role == "accelerator" and li.accel_kind == "dmd2"
+                ),
+                None,
+            ),
+            "lightning": next(
+                (
+                    li.id
+                    for _sc, li in lora_compat_scored
+                    if li.lora_role == "accelerator" and li.accel_kind == "lightning"
+                ),
+                None,
+            ),
+        }
     if not initial_loras:
         if dmd2_variant and accels.get("dmd2"):
             initial_loras = [{"path": accels["dmd2"], "multiplier": 1.0}]
@@ -704,6 +780,34 @@ def validate(item, settings, models, loras, *, allow_incompatible=False):
         raise EngineError("selection")
     if "vae" in models and "tae" in models:
         raise EngineError("selection")
+    # Pair compatibility check: selected llm and llm_vision must agree in dimension and variant
+    if not allow_incompatible and "llm" in models and "llm_vision" in models:
+        slots_by_id = {s["id"]: s for s in item["slots"]}
+        llm_opt = next(
+            (
+                o
+                for o in slots_by_id.get("llm", {}).get("options", ())
+                if o.get("id") == models["llm"]
+            ),
+            None,
+        )
+        vis_opt = next(
+            (
+                o
+                for o in slots_by_id.get("llm_vision", {}).get("options", ())
+                if o.get("id") == models["llm_vision"]
+            ),
+            None,
+        )
+        if llm_opt and vis_opt:
+            emb = llm_opt.get("embeddingLength")
+            pdim = vis_opt.get("projectionDim")
+            if emb is not None and pdim is not None and emb != pdim:
+                raise EngineError("selection")
+            lv = llm_opt.get("llmVariant")
+            vv = vis_opt.get("llmVariant")
+            if lv and vv and lv.split("_")[0] != vv.split("_")[0]:
+                raise EngineError("selection")
     if (
         not item["minWidth"] <= settings.width <= item["maxWidth"]
         or not item["minHeight"] <= settings.height <= item["maxHeight"]

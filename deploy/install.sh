@@ -338,8 +338,11 @@ backup_db() {
     printf '[dry-run] verified sqlite3 online backup %s -> %s\n' "$db_path" "$backup_file" >&2
     return 0
   fi
-  mkdir -p "$backup_dir"
-  python3 - "$db_path" "$backup_file" "$source_rel" "$target_rel" <<'PY'
+  mkdir -p "$backup_dir" || {
+    echo "Failed to create backup directory: $backup_dir" >&2
+    return 1
+  }
+  if ! python3 - "$db_path" "$backup_file" "$source_rel" "$target_rel" <<'PY'
 import hashlib, json, os, sqlite3, sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -416,7 +419,18 @@ except Exception:
     tmp_meta.unlink(missing_ok=True)
     raise
 PY
-  verify_sqlite_backup "$backup_file" >/dev/null
+  then
+    echo "SQLite online backup failed for $db_path -> $backup_file" >&2
+    return 1
+  fi
+  if [ ! -f "$backup_file" ] || [ ! -f "$backup_dir/metadata.json" ]; then
+    echo "Backup artifacts missing after backup_db: $backup_file" >&2
+    return 1
+  fi
+  verify_sqlite_backup "$backup_file" >/dev/null || {
+    echo "Backup verification failed for $backup_file" >&2
+    return 1
+  }
   log "Verified database backup written to $backup_file"
   echo "$backup_file"
 }
@@ -506,6 +520,13 @@ do_rollback() {
     local safety_label="pre-rollback-$(date -u +%Y%m%dT%H%M%SZ)-${current_rel:-none}-to-${target}-$$"
     if ! safety_backup="$(backup_db "$safety_label" "$current_rel" "$target")"; then
       echo "Failed to create safety backup of current database before rollback; aborting." >&2
+      if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
+        start_service_and_wait start || true
+      fi
+      exit 1
+    fi
+    if [ -z "$safety_backup" ] || [ ! -f "$safety_backup" ] || [ ! -f "$(dirname "$safety_backup")/metadata.json" ] || ! verify_sqlite_backup "$safety_backup" >/dev/null; then
+      echo "Safety backup verification failed before rollback (${safety_backup:-empty}); aborting without modifying current database." >&2
       if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
         start_service_and_wait start || true
       fi
@@ -698,7 +719,7 @@ do_install() {
       fi
       exit 1
     fi
-    if [ -z "$backup_path" ] || ! verify_sqlite_backup "$backup_path" >/dev/null; then
+    if [ -z "$backup_path" ] || [ ! -f "$backup_path" ] || [ ! -f "$(dirname "$backup_path")/metadata.json" ] || ! verify_sqlite_backup "$backup_path" >/dev/null; then
       echo "Refusing to run migrations because database backup failed verification: ${backup_path:-empty}" >&2
       if [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
         log "Restoring previous working diffusionhub.service..."

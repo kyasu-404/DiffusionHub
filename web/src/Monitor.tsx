@@ -48,6 +48,7 @@ function value(key: string, v: Sample[string], missing: string, lang = "ru") {
 }
 
 function swapActivityValue(s: Sample): number | null {
+  if (typeof s.swapActivity === "number") return s.swapActivity;
   const sin = typeof s.swapIn === "number" ? s.swapIn : null;
   const sout = typeof s.swapOut === "number" ? s.swapOut : null;
   if (sin == null && sout == null) return null;
@@ -174,10 +175,7 @@ export function Monitor({
   const swapRate = swapActivityValue(now);
   const swapActive = typeof swapRate === "number" && swapRate > 1024 * 100;
   const swapPeak =
-    typeof peaks.swapIn === "number" || typeof peaks.swapOut === "number"
-      ? (typeof peaks.swapIn === "number" ? peaks.swapIn : 0) +
-        (typeof peaks.swapOut === "number" ? peaks.swapOut : 0)
-      : null;
+    typeof peaks.swapActivity === "number" ? peaks.swapActivity : null;
 
   return (
     <>

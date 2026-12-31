@@ -43,7 +43,12 @@ export type Job = {
   startedAt?: number;
   etaSec?: number;
 };
-type State = { paused: boolean; revision?: number; jobs: Job[] };
+type State = {
+  paused: boolean;
+  revision?: number;
+  galleryRevision?: number;
+  jobs: Job[];
+};
 type Command =
   | {
       action:
@@ -72,7 +77,7 @@ export function useQueue() {
   const [error, setError] = useState("");
   const [galleryTick, setGalleryTick] = useState(0);
   const pending = useRef(false);
-  const seenDoneRef = useRef<Map<string, boolean> | null>(null);
+  const seenGalleryRevRef = useRef<number | null>(null);
 
   useEffect(() => {
     let source: EventSource;
@@ -95,26 +100,15 @@ export function useQueue() {
       source.onmessage = (event) => {
         watchdog();
         const next: State = JSON.parse(event.data);
-        const doneMap = new Map<string, boolean>();
-        for (const j of next.jobs) {
-          if (j.status === "done") {
-            doneMap.set(j.id, Boolean(j.trashed));
+        if (typeof next.galleryRevision === "number") {
+          if (
+            seenGalleryRevRef.current !== null &&
+            next.galleryRevision !== seenGalleryRevRef.current
+          ) {
+            setGalleryTick(next.galleryRevision);
           }
+          seenGalleryRevRef.current = next.galleryRevision;
         }
-        if (seenDoneRef.current !== null) {
-          let changed = false;
-          for (const [id, trashed] of doneMap) {
-            if (
-              !seenDoneRef.current.has(id) ||
-              seenDoneRef.current.get(id) !== trashed
-            ) {
-              changed = true;
-              break;
-            }
-          }
-          if (changed) setGalleryTick((v) => v + 1);
-        }
-        seenDoneRef.current = doneMap;
         setState(next);
         setDisconnected(false);
       };
@@ -233,12 +227,11 @@ export function Queue({
   if (!state) return null;
   const safeLocalDisabled = localDisabled ?? disabled;
   const waiting = state.jobs.filter((j) => j.status === "queued");
-  const finished = state.jobs.filter(
+  const clearable = state.jobs.filter(
     (j) =>
       j.status === "done" ||
       j.status === "failed" ||
-      j.status === "cancelled" ||
-      j.status === "review",
+      j.status === "cancelled",
   );
   const paused = state.paused;
   const toggle = paused ? "resume" : "pause";
@@ -251,7 +244,7 @@ export function Queue({
           <span className="format">{waiting.length + Number(!!active)}</span>
         </h2>
         <div className="queueHeaderActions">
-          {finished.length > 0 && (
+          {clearable.length > 0 && (
             <button
               className="example subtleAction"
               type="button"
@@ -399,15 +392,15 @@ export function Queue({
                     control("cancel", <X />, false, queued)
                   : terminal && (
                       <>
-                        {j.mode === mode &&
-                          control("retry", <RotateCcw />)}
-                        {control(
-                          "remove",
-                          <Trash2 size={15} />,
-                          false,
-                          true,
-                          "removeFromHistory",
-                        )}
+                        {j.mode === mode && control("retry", <RotateCcw />)}
+                        {j.status !== "review" &&
+                          control(
+                            "remove",
+                            <Trash2 size={15} />,
+                            false,
+                            true,
+                            "removeFromHistory",
+                          )}
                       </>
                     )}
               </div>

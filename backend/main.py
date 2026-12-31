@@ -53,6 +53,7 @@ async def startup(app: FastAPI):
             ) from exc
         store = Store(DATABASE)
         store.migrate()
+        gallery.reconcile_purges(store)
         history.backfill(store)
         app.state.store = store
         worker = None
@@ -347,6 +348,20 @@ def change(request: Action, key: Key):
     # remain usable even when the engine is disabled (e.g. wrongMode), while execution
     # commands and cancelling active remote jobs require a running engine.
     require_engine = action in ("resume", "retry")
+    if action == "resume":
+        blocked = app.state.store.lease.blocked_info()
+        if (
+            blocked
+            and blocked.get("engine_id")
+            and isinstance(app.state.engine, External)
+        ):
+            try:
+                remote = app.state.engine.client.job(blocked["engine_id"])
+                if remote.get("status") in ("queued", "generating"):
+                    raise HTTPException(409, "stopUnconfirmed")
+            except EngineError as exc:
+                if exc.code != "lostJob":
+                    raise HTTPException(409, "stopUnconfirmed") from None
 
     def apply(db):
         if action in ("pause", "resume"):
@@ -357,55 +372,44 @@ def change(request: Action, key: Key):
             )
             return {}
         if action == "clear_history":
-            has_legacy = (
-                db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_jobs'"
-                ).fetchone()
-                is not None
-            )
-            # Archive finished jobs still linked to gallery (keeps unsanitized snapshot intact)
+            # Always archive 'done' jobs (preserving snapshots, legacy BLOBs and backfill ability).
+            # Only delete 'failed'/'cancelled' records; never touch active or unresolved 'review' jobs.
             c1 = db.execute(
                 """UPDATE jobs SET archived=1
-                WHERE status IN ('done','failed','cancelled','review')
-                AND archived=0
-                AND EXISTS (SELECT 1 FROM gallery g WHERE g.job_id=jobs.id)"""
+                WHERE status='done' AND archived=0"""
             ).rowcount
-            # Remove unlinked finished jobs (failed/cancelled/review/unindexed)
-            unlinked = [
+            removable = [
                 r["id"]
                 for r in db.execute(
                     """SELECT id FROM jobs
-                    WHERE status IN ('done','failed','cancelled','review')
+                    WHERE status IN ('failed','cancelled')
                     AND NOT EXISTS (SELECT 1 FROM gallery g WHERE g.job_id=jobs.id)"""
                 ).fetchall()
             ]
-            for uid in unlinked:
+            for uid in removable:
                 db.execute("DELETE FROM job_peaks WHERE job_id=?", (uid,))
-                if has_legacy:
-                    db.execute("DELETE FROM legacy_jobs WHERE id=?", (uid,))
                 db.execute("DELETE FROM jobs WHERE id=?", (uid,))
             db.execute("UPDATE queue SET revision=revision+1")
-            return {"cleared": c1 + len(unlinked)}
+            return {"cleared": c1 + len(removable)}
         row = lookup(db, job)
         state = row["status"]
-        if action == "remove" and state in ("done", "failed", "cancelled", "review"):
-            linked = db.execute(
-                "SELECT 1 FROM gallery WHERE job_id=?", (job,)
-            ).fetchone()
-            if linked:
+        if action == "remove":
+            if state == "done":
                 db.execute("UPDATE jobs SET archived=1 WHERE id=?", (job,))
-            else:
-                db.execute("DELETE FROM job_peaks WHERE job_id=?", (job,))
-                has_legacy = (
-                    db.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_jobs'"
-                    ).fetchone()
-                    is not None
-                )
-                if has_legacy:
-                    db.execute("DELETE FROM legacy_jobs WHERE id=?", (job,))
-                db.execute("DELETE FROM jobs WHERE id=?", (job,))
-            return {}
+                return {}
+            if state in ("failed", "cancelled"):
+                linked = db.execute(
+                    "SELECT 1 FROM gallery WHERE job_id=?", (job,)
+                ).fetchone()
+                if linked:
+                    db.execute("UPDATE jobs SET archived=1 WHERE id=?", (job,))
+                else:
+                    db.execute("DELETE FROM job_peaks WHERE job_id=?", (job,))
+                    db.execute("DELETE FROM jobs WHERE id=?", (job,))
+                return {}
+            if state == "review":
+                raise HTTPException(409, "unresolvedReview")
+            raise HTTPException(409, "Job state changed")
         if action == "retry" and state in ("done", "failed", "cancelled", "review"):
             if json.loads(row["snapshot"])["mode"] != MODE:
                 raise HTTPException(409, "wrongMode")
@@ -456,8 +460,9 @@ async def events(request: HTTPRequest):
                 yield "event: revoked\ndata: {}\n\n"
                 return
             if state:
-                last = state["revision"]
-                yield f"id: {last}\ndata: {json.dumps(state, ensure_ascii=False)}\n\n"
+                last = (state["revision"], state.get("galleryRevision", 0))
+                eid = f"{state['revision']}-{state.get('galleryRevision', 0)}"
+                yield f"id: {eid}\ndata: {json.dumps(state, ensure_ascii=False)}\n\n"
                 idle = 0
             elif idle >= 10:
                 yield "event: heartbeat\ndata: {}\n\n"

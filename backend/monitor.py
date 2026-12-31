@@ -262,9 +262,17 @@ class Sampler:
         }
         self.cpu_ready = cpu is not None
         now = time.monotonic()
+        sw = self.swap_rates(now)
+        sin, sout = sw["swapIn"], sw["swapOut"]
+        sw_act = {
+            "swapActivity": (
+                None if sin is None and sout is None else (sin or 0.0) + (sout or 0.0)
+            )
+        }
         out = (
             data
-            | self.swap_rates(now)
+            | sw
+            | sw_act
             | self.page_fault_rate(now)
             | gpu(self.sys)
             | memory_psi(self.proc)

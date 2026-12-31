@@ -395,3 +395,85 @@ def test_smart_component_selection_ui_filtering_override_and_restore(
         finally:
             api.should_exit = True
             thread.join(timeout=10)
+
+
+def test_preset_honesty_and_dynamic_llm_vision_pair(server, monkeypatch):
+    """P2-8 & P2-5 browser test: TAE-only disables Full VAE presets, Lightning-only label is honest."""
+    server.caps.update(
+        samplers=["euler", "euler_a", "lcm"],
+        schedulers=["discrete", "sgm_uniform"],
+        loras=[
+            {"path": "sdxl_lightning_8step_lora.safetensors"},
+        ],
+    )
+    server.recipes = [
+        {
+            "id": "wai-sdxl-flex",
+            "name": "WAI SDXL",
+            "slots": [
+                {
+                    "id": "diffusion_model",
+                    "required": True,
+                    "categories": ["diffusion_models"],
+                },
+                {"id": "clip_l", "required": True, "categories": ["text_encoders"]},
+                {"id": "clip_g", "required": True, "categories": ["text_encoders"]},
+                {"id": "vae", "required": False, "categories": ["vae"]},
+                {"id": "tae", "required": False, "categories": ["vae", "vae_approx"]},
+            ],
+            "required_any": [["vae", "tae"]],
+            "defaults": {"width": 1024, "height": 1024, "steps": 20, "cfg_scale": 5},
+            "effective_features": {"lora": True, "vae_tiling": True, "clip_skip": True},
+        },
+    ]
+    # Only TAE (NO Full VAE!) + ONLY Lightning LoRA (NO DMD2!)
+    server.files = [
+        {
+            "id": "diffusion_models/wai/unet.safetensors",
+            "category": "diffusion_models",
+        },
+        {"id": "text_encoders/wai/clip_l.safetensors", "category": "text_encoders"},
+        {"id": "text_encoders/wai/clip_g.safetensors", "category": "text_encoders"},
+        {"id": "@abc123/vae_approx/taesdxl.safetensors", "category": "vae_approx"},
+    ]
+    monkeypatch.setenv("DIFFUSIONHUB_PROFILES", "{}")
+    monkeypatch.setenv("DIFFUSIONHUB_STATIC", "web/dist")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        api = uvicorn.Server(
+            uvicorn.Config(main.app, log_level="warning", timeout_graceful_shutdown=3)
+        )
+        thread = Thread(target=api.run, kwargs={"sockets": [sock]})
+        thread.start()
+        try:
+            until(lambda: api.started)
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(executable_path=_chrome_path())
+                page = browser.new_page(viewport={"width": 1366, "height": 900})
+                page.goto(url)
+                expect(page.locator("#prompt")).to_be_visible(timeout=10000)
+
+                # Quality & Balanced require Full VAE -> MUST be disabled when only TAE exists!
+                quality_btn = page.locator(".presetBtn").nth(0)
+                balanced_btn = page.locator(".presetBtn").nth(1)
+                speed_btn = page.locator(".presetBtn").nth(2)
+                expect(quality_btn).to_be_disabled()
+                expect(balanced_btn).to_be_disabled()
+                expect(quality_btn).to_contain_text("Требуется полноценный VAE")
+
+                # Speed preset MUST honestly advertise Lightning 8 steps (NOT DMD2 4 steps!)
+                expect(speed_btn).to_be_enabled()
+                expect(speed_btn).to_contain_text("TAESDXL")
+                expect(speed_btn).to_contain_text("Lightning")
+                expect(speed_btn).to_contain_text("8 ш.")
+                assert "DMD2" not in speed_btn.inner_text()
+
+                speed_btn.click()
+                expect(page.locator("#steps")).to_have_value("8")
+                expect(speed_btn).to_have_attribute("aria-pressed", "true")
+
+                browser.close()
+        finally:
+            api.should_exit = True
+            thread.join(timeout=10)
