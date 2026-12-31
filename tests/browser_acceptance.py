@@ -147,6 +147,64 @@ def test_acceptance_login_queue_close_gallery_restore_repeat(tmp_path):
                 6, timeout=10000
             )
 
+            # Performance must render the live catalog, including user recipes.
+            def catalog(route):
+                response = route.fetch()
+                data = response.json()
+                data["profiles"] = {
+                    "recipe_wai-illustrious-v17": "WAI v17",
+                    "recipe_custom": "My recipe",
+                }
+                data["sweeps"] = {
+                    key: data["sweeps"]["wai"] for key in data["profiles"]
+                }
+                route.fulfill(response=response, json=data)
+
+            def plan(route):
+                if route.request.post_data_json["profile"] == "recipe_custom":
+                    route.fulfill(status=422, json={"detail": "missingTae:taesdxl"})
+                    return
+                route.fulfill(
+                    json={
+                        "generations": 1,
+                        "estimated_seconds": 5,
+                        "cold": 0,
+                        "warmup": 0,
+                        "measured": 1,
+                        "effective_variants": {
+                            "existing": {
+                                "execution_path": "sd-server",
+                                "engine_build": "vega-current",
+                                "binary": "/opt/vega-current/bin/sd-server",
+                                "params_backend": "disk",
+                                "components": {"model": "checkpoints/wai17"},
+                                "decoder": "builtin_vae",
+                                "loras": [],
+                                "settings": {
+                                    "width": 768,
+                                    "height": 768,
+                                    "steps": 8,
+                                    "vae_tiling": True,
+                                },
+                            }
+                        },
+                    }
+                )
+
+            page.route("**/api/benchmarks", catalog)
+            page.route("**/api/benchmarks/plan", plan)
+            page.reload()
+            expect(page.locator("#bench-profile option")).to_have_text(
+                ["WAI v17", "My recipe"]
+            )
+            expect(page.get_by_text("builtin_vae", exact=False)).to_be_visible()
+            expect(
+                page.get_by_text("params-backend = disk", exact=False)
+            ).to_be_visible()
+            page.locator("#bench-profile").select_option("recipe_custom")
+            expect(page.get_by_text("missingTae:taesdxl", exact=False)).to_be_visible()
+            expect(page.locator(".perfActions button.generate")).to_be_disabled()
+            expect(page.get_by_text("builtin_vae", exact=False)).to_have_count(0)
             browser.close()
     finally:
         proc.terminate()

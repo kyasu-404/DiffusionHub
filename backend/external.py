@@ -603,7 +603,11 @@ class ProgressTracker:
 
             if raw_detail in ("preparing", "loading"):
                 substage = raw_detail
-            self._accumulate(now, "sampling_ms")
+            self._accumulate(
+                now,
+                "sampling_ms",
+                nested_key=f"nested_{substage}_ms" if substage else None,
+            )
             eta_s = self._compute_eta(info, self._last_step, self._last_total_steps)
             return {
                 "phase": "sampling",

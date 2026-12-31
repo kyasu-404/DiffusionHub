@@ -73,8 +73,7 @@ const ru = {
   emptyTrash: "Очистить корзину",
   confirmDeleteForever:
     "Удалить изображение, миниатюру и метаданные с диска навсегда?",
-  confirmEmptyTrash:
-    "Очистить корзину и безвозвратно удалить все файлы в ней?",
+  confirmEmptyTrash: "Очистить корзину и безвозвратно удалить все файлы в ней?",
   notInTrash:
     "Изображение уже восстановлено из корзины в другой вкладке. Список обновлён.",
   purgeIncomplete:
@@ -300,6 +299,12 @@ const ru = {
   benchPlan: "План запуска",
   benchGenerations:
     "Генераций: {{n}} (холодных {{cold}}, прогрев {{warmup}}, замеров {{measured}})",
+  benchUnavailable: "Тест недоступен",
+  benchNoProfiles: "Нет совместимых профилей",
+  benchOffline:
+    "Нужен отдельный запуск sd-cli при остановленных sd-server и sd-cli",
+  benchIoNote:
+    "Чтение и запись процесса за интервалы опроса по фазе в начале интервала. Вложенная loading входит в sampling и сама по себе не означает чтение с диска.",
   startBench: "Запустить бенчмарк",
   benchHistory: "История замеров",
   benchEmpty: "Выберите замер или запустите новый тест.",
@@ -315,8 +320,7 @@ const ru = {
     "Остановка удалённой генерации не подтверждена; последующие запуски заблокированы до проверки.",
   identicalVariants:
     "Варианты сравнения совпали по эффективным параметрам; прогон остановлен.",
-  tilingLocked:
-    "VAE tiling закреплён сервером для защиты от ErrorDeviceLost.",
+  tilingLocked: "VAE tiling закреплён сервером для защиты от ErrorDeviceLost.",
   benchmarkRunning: "Уже выполняется другой бенчмарк",
   queueBusy: "Дождитесь завершения активного задания в очереди",
   variant: "Вариант",
@@ -330,7 +334,8 @@ const ru = {
   speedup: "Ускорение",
   managedInfo: "Управляемый локальный sd-server (managed).",
   managedStartFailed: "Не удалось запустить управляемый sd-server.",
-  managedCrashed: "Управляемый sd-server аварийно завершился и превысил лимит перезапусков.",
+  managedCrashed:
+    "Управляемый sd-server аварийно завершился и превысил лимит перезапусков.",
   noneFound: "В каталоге нет файлов",
   choose: "Выберите файл",
   missingFiles: "Проверьте файлы — ",
@@ -405,12 +410,14 @@ const ru = {
   timingUnmeasured: "Не измерено / прочее",
   timingNotMeasured: "не измерено",
   timingStepAvg: "Средний шаг",
-  timingNestedNote: "Внутри семплирования (не суммируется отдельно): подгрузка {{load}}, подготовка {{prep}}",
+  timingNestedNote:
+    "Внутри семплирования (не суммируется отдельно): подгрузка {{load}}, подготовка {{prep}}",
   timingSource_engine: "точные тайминги движка",
   timingSource_polled: "по опросу внешнего сервера",
   timingSource_mock: "симуляция",
   decoder_builtin: "Встроенный VAE",
-  decoderBuiltinNote: "Используется встроенный VAE чекпойнта без внешнего override.",
+  decoderBuiltinNote:
+    "Используется встроенный VAE чекпойнта без внешнего override.",
   presetNeedsAccelMissing: "Требуется совместимая ускоряющая LoRA",
   mixedExecPathsWarning:
     "Сравниваются результаты разных путей выполнения ({{a}} и {{b}}): время sd-cli и sd-server не следует смешивать.",
@@ -538,8 +545,7 @@ const en: Record<keyof typeof ru, string> = {
   emptyTrash: "Empty trash",
   confirmDeleteForever:
     "Permanently delete this image, thumbnail, and metadata from disk?",
-  confirmEmptyTrash:
-    "Empty trash and permanently delete all files inside it?",
+  confirmEmptyTrash: "Empty trash and permanently delete all files inside it?",
   notInTrash:
     "This image was restored from trash in another tab. The list has been refreshed.",
   purgeIncomplete:
@@ -762,6 +768,12 @@ const en: Record<keyof typeof ru, string> = {
   benchPlan: "Run plan",
   benchGenerations:
     "Generations: {{n}} (cold {{cold}}, warmup {{warmup}}, measured {{measured}})",
+  benchUnavailable: "Benchmark unavailable",
+  benchNoProfiles: "No compatible profiles",
+  benchOffline:
+    "Run sd-cli separately with all sd-server and sd-cli processes stopped",
+  benchIoNote:
+    "Process reads and writes grouped by phase at the start of each polling interval. Nested loading is part of sampling and does not imply disk reads.",
   startBench: "Run benchmark",
   benchHistory: "Benchmark history",
   benchEmpty: "Select a saved benchmark or start a new run.",
@@ -866,12 +878,14 @@ const en: Record<keyof typeof ru, string> = {
   timingUnmeasured: "Unmeasured / overhead",
   timingNotMeasured: "not measured",
   timingStepAvg: "Avg step",
-  timingNestedNote: "Inside sampling (not summed separately): weight loading {{load}}, preparing {{prep}}",
+  timingNestedNote:
+    "Inside sampling (not summed separately): weight loading {{load}}, preparing {{prep}}",
   timingSource_engine: "exact engine timings",
   timingSource_polled: "external server polling",
   timingSource_mock: "mock",
   decoder_builtin: "Built-in VAE",
-  decoderBuiltinNote: "Uses the checkpoint's built-in VAE without an external override.",
+  decoderBuiltinNote:
+    "Uses the checkpoint's built-in VAE without an external override.",
   presetNeedsAccelMissing: "Requires a compatible acceleration LoRA",
   mixedExecPathsWarning:
     "Comparing different execution paths ({{a}} vs {{b}}): sd-cli and sd-server timings must not be mixed.",

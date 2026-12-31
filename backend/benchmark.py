@@ -47,6 +47,7 @@ from .profiles import (
     match_accelerator,
     native_settings,
     profile_family,
+    validate,
     wire_models,
 )
 from .sdcpp import EngineError
@@ -292,12 +293,12 @@ SWEEP_OPTIONS: dict[str, dict[str, dict]] = {
                 {
                     "id": "lora_4step",
                     "label": "4-step LoRA",
-                    "params": {"lora_mode": "qwen_4step"},
+                    "params": {"lora_mode": "qwen_4step", "steps": 4},
                 },
                 {
                     "id": "lora_8step",
                     "label": "8-step LoRA",
-                    "params": {"lora_mode": "qwen_8step"},
+                    "params": {"lora_mode": "qwen_8step", "steps": 8},
                 },
             ],
         },
@@ -700,9 +701,16 @@ def estimate_plan(
         per_gen = 0.25
     else:
         base = ESTIMATE_BASE_SECONDS.get(profile, 500.0)
-        area_scale = max(0.25, (width * height) / (1024.0 * 1024.0))
-        step_scale = max(0.25, steps / 4.0)
-        per_gen = round(base * area_scale * step_scale, 1)
+        costs = {}
+        for variant in variants:
+            params = variant["params"]
+            area = params.get("width", width) * params.get("height", height)
+            costs[variant["id"]] = (
+                base
+                * max(0.25, area / 1024**2)
+                * max(0.25, params.get("steps", steps) / 4)
+            )
+        per_gen = statistics.mean(costs[s["variant"]] for s in schedule)
     cold = sum(1 for s in schedule if s["phase"] == "cold")
     warmup = sum(1 for s in schedule if s["phase"] == "warmup")
     measured = sum(1 for s in schedule if s["phase"] == "measured")
@@ -717,7 +725,7 @@ def estimate_plan(
         "cold": cold,
         "warmup": warmup,
         "measured": measured,
-        "per_generation_s": per_gen,
+        "per_generation_s": round(per_gen, 2),
         "estimated_seconds": round(len(schedule) * per_gen, 1),
         "schedule": schedule,
     }
@@ -1000,7 +1008,9 @@ def resolve_variants(
             },
         ]
     if series == "sweep":
-        options = SWEEP_OPTIONS.get(profile, SWEEP_OPTIONS["wai"])
+        options = SWEEP_OPTIONS.get(profile)
+        if not options:
+            raise ValueError("unsupportedArchitecture")
         key = sweep_param or next(iter(options))
         if key not in options:
             raise ValueError(f"Unsupported sweep '{key}' for profile '{profile}'")
@@ -1147,11 +1157,23 @@ def _pick_cli_slot(
     selected_llm: comp_mod.ComponentInfo | None = None,
 ) -> tuple[str | None, Path | None, comp_mod.ComponentInfo | None]:
     if requested_id:
-        for cid, info in infos.items():
-            if cid == requested_id or comp_mod.strip_dir_prefix(
-                cid
-            ) == comp_mod.strip_dir_prefix(requested_id):
-                return cid, id_to_path[cid], info
+        matches = [
+            cid
+            for cid, info in infos.items()
+            if info.category in categories
+            and comp_mod.strip_dir_prefix(cid)
+            == comp_mod.strip_dir_prefix(requested_id)
+        ]
+        if requested_id in matches:
+            matches = [requested_id]
+        if len(matches) != 1:
+            raise ValueError(f"missingOrAmbiguousModel:{slot_id}")
+        cid = matches[0]
+        if not comp_mod.evaluate_slot_option(
+            target, slot_id, infos[cid], selected_llm=selected_llm
+        )[0]:
+            raise ValueError(f"incompatibleModel:{slot_id}")
+        return cid, id_to_path[cid], infos[cid]
     scored: list[tuple[int, str, comp_mod.ComponentInfo]] = []
     for cid, info in infos.items():
         if info.category not in categories:
@@ -1221,12 +1243,11 @@ def _resolve_model_cli_args(
     eff_height = int(variant_params.get("height", req.height))
     eff_steps = int(variant_params.get("steps", req.steps))
 
-    is_single_file_sdxl = bool(req_comps.get("model")) or (
-        profile not in ("wai", "janku", "qwen", "zimage")
-        and profile_family(profile) == "sdxl"
-    )
-
-    if is_single_file_sdxl:
+    if profile not in BENCH_PROFILES and not req_comps.get("model"):
+        raise ValueError("missingModel:model")
+    if req_comps.get("model") and profile in ("qwen", "zimage"):
+        raise ValueError("unsupportedArchitecture")
+    if req_comps.get("model"):
         target = comp_mod.TargetContext(
             profile_key=profile,
             recipe_id="sdxl-checkpoint",
@@ -1242,6 +1263,8 @@ def _resolve_model_cli_args(
             id_to_path,
             requested_id=req_comps.get("model"),
         )
+        if not _info or _info.architecture != "sdxl":
+            raise ValueError("unsupportedArchitecture")
         if not ckpt or not ckpt.is_file():
             raise ValueError("missingModel:model")
         hashed_files["model"] = ckpt
@@ -1639,18 +1662,40 @@ def _find_cli_binary(build_name: str) -> Path | None:
     return None
 
 
-def _exec_cli_variant(
-    store,
-    req: BenchRequest,
-    variant: dict,
-    metadata: dict,
-    cancel: Event,
-) -> dict:
+def _offline_family(req):
+    if req.profile in SWEEP_OPTIONS:
+        return req.profile
+    model = req.components.get("model")
+    if req.execution_mode != "cli" or not model:
+        raise ValueError("unsupportedArchitecture")
+    root = Path(
+        os.getenv("DIFFUSIONHUB_MODELS_DIR", "/var/lib/stable-diffusion/models")
+    )
+    infos, paths = _scan_cli_catalog(_all_model_dirs(root))
+    target = comp_mod.TargetContext(
+        profile_key=req.profile, recipe_id="sdxl-checkpoint", architecture="sdxl"
+    )
+    _, _, info = _pick_cli_slot(
+        target, "model", ("checkpoints",), infos, paths, requested_id=model
+    )
+    if not info or info.architecture != "sdxl":
+        raise ValueError("unsupportedArchitecture")
+    return ARCH_SWEEPS[info.architecture]
+
+
+def _cli_request(req, variant):
+    if req.loras:
+        raise ValueError("unsupportedCliLoras")
+    if (
+        variant["params"].get("vae_tiling") is False
+        and req.width * req.height >= 1024**2
+    ):
+        raise ValueError("tilingRequired")
     models_dir = Path(
         os.getenv("DIFFUSIONHUB_MODELS_DIR", "/var/lib/stable-diffusion/models")
     )
     if not models_dir.is_dir():
-        return {"status": "failed", "error": "missingModelsDir"}
+        raise ValueError("missingModelsDir")
     params = variant.get("params", {})
     build = params.get("build", "vanilla")
     if build == "historical":
@@ -1658,15 +1703,34 @@ def _exec_cli_variant(
     else:
         binary = _find_cli_binary(build)
     if not binary:
-        return {"status": "failed", "error": f"missingBinary:{build}"}
+        raise ValueError(f"missingBinary:{build}")
     effective: dict = {}
-    try:
-        argv_args, hashes = _resolve_model_cli_args(
-            req.profile, models_dir, req, params, effective_out=effective
-        )
-    except ValueError as exc:
-        return {"status": "failed", "error": str(exc)}
+    argv_args, hashes = _resolve_model_cli_args(
+        req.profile, models_dir, req, params, effective_out=effective
+    )
+    effective.update(
+        binary=str(binary),
+        build=binary.parent.parent.name
+        if binary.parent.name == "bin"
+        else binary.parent.name,
+    )
+    return binary, argv_args, hashes, effective
 
+
+def _require_idle_cli():
+    for path in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            name = path.read_text().strip()
+        except (OSError, UnicodeError):
+            continue
+        if name in ("sd-server", "sd-cli"):
+            raise ValueError("engineRunning")
+
+
+def _exec_cli_variant(store, req, variant, metadata, cancel):
+    _require_idle_cli()
+    binary, argv_args, hashes, effective = variant["_prepared"]
+    build = effective["build"]
     metadata.setdefault("model_hashes", {}).update(hashes)
     metadata.setdefault("effective_variants", {})[variant["id"]] = effective
     metadata.setdefault("revisions", {})[variant["id"]] = {
@@ -1687,6 +1751,173 @@ def _exec_cli_variant(
         return result
     finally:
         tmp_out.unlink(missing_ok=True)
+
+
+ARCH_SWEEPS = {"sdxl": "wai", "qwen_image": "qwen", "z_image": "zimage"}
+PROCESS_KEYS = {"build", "params_backend", "clip_on_cpu", "attn_type", "flash_attn"}
+
+
+def _counter_delta(start, end, key):
+    a, b = start.get(key), end.get(key)
+    if isinstance(a, int) and isinstance(b, int) and b >= a:
+        return b - a
+    return None
+
+
+def _check_duplicate(seen, key, request):
+    fingerprint = json.dumps(request, sort_keys=True)
+    if any(other != key and fp == fingerprint for other, fp in seen.items()):
+        raise ValueError("identicalVariants")
+    seen[key] = fingerprint
+
+
+def _checkpoint_bound(engine, key, tpl, recipes):
+    """Generic SDXL templates can recommend an unrelated first checkpoint."""
+    selected = tpl["initial"]["components"].get("model")
+    if not selected or tpl.get("architecture") != "sdxl":
+        return True
+    preset = engine.profiles.get(key)
+    if preset:
+        return selected == preset.models.get("model")
+    default = (recipes.get(tpl["recipe"], {}).get("models") or {}).get("model")
+    if default:
+        return selected == default
+    return tpl["recipe"] != "sdxl-checkpoint" and not key.startswith("recipe_")
+
+
+def _server_request(engine, req, variant, tpl, recipes):
+    if PROCESS_KEYS.intersection(variant.get("params", {})):
+        raise ValueError("cliRequired")
+    components = {**tpl["initial"]["components"], **req.components}
+    if "tae" in req.components and "vae" not in req.components:
+        components.pop("vae", None)
+    if "vae" in req.components and "tae" not in req.components:
+        components.pop("tae", None)
+    loras = list(req.loras)
+    if not loras and tpl["initial"]["loras"]:
+        loras = [Adapter(**x) for x in tpl["initial"]["loras"]]
+    params = variant.get("params", {})
+    tiling_locked = bool(tpl.get("tilingLocked"))
+    if "vae_tiling" in params:
+        req_tiling = bool(params["vae_tiling"])
+        if tiling_locked and not req_tiling:
+            raise ValueError("tilingLocked")
+        vae_tiling = req_tiling
+    else:
+        vae_tiling = (
+            True if tiling_locked else bool(tpl["initial"]["settings"]["vae_tiling"])
+        )
+
+    vae_type = params.get("vae_type")
+    dec_info = tpl.get("decoder") or {}
+    if vae_type in ("taesdxl", "taeqi2_1", "taef1", "tae"):
+        tae_id = dec_info.get("tae")
+        if not tae_id:
+            raise ValueError(f"missingTae:{vae_type}")
+        components["tae"] = tae_id
+        components.pop("vae", None)
+    elif vae_type == "vae":
+        components.pop("tae", None)
+        if dec_info.get("builtinVae"):
+            components.pop("vae", None)
+        elif dec_info.get("vae") and "vae" not in components:
+            components["vae"] = dec_info["vae"]
+
+    lora_mode = params.get("lora_mode")
+    if lora_mode == "none":
+        loras = []
+    elif lora_mode in ("qwen_4step", "qwen_8step", "dmd2", "lightning"):
+        match = (tpl.get("accelerators") or {}).get(lora_mode) or match_accelerator(
+            tpl["loras"], req.profile, lora_mode
+        )
+        if not match:
+            raise ValueError(f"missingLora:{lora_mode}")
+        loras = [Adapter(path=match, multiplier=1.0)]
+    elif lora_mode == "configured" and not loras:
+        match = next(
+            (path for path in tpl.get("accelerators", {}).values() if path), None
+        ) or match_accelerator(tpl["loras"], req.profile)
+        if not match:
+            raise ValueError("missingLora:configured")
+        loras = [Adapter(path=match, multiplier=1.0)]
+
+    eff_width = int(params.get("width", req.width))
+    eff_height = int(params.get("height", req.height))
+    eff_steps = int(params.get("steps", req.steps))
+    settings = Settings(
+        width=eff_width,
+        height=eff_height,
+        steps=eff_steps,
+        cfg=req.cfg,
+        sampler=req.sampler or tpl["initial"]["settings"]["sampler"],
+        scheduler=req.scheduler or tpl["initial"]["settings"]["scheduler"],
+        negative_prompt=req.negative_prompt,
+        vae_tiling=bool(vae_tiling),
+    )
+    if "tae" not in components and eff_width * eff_height >= 1024**2 and not vae_tiling:
+        if "vae_tiling" in params:
+            raise ValueError("tilingRequired")
+        if tpl.get("tiling"):
+            settings = settings.model_copy(update={"vae_tiling": True})
+        elif getattr(engine, "mode", None) == "managed":
+            raise ValueError("tilingRequired")
+    if "requiredAny" in tpl:
+        validate(
+            {**tpl, "needsLora": False} if lora_mode == "none" else tpl,
+            settings,
+            components,
+            loras,
+        )
+    recipe_def = recipes.get(tpl["recipe"])
+    wire_selection = wire_models(recipe_def, components)
+    for key in ("vae", "tae"):
+        if (recipe_def or {}).get("models", {}).get(key) and key not in components:
+            wire_selection[key] = ""
+    body = {
+        "model": {"recipe": tpl["recipe"], "models": wire_selection},
+        "prompt": req.prompt,
+        "seed": req.seed,
+        "width": settings.width,
+        "height": settings.height,
+        "batch_count": 1,
+        "output_format": "png",
+        "preview": "none",
+        "embed_image_metadata": False,
+        "lora": [{**a.model_dump(), "is_high_noise": False} for a in loras],
+    }
+    body.update(
+        native_settings(
+            settings,
+            tiling_supported=bool(tpl.get("tiling")),
+            tiling_locked=tiling_locked,
+        )
+    )
+
+    decoder_kind = (
+        "tae"
+        if "tae" in components
+        else (
+            "builtin_vae"
+            if dec_info.get("builtinVae") and "vae" not in components
+            else "vae"
+        )
+    )
+    effective = {
+        "execution_path": "sd-server",
+        "engine_mode": getattr(engine, "mode", "external"),
+        "binary": str(engine.binary) if getattr(engine, "binary", None) else None,
+        "params_backend": getattr(engine, "residency", None),
+        "backend": getattr(engine, "backend", None),
+        "engine_build": getattr(engine, "build_name", None),
+        "recipe": tpl["recipe"],
+        "components": components,
+        "wire_models": wire_selection,
+        "decoder": decoder_kind,
+        "loras": [{**a.model_dump(), **classify_lora(a.path)} for a in loras],
+        "settings": settings.model_dump(),
+    }
+
+    return body, effective
 
 
 class Runner:
@@ -1743,10 +1974,32 @@ class Runner:
             ).fetchone()
             return row is not None
 
-    def start(self, req: BenchRequest, *, fixture_faults: dict | None = None) -> dict:
-        if not req.fixture and not req.confirm:
-            raise ValueError("Real benchmark requires explicit confirmation")
-        variants = resolve_variants(req.series, req.profile, req.sweep_param)
+    def plan(self, req, prepared=None):
+        engine = self.engine_getter() if self.engine_getter else None
+        tpl = None
+        family = req.profile
+        if isinstance(engine, External) and (
+            not req.fixture or family not in SWEEP_OPTIONS
+        ):
+            try:
+                _, templates, errors, recipes = engine._catalog_with_recipes(
+                    engine.profiles
+                )
+            except EngineError as exc:
+                raise ValueError(exc.code) from None
+            tpl = templates.get(req.profile)
+            if not tpl or req.profile in errors or tpl.get("missingComponents"):
+                raise ValueError(errors.get(req.profile, "selection"))
+            if not req.components.get("model") and not _checkpoint_bound(
+                engine, req.profile, tpl, recipes
+            ):
+                raise ValueError("missingModel:model")
+            family = ARCH_SWEEPS.get(tpl.get("architecture"))
+            if not family:
+                raise ValueError("unsupportedArchitecture")
+        else:
+            family = _offline_family(req)
+        variants = resolve_variants(req.series, family, req.sweep_param)
         plan = estimate_plan(
             req.series,
             req.profile,
@@ -1758,6 +2011,43 @@ class Runner:
             height=req.height,
             steps=req.steps,
         )
+        if req.fixture:
+            return plan
+        process = any(PROCESS_KEYS.intersection(v["params"]) for v in variants)
+        if process and req.execution_mode == "server":
+            raise ValueError("cliRequired")
+        cli = process or req.execution_mode == "cli"
+        if cli:
+            if isinstance(engine, External):
+                raise ValueError("cliRequiresOffline")
+            _require_idle_cli()
+        elif not tpl:
+            raise ValueError("realEngineUnavailable")
+        plan["execution_path"] = "sd-cli" if cli else "sd-server"
+        effective = plan["effective_variants"] = {}
+        seen = {}
+        for variant in variants:
+            key = variant["id"]
+            if cli:
+                item = _cli_request(req, variant)
+                signature = [str(item[0]), item[1]]
+            else:
+                try:
+                    item = _server_request(engine, req, variant, tpl, recipes)
+                except EngineError as exc:
+                    raise ValueError(exc.code) from None
+                signature = item[0]
+            _check_duplicate(seen, key, signature)
+            effective[key] = item[-1]
+            if prepared is not None:
+                prepared[key] = item
+        return plan
+
+    def start(self, req: BenchRequest, *, fixture_faults: dict | None = None) -> dict:
+        if not req.fixture and not req.confirm:
+            raise ValueError("Real benchmark requires explicit confirmation")
+        prepared = {}
+        plan = self.plan(req, prepared)
         lease_owner = None
         with self._lock:
             if self._active_id is not None:
@@ -1803,6 +2093,8 @@ class Runner:
                 "sampler": req.sampler or "auto",
                 "scheduler": req.scheduler or "auto",
                 "execution_mode": req.execution_mode,
+                "execution_path": plan.get("execution_path"),
+                "effective_variants": plan.get("effective_variants", {}),
                 "max_temp_c": req.max_temp_c,
                 "fixture": req.fixture,
                 "driver": {
@@ -1837,7 +2129,14 @@ class Runner:
 
             thread = Thread(
                 target=self._run_worker,
-                args=(bench_id, req, plan, metadata, fixture_faults or {}, lease_owner),
+                args=(
+                    bench_id,
+                    req,
+                    {**plan, "prepared": prepared},
+                    metadata,
+                    fixture_faults or {},
+                    lease_owner,
+                ),
                 name="diffusion-benchmark",
                 daemon=True,
             )
@@ -1885,7 +2184,8 @@ class Runner:
                     final_status = "aborted"
                     final_error = "queueBusy"
                     break
-                variant = variants_by_id[step["variant"]]
+                variant = dict(variants_by_id[step["variant"]])
+                variant["_prepared"] = plan["prepared"].get(variant["id"])
                 with self._lock:
                     self._progress.update(
                         completed=idx,
@@ -2091,30 +2391,8 @@ class Runner:
     def _exec_real(
         self, req: BenchRequest, variant: dict, step: dict, metadata: dict
     ) -> dict:
-        if req.execution_mode == "server":
-            metadata["execution_path"] = "sd-server"
-            return self._exec_real_server(req, variant, step, metadata)
-        if (
-            req.execution_mode == "cli"
-            or req.series == "ab"
-            or (
-                req.series == "sweep"
-                and req.sweep_param
-                in (
-                    "flash_attn",
-                    "params_backend",
-                    "vae_type",
-                    "qwen_decoder",
-                    "zimage_decoder",
-                    "sdxl_lora",
-                    "engine_current",
-                    "text_encoder_placement",
-                )
-            )
-        ):
-            metadata["execution_path"] = "sd-cli"
+        if metadata["execution_path"] == "sd-cli":
             return _exec_cli_variant(self.store, req, variant, metadata, self._cancel)
-        metadata["execution_path"] = "sd-server"
         return self._exec_real_server(req, variant, step, metadata)
 
     def _exec_real_server(
@@ -2133,149 +2411,31 @@ class Runner:
             return {"status": "overheat", "temp_peak": hot0, "error": "overheat"}
 
         try:
-            if hasattr(engine, "_catalog_with_recipes"):
+            prepared = variant.get("_prepared")
+            if prepared is None:
                 _, templates, _, recipes = engine._catalog_with_recipes(engine.profiles)
-            else:
-                _, templates, _ = engine.catalog(engine.profiles)
-                recipes = {}
-            tpl = templates.get(req.profile)
-            if not tpl:
-                return {"status": "failed", "error": "selection"}
-            components = dict(req.components or tpl["initial"]["components"])
-            loras = list(req.loras)
-            if not loras and tpl["initial"]["loras"]:
-                loras = [Adapter(**x) for x in tpl["initial"]["loras"]]
-            params = variant.get("params", {})
-            tiling_locked = bool(tpl.get("tilingLocked"))
-            if "vae_tiling" in params:
-                req_tiling = bool(params["vae_tiling"])
-                if tiling_locked and not req_tiling:
-                    return {"status": "failed", "error": "tilingLocked"}
-                vae_tiling = req_tiling
-            else:
-                vae_tiling = (
-                    True
-                    if tiling_locked
-                    else bool(tpl["initial"]["settings"]["vae_tiling"])
+                prepared = _server_request(
+                    engine, req, variant, templates[req.profile], recipes
                 )
-
-            vae_type = params.get("vae_type")
-            dec_info = tpl.get("decoder") or {}
-            if vae_type in ("taesdxl", "taeqi2_1", "taef1", "tae"):
-                tae_id = dec_info.get("tae")
-                if not tae_id:
-                    return {"status": "failed", "error": f"missingTae:{vae_type}"}
-                components["tae"] = tae_id
-                components.pop("vae", None)
-            elif vae_type == "vae":
-                components.pop("tae", None)
-                if dec_info.get("builtinVae"):
-                    components.pop("vae", None)
-                elif dec_info.get("vae") and "vae" not in components:
-                    components["vae"] = dec_info["vae"]
-
-            lora_mode = params.get("lora_mode")
-            if lora_mode == "none":
-                loras = []
-            elif lora_mode in ("qwen_4step", "qwen_8step", "dmd2", "lightning"):
-                match = (tpl.get("accelerators") or {}).get(
-                    lora_mode
-                ) or match_accelerator(tpl["loras"], req.profile, lora_mode)
-                if not match:
-                    return {"status": "failed", "error": f"missingLora:{lora_mode}"}
-                loras = [Adapter(path=match, multiplier=1.0)]
-            elif lora_mode == "configured" and not loras:
-                match = match_accelerator(tpl["loras"], req.profile)
-                if not match:
-                    return {"status": "failed", "error": "missingLora:configured"}
-                loras = [Adapter(path=match, multiplier=1.0)]
-
-            eff_width = int(params.get("width", req.width))
-            eff_height = int(params.get("height", req.height))
-            eff_steps = int(params.get("steps", req.steps))
-            settings = Settings(
-                width=eff_width,
-                height=eff_height,
-                steps=eff_steps,
-                cfg=req.cfg,
-                sampler=req.sampler or tpl["initial"]["settings"]["sampler"],
-                scheduler=req.scheduler or tpl["initial"]["settings"]["scheduler"],
-                negative_prompt=req.negative_prompt,
-                vae_tiling=bool(vae_tiling),
-            )
-            recipe_def = recipes.get(tpl["recipe"])
-            wire_selection = wire_models(recipe_def, components)
-            body = {
-                "model": {"recipe": tpl["recipe"], "models": wire_selection},
-                "prompt": req.prompt,
-                "seed": req.seed,
-                "width": settings.width,
-                "height": settings.height,
-                "batch_count": 1,
-                "output_format": "png",
-                "preview": "none",
-                "embed_image_metadata": False,
-                "lora": [{**a.model_dump(), "is_high_noise": False} for a in loras],
-            }
-            body.update(
-                native_settings(
-                    settings,
-                    tiling_supported=bool(tpl.get("tiling")),
-                    tiling_locked=tiling_locked,
-                )
-            )
-
-            decoder_kind = (
-                "tae"
-                if "tae" in components
-                else (
-                    "builtin_vae"
-                    if dec_info.get("builtinVae") and "vae" not in components
-                    else "vae"
-                )
-            )
-            effective = {
-                "execution_path": "sd-server",
-                "engine_mode": getattr(engine, "mode", "external"),
-                "engine_build": getattr(engine, "build_name", None),
-                "recipe": tpl["recipe"],
-                "components": components,
-                "wire_models": wire_selection,
-                "decoder": decoder_kind,
-                "loras": [{**a.model_dump(), **classify_lora(a.path)} for a in loras],
-                "settings": settings.model_dump(),
-            }
+            body, effective = prepared
             if req.series == "sweep":
-                fingerprint = json.dumps(
-                    {
-                        "model": body["model"],
-                        "lora": body["lora"],
-                        "sample_params": body.get("sample_params"),
-                        "vae_tiling_params": body.get("vae_tiling_params"),
-                    },
-                    sort_keys=True,
+                _check_duplicate(
+                    metadata.setdefault("_variant_fingerprints", {}),
+                    variant["id"],
+                    body,
                 )
-                seen_fp = metadata.setdefault("_variant_fingerprints", {})
-                for other_id, other_fp in seen_fp.items():
-                    if other_id != variant["id"] and other_fp == fingerprint:
-                        return {
-                            "status": "failed",
-                            "error": "identicalVariants",
-                            "raw": {"effective": effective},
-                        }
-                seen_fp[variant["id"]] = fingerprint
             metadata.setdefault("effective_variants", {})[variant["id"]] = effective
 
             t_start = time.monotonic()
             deadline = t_start + self.timeout_s
             srv_pid = getattr(engine, "pid", None)
+            initial_pid = srv_pid
             vm0 = sampler.vmstat_counters()
             psi0 = monitor.memory_psi(sampler.proc)
             s_pid0 = sampler.sample(pid=srv_pid) if srv_pid else s0
-            io_r0 = s_pid0.get("procReadBytes") or 0
-            io_w0 = s_pid0.get("procWriteBytes") or 0
-            maj0 = s_pid0.get("procMajFlt") or 0
-            min0 = s_pid0.get("procMinFlt") or 0
+            phase_io = {}
+            previous = s_pid0
+            phase = "unclassified"
             mem_diag: dict[str, float | int | None] = {
                 "available_min": s_pid0.get("available"),
                 "rss_peak": s_pid0.get("procRss"),
@@ -2349,9 +2509,27 @@ class Runner:
             while True:
                 sample, hot = self._sample_system(sampler)
                 srv_pid = getattr(engine, "pid", None)
+                if srv_pid != initial_pid:
+                    initial_pid = None
+                    srv_pid = None
+                    phase_io.clear()
                 if srv_pid:
                     pid_sample = sampler.sample(pid=srv_pid)
-                    sample = {**pid_sample, **sample}
+                    sample = {**sample, **pid_sample}
+                    bucket = phase_io.setdefault(
+                        phase, {"intervals": 0, "read_bytes": 0, "write_bytes": 0}
+                    )
+                    bucket["intervals"] += 1
+                    for src, dst in (
+                        ("procReadBytes", "read_bytes"),
+                        ("procWriteBytes", "write_bytes"),
+                    ):
+                        delta = _counter_delta(previous, sample, src)
+                        if delta is None:
+                            bucket[dst] = None
+                        elif bucket[dst] is not None:
+                            bucket[dst] += delta
+                    previous = sample
                 last_pid_sample = sample
                 for dst, src in (
                     ("ram_peak", sample.get("ramUsed")),
@@ -2443,7 +2621,10 @@ class Runner:
                     cancel_confirmed = True
                 prog = reply.get("progress") or {}
                 if status in ("queued", "generating"):
-                    tracker.observe(status, prog)
+                    update = tracker.observe(status, prog)
+                    phase = update["phase"]
+                    if update.get("substage"):
+                        phase += "." + update["substage"]
                 stage = prog.get("stage") if isinstance(prog, dict) else None
                 if stage != cur_stage:
                     if cur_stage is not None:
@@ -2505,21 +2686,14 @@ class Runner:
                             2,
                         )
                     if srv_pid:
-                        mem_diag["proc_majflt_delta"] = max(
-                            0, (last_pid_sample.get("procMajFlt") or 0) - maj0
-                        )
-                        mem_diag["proc_minflt_delta"] = max(
-                            0, (last_pid_sample.get("procMinFlt") or 0) - min0
-                        )
-                        mem_diag["io_read_bytes"] = max(
-                            0, (last_pid_sample.get("procReadBytes") or 0) - io_r0
-                        )
-                        mem_diag["io_write_bytes"] = max(
-                            0, (last_pid_sample.get("procWriteBytes") or 0) - io_w0
-                        )
+                        for src, dst in (
+                            ("procMajFlt", "proc_majflt_delta"),
+                            ("procMinFlt", "proc_minflt_delta"),
+                            ("procReadBytes", "io_read_bytes"),
+                            ("procWriteBytes", "io_write_bytes"),
+                        ):
+                            mem_diag[dst] = _counter_delta(s_pid0, last_pid_sample, src)
                     load_ms = tracked.get("loading_ms")
-                    if load_ms is None and tracked.get("preparing_ms") is not None:
-                        load_ms = tracked.get("preparing_ms")
                     text_ms = tracked.get("prompt_ms")
                     sample_ms = tracked.get("sampling_ms")
                     vae_ms = tracked.get("decoding_ms")
@@ -2544,6 +2718,7 @@ class Runner:
                         "raw": {
                             "stage_times": stage_times,
                             "timings": tracked,
+                            "phase_io": phase_io,
                             "effective": effective,
                             "memory": mem_diag,
                         },
@@ -2563,6 +2738,8 @@ class Runner:
                         "raw": {"stage_times": stage_times, "effective": effective},
                     }
                 self._cancel.wait(self.poll_interval_s)
+        except ValueError as exc:
+            return {"status": "failed", "error": str(exc)}
         except EngineError as exc:
             if exc.uncertain:
                 return {
@@ -2907,6 +3084,9 @@ def compare_benchmarks(
     exec_a = (rec_a.get("metadata") or {}).get("execution_path")
     exec_b = (rec_b.get("metadata") or {}).get("execution_path")
     mixed_execution_paths = bool(exec_a and exec_b and exec_a != exec_b)
+    if mixed_execution_paths or rec_a["fixture"] != rec_b["fixture"]:
+        for stage in stage_deltas.values():
+            stage.update(speedup=None, delta_pct=None, delta_ms=None)
     image_warning = None
     if not same_model:
         image_warning = "different_models"
@@ -2954,30 +3134,42 @@ def compare_benchmarks(
 def list_benchmarks(request: Request):
     runner: Runner = request.app.state.bench
     engine = request.app.state.engine
+    profiles = {key: PROFILES[key][0] for key in BENCH_PROFILES}
+    sweeps = SWEEP_OPTIONS
+    if isinstance(engine, External):
+        profiles = {}
+        sweeps = {}
+        try:
+            _, templates, errors, recipes = engine._catalog_with_recipes(
+                engine.profiles
+            )
+            for key, tpl in templates.items():
+                family = ARCH_SWEEPS.get(tpl.get("architecture"))
+                if (
+                    family
+                    and key not in errors
+                    and _checkpoint_bound(engine, key, tpl, recipes)
+                    and not tpl.get("missingComponents")
+                    and (not tpl.get("needsLora") or tpl["initial"]["loras"])
+                ):
+                    profiles[key] = tpl["name"]
+                    sweeps[key] = SWEEP_OPTIONS[family]
+        except EngineError:
+            pass
     return {
+        "profiles": profiles,
         "runs": runner.list(),
         "active": runner.progress() if runner.active_id else None,
-        "sweeps": SWEEP_OPTIONS,
+        "sweeps": sweeps,
         "engine_mode": getattr(engine, "mode", None),
         "real_available": isinstance(engine, External),
     }
 
 
 @router.post("/plan")
-def plan_benchmark(req: BenchRequest):
+def plan_benchmark(request: Request, req: BenchRequest):
     try:
-        variants = resolve_variants(req.series, req.profile, req.sweep_param)
-        return estimate_plan(
-            req.series,
-            req.profile,
-            variants,
-            fast=req.fast,
-            repeats=req.repeats,
-            fixture=req.fixture,
-            width=req.width,
-            height=req.height,
-            steps=req.steps,
-        )
+        return request.app.state.bench.plan(req)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
 
@@ -3136,31 +3328,45 @@ def _cli_main(argv: list[str] | None = None) -> int:
     p_export.add_argument("--out", type=Path, default=None)
 
     args = parser.parse_args(argv)
-    if args.cmd == "plan":
-        variants = resolve_variants(args.series, args.profile, args.sweep_param)
-        plan = estimate_plan(
-            args.series,
-            args.profile,
-            variants,
-            fast=args.fast,
-            repeats=args.repeats,
-            fixture=args.fixture,
-            width=args.width,
-            height=args.height,
-            steps=args.steps,
-        )
-        print(json.dumps(plan, ensure_ascii=False, indent=2))
-        return 0
-
-    DATABASE.parent.mkdir(parents=True, exist_ok=True)
-    store = Store(DATABASE)
-    store.migrate()
     engine = None
     if os.getenv("DIFFUSIONHUB_MODE") == "external" or os.getenv("DIFFUSIONHUB_URL"):
         try:
             engine = External.from_env()
         except (KeyError, ValueError):
             engine = None
+    if args.cmd in ("plan", "run"):
+        req = BenchRequest(
+            series=args.series,
+            profile=args.profile,
+            sweep_param=args.sweep_param,
+            execution_mode=args.execution_mode,
+            fast=args.fast,
+            repeats=args.repeats,
+            width=args.width,
+            height=args.height,
+            steps=args.steps,
+            cfg=args.cfg,
+            seed=args.seed,
+            sampler=args.sampler,
+            scheduler=args.scheduler,
+            components=json.loads(args.components or "{}"),
+            prompt=args.prompt,
+            max_temp_c=args.max_temp,
+            fixture=args.fixture,
+            confirm=getattr(args, "execute", False) or args.fixture,
+        )
+
+    if args.cmd == "plan":
+        try:
+            plan = Runner(None, engine_getter=lambda: engine).plan(req)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 0
+    DATABASE.parent.mkdir(parents=True, exist_ok=True)
+    store = Store(DATABASE)
+    store.migrate()
     runner = Runner(store, engine_getter=lambda: engine)
 
     if args.cmd == "list":
@@ -3186,27 +3392,11 @@ def _cli_main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        req = BenchRequest(
-            series=args.series,
-            profile=args.profile,
-            sweep_param=args.sweep_param,
-            execution_mode=args.execution_mode,
-            fast=args.fast,
-            repeats=args.repeats,
-            width=args.width,
-            height=args.height,
-            steps=args.steps,
-            cfg=args.cfg,
-            seed=args.seed,
-            sampler=args.sampler,
-            scheduler=args.scheduler,
-            components=json.loads(args.components or "{}"),
-            prompt=args.prompt,
-            max_temp_c=args.max_temp,
-            fixture=args.fixture,
-            confirm=args.execute or args.fixture,
-        )
-        rec = runner.run_sync(req)
+        try:
+            rec = runner.run_sync(req)
+        except (ValueError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         if args.export_json:
             args.export_json.write_text(format_json(rec), encoding="utf-8")
         if args.export_csv:

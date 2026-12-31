@@ -15,11 +15,7 @@ import {
   Thermometer,
 } from "lucide-react";
 import { api } from "./api";
-import {
-  formatDurationMs,
-  formatProfileName,
-  formatSeconds,
-} from "./format";
+import { formatDurationMs, formatProfileName, formatSeconds } from "./format";
 import { computeStageBreakdown } from "./perfChart";
 import "./performance.css";
 
@@ -86,7 +82,82 @@ type CompareResult = {
   } | null;
 };
 
+type Effective = {
+  execution_path: string;
+  binary?: string;
+  build?: string;
+  engine_build?: string;
+  recipe?: string;
+  params_backend?: string;
+  backend?: string;
+  decoder: string;
+  components: Record<string, string>;
+  loras: { id?: string; path?: string; multiplier: number }[];
+  settings?: {
+    width: number;
+    height: number;
+    steps: number;
+    vae_tiling: boolean;
+  };
+  width?: number;
+  height?: number;
+  steps?: number;
+  vae_tiling?: boolean;
+  attn_type?: string;
+  clip_on_cpu?: boolean;
+};
+
+function EffectiveVariants({ items }: { items?: Record<string, Effective> }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {Object.entries(items ?? {}).map(([key, v]) => {
+        const s = v.settings ?? v;
+        return (
+          <div key={key} style={{ overflowWrap: "anywhere", marginBlock: 8 }}>
+            <strong>
+              {key} · {v.execution_path} · {v.engine_build ?? v.build ?? "—"}
+            </strong>
+            <div>
+              {v.binary ?? "—"} {v.recipe}
+            </div>
+            <div>
+              {s.width}×{s.height} · {t("steps")} {s.steps} · {t("decoder")}{" "}
+              {v.decoder} · tiling {s.vae_tiling ? "✓" : "–"}
+            </div>
+            <div>
+              params-backend = {v.params_backend ?? "—"} · backend ={" "}
+              {v.backend ?? (v.clip_on_cpu ? "te=cpu" : "—")} {v.attn_type}
+            </div>
+            <small>
+              {Object.entries(v.components ?? {})
+                .map(([k, id]) => k + " = " + id)
+                .join(" · ")}
+            </small>
+            <div>
+              LoRA ·{" "}
+              {(v.loras ?? [])
+                .map((l) => (l.path ?? l.id) + " × " + l.multiplier)
+                .join(", ") || "—"}
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 type BenchRun = {
+  raw_metrics?: {
+    phase_io?: Record<
+      string,
+      {
+        read_bytes: number | null;
+        write_bytes: number | null;
+        intervals: number;
+      }
+    >;
+  };
   id: string;
   variant: string;
   phase: "cold" | "warmup" | "measured";
@@ -117,10 +188,11 @@ type BenchRecord = {
   status: "running" | "done" | "cancelled" | "aborted" | "failed";
   fixture: boolean;
   fast: boolean;
-  profile: "wai" | "janku" | "qwen" | "zimage";
+  profile: string;
   title: string;
   config?: Record<string, unknown>;
   metadata?: {
+    effective_variants?: Record<string, Effective>;
     seed?: number;
     resolution?: [number, number];
     steps?: number;
@@ -146,10 +218,11 @@ type BenchRecord = {
 type SweepOption = {
   label_ru: string;
   label_en: string;
-  variants: { id: string; label: string }[];
+  variants: { id: string; label: string; params?: Record<string, unknown> }[];
 };
 
 type Plan = {
+  effective_variants?: Record<string, Effective>;
   generations: number;
   cold: number;
   warmup: number;
@@ -197,7 +270,9 @@ function fmtStat(
 export function Performance() {
   const { t, i18n } = useTranslation();
   const [series, setSeries] = useState<"existing" | "ab" | "sweep">("ab");
-  const [profile, setProfile] = useState<"wai" | "janku" | "qwen" | "zimage">("wai");
+  const [profile, setProfile] = useState("");
+  const [profiles, setProfiles] = useState<Record<string, string>>({});
+  const [planError, setPlanError] = useState("");
   const [sweepParam, setSweepParam] = useState("flash_attn");
   const [fast, setFast] = useState(true);
   const [repeats, setRepeats] = useState(3);
@@ -209,12 +284,16 @@ export function Performance() {
   const [fixture, setFixture] = useState(true);
   const [confirmReal, setConfirmReal] = useState(false);
 
-  const [sweeps, setSweeps] = useState<Record<string, Record<string, SweepOption>>>({});
+  const [sweeps, setSweeps] = useState<
+    Record<string, Record<string, SweepOption>>
+  >({});
   const [realAvailable, setRealAvailable] = useState(false);
   const [runs, setRuns] = useState<BenchRecord[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [detail, setDetail] = useState<BenchRecord | null>(null);
-  const [active, setActive] = useState<BenchRecord["progress"] & { id?: string } | null>(null);
+  const [active, setActive] = useState<
+    (BenchRecord["progress"] & { id?: string }) | null
+  >(null);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -233,8 +312,13 @@ export function Performance() {
 
   const profileSweeps = sweeps[profile] ?? {};
   const validSweep =
-    sweepParam in profileSweeps ? sweepParam : Object.keys(profileSweeps)[0] ?? "";
+    sweepParam in profileSweeps
+      ? sweepParam
+      : (Object.keys(profileSweeps)[0] ?? "");
 
+  const fixedBySweep = (key: string) =>
+    series === "sweep" &&
+    profileSweeps[validSweep]?.variants.every((v) => key in (v.params ?? {}));
   async function refreshList() {
     try {
       const r = await api("/api/benchmarks");
@@ -242,6 +326,11 @@ export function Performance() {
       const data = await r.json();
       setRuns(data.runs ?? []);
       setSweeps(data.sweeps ?? {});
+      const catalog = data.profiles ?? {};
+      setProfiles(catalog);
+      setProfile((prev) =>
+        Object.hasOwn(catalog, prev) ? prev : (Object.keys(catalog)[0] ?? ""),
+      );
       setActive(data.active ?? null);
       setRealAvailable(!!data.real_available);
       if (!selectedIdRef.current && data.runs?.length)
@@ -342,6 +431,9 @@ export function Performance() {
 
   useEffect(() => {
     const controller = new AbortController();
+    setPlan(null);
+    setPlanError("");
+    if (!profile) return;
     async function loadPlan() {
       try {
         const r = await api("/api/benchmarks/plan", {
@@ -362,14 +454,32 @@ export function Performance() {
           }),
           signal: controller.signal,
         });
-        if (r.ok) setPlan(await r.json());
+        const data = await r.json();
+        if (controller.signal.aborted) return;
+        if (r.ok) setPlan(data);
+        else
+          setPlanError(
+            typeof data.detail === "string" ? data.detail : "selection",
+          );
       } catch {
-        /* ignore aborted */
+        if (!controller.signal.aborted) setPlanError("failed");
       }
     }
     void loadPlan();
     return () => controller.abort();
-  }, [series, profile, validSweep, fast, repeats, width, height, steps, seed, maxTemp, fixture]);
+  }, [
+    series,
+    profile,
+    validSweep,
+    fast,
+    repeats,
+    width,
+    height,
+    steps,
+    seed,
+    maxTemp,
+    fixture,
+  ]);
 
   async function startRun() {
     setBusy(true);
@@ -395,7 +505,9 @@ export function Performance() {
       });
       if (!r.ok) {
         const body = await r.json().catch(() => ({}));
-        setError(typeof body.detail === "string" ? body.detail : "commandError");
+        setError(
+          typeof body.detail === "string" ? body.detail : "commandError",
+        );
         return;
       }
       const started = await r.json();
@@ -461,7 +573,9 @@ export function Performance() {
             <select
               id="bench-series"
               value={series}
-              onChange={(e) => setSeries(e.target.value as "existing" | "ab" | "sweep")}
+              onChange={(e) =>
+                setSeries(e.target.value as "existing" | "ab" | "sweep")
+              }
             >
               <option value="existing">{t("series_existing")}</option>
               <option value="ab">{t("series_ab")}</option>
@@ -474,16 +588,13 @@ export function Performance() {
               <select
                 id="bench-profile"
                 value={profile}
-                onChange={(e) =>
-                  setProfile(
-                    e.target.value as "wai" | "janku" | "qwen" | "zimage",
-                  )
-                }
+                onChange={(e) => setProfile(e.target.value)}
               >
-                <option value="wai">WAI Illustrious v8</option>
-                <option value="janku">Janku v5</option>
-                <option value="qwen">Qwen-Image 2.1</option>
-                <option value="zimage">Z-Image Turbo v2</option>
+                {Object.entries(profiles).map(([id, name]) => (
+                  <option key={id} value={id}>
+                    {name}
+                  </option>
+                ))}
               </select>
             </label>
             {series === "sweep" && (
@@ -511,6 +622,7 @@ export function Performance() {
                 min={256}
                 max={2048}
                 step={64}
+                disabled={fixedBySweep("width")}
                 value={width}
                 onChange={(e) => setWidth(e.target.valueAsNumber || 1024)}
               />
@@ -522,6 +634,7 @@ export function Performance() {
                 min={256}
                 max={2048}
                 step={64}
+                disabled={fixedBySweep("height")}
                 value={height}
                 onChange={(e) => setHeight(e.target.valueAsNumber || 1024)}
               />
@@ -532,6 +645,7 @@ export function Performance() {
                 type="number"
                 min={1}
                 max={100}
+                disabled={fixedBySweep("steps")}
                 value={steps}
                 onChange={(e) => setSteps(e.target.valueAsNumber || 4)}
               />
@@ -556,7 +670,9 @@ export function Performance() {
                 max={20}
                 disabled={fast}
                 value={repeats}
-                onChange={(e) => setRepeats(Math.max(3, e.target.valueAsNumber || 3))}
+                onChange={(e) =>
+                  setRepeats(Math.max(3, e.target.valueAsNumber || 3))
+                }
               />
             </label>
             <label>
@@ -603,6 +719,17 @@ export function Performance() {
           {!fixture && !realAvailable && series === "existing" && (
             <small className="warning">{t("realEngineUnavailable")}</small>
           )}
+          {planError && (
+            <p role="alert">
+              {t("benchUnavailable")} ·{" "}
+              {planError === "cliRequiresOffline" ||
+              planError === "engineRunning"
+                ? t("benchOffline")
+                : planError}
+            </p>
+          )}
+          {!profile && <p role="status">{t("benchNoProfiles")}</p>}
+          <EffectiveVariants items={plan?.effective_variants} />
           {plan && (
             <div className="planBox" role="status">
               <div>
@@ -638,7 +765,7 @@ export function Performance() {
               <button
                 type="button"
                 className="generate"
-                disabled={busy || (!fixture && !confirmReal)}
+                disabled={busy || !plan || (!fixture && !confirmReal)}
                 onClick={() => void startRun()}
               >
                 <Play />
@@ -661,7 +788,9 @@ export function Performance() {
                     <small>
                       {new Date(r.created_at).toLocaleString(i18n.language)}
                     </small>
-                    <span>{t("bench_" + r.status, { defaultValue: r.status })}</span>
+                    <span>
+                      {t("bench_" + r.status, { defaultValue: r.status })}
+                    </span>
                   </button>
                 </li>
               ))}
@@ -683,7 +812,11 @@ export function Performance() {
                     {activeDetail.title}
                   </h2>
                   <div className="actions">
-                    <div className="viewSwitch" role="group" aria-label={t("performance")}>
+                    <div
+                      className="viewSwitch"
+                      role="group"
+                      aria-label={t("performance")}
+                    >
                       <button
                         type="button"
                         aria-pressed={viewMode === "charts"}
@@ -727,15 +860,27 @@ export function Performance() {
                 <div className="metaStrip">
                   <span>
                     {t("benchStatus")}:{" "}
-                    <b>{t("bench_" + activeDetail.status, { defaultValue: activeDetail.status })}</b>
-                    {activeDetail.error ? ` (${t(activeDetail.error, { defaultValue: activeDetail.error })})` : ""}
+                    <b>
+                      {t("bench_" + activeDetail.status, {
+                        defaultValue: activeDetail.status,
+                      })}
+                    </b>
+                    {activeDetail.error
+                      ? ` (${t(activeDetail.error, { defaultValue: activeDetail.error })})`
+                      : ""}
                   </span>
-                  {activeDetail.metadata?.resolution && (
-                    <span>
-                      {activeDetail.metadata.resolution.join("×")} · {t("steps")}{" "}
-                      {activeDetail.metadata.steps} · Seed {activeDetail.metadata.seed}
-                    </span>
-                  )}
+                  <EffectiveVariants
+                    items={activeDetail.metadata?.effective_variants}
+                  />
+                  {!Object.keys(activeDetail.metadata?.effective_variants ?? {})
+                    .length &&
+                    activeDetail.metadata?.resolution && (
+                      <span>
+                        {activeDetail.metadata.resolution.join("×")} ·{" "}
+                        {t("steps")} {activeDetail.metadata.steps} · Seed{" "}
+                        {activeDetail.metadata.seed}
+                      </span>
+                    )}
                   {activeDetail.metadata?.driver?.gpu_name && (
                     <span>
                       {activeDetail.metadata.driver.gpu_name} ·{" "}
@@ -774,7 +919,10 @@ export function Performance() {
                         bd.totalMs != null && bd.totalMs > 0
                           ? Math.max(
                               4,
-                              Math.min(100, (bd.totalMs / maxVariantTotal) * 100),
+                              Math.min(
+                                100,
+                                (bd.totalMs / maxVariantTotal) * 100,
+                              ),
                             )
                           : 0;
                       const rng = fmtRange(v.measured.total_ms, lang);
@@ -804,7 +952,9 @@ export function Performance() {
                                 </span>
                               )}
                               {v.measured.temp_peak && (
-                                <small>{fmtTemp(v.measured.temp_peak.median)}</small>
+                                <small>
+                                  {fmtTemp(v.measured.temp_peak.median)}
+                                </small>
                               )}
                             </div>
                           </div>
@@ -844,8 +994,11 @@ export function Performance() {
                             <span>
                               {t("stageSample")}:{" "}
                               {formatDurationMs(bd.sampleMs, lang)} ·{" "}
-                              {t("stageVae")}: {formatDurationMs(bd.vaeMs, lang)}
-                              {bd.otherPct >= 1 && bd.otherMs != null && total > 0
+                              {t("stageVae")}:{" "}
+                              {formatDurationMs(bd.vaeMs, lang)}
+                              {bd.otherPct >= 1 &&
+                              bd.otherMs != null &&
+                              total > 0
                                 ? ` · ${t("stageOther")}: ${formatDurationMs(bd.otherMs, lang)}`
                                 : ""}
                             </span>
@@ -908,7 +1061,9 @@ export function Performance() {
                             <tr key={v.variant}>
                               <th>
                                 <b>{v.variant}</b>
-                                <small className="block">n={v.completed_measured}</small>
+                                <small className="block">
+                                  n={v.completed_measured}
+                                </small>
                               </th>
                               <td>
                                 {formatDurationMs(
@@ -928,13 +1083,23 @@ export function Performance() {
                               </td>
                               <td>{fmtStat(v.measured.load_ms, "ms", lang)}</td>
                               <td>{fmtStat(v.measured.text_ms, "ms", lang)}</td>
-                              <td>{fmtStat(v.measured.sample_ms, "ms", lang)}</td>
+                              <td>
+                                {fmtStat(v.measured.sample_ms, "ms", lang)}
+                              </td>
                               <td>{fmtStat(v.measured.vae_ms, "ms", lang)}</td>
                               <td>{fmtStat(v.measured.save_ms, "ms", lang)}</td>
-                              <td>{fmtStat(v.measured.ram_peak, "bytes", lang)}</td>
-                              <td>{fmtStat(v.measured.gtt_peak, "bytes", lang)}</td>
-                              <td>{fmtStat(v.measured.swap_peak, "bytes", lang)}</td>
-                              <td>{fmtStat(v.measured.temp_peak, "temp", lang)}</td>
+                              <td>
+                                {fmtStat(v.measured.ram_peak, "bytes", lang)}
+                              </td>
+                              <td>
+                                {fmtStat(v.measured.gtt_peak, "bytes", lang)}
+                              </td>
+                              <td>
+                                {fmtStat(v.measured.swap_peak, "bytes", lang)}
+                              </td>
+                              <td>
+                                {fmtStat(v.measured.temp_peak, "temp", lang)}
+                              </td>
                               <td>
                                 {fmtStat(v.measured.ssim, "ssim", lang)} /{" "}
                                 {v.measured.psnr
@@ -952,6 +1117,28 @@ export function Performance() {
                       </tbody>
                     </table>
                   </div>
+                )}
+                {activeDetail.runs?.map(
+                  (run) =>
+                    run.raw_metrics?.phase_io &&
+                    Object.keys(run.raw_metrics.phase_io).length > 0 && (
+                      <details key={run.id}>
+                        <summary>
+                          {run.variant} · {run.phase} #{run.iteration} ·{" "}
+                          {t("diskIo")}
+                        </summary>
+                        <p>{t("benchIoNote")}</p>
+                        {Object.entries(run.raw_metrics.phase_io).map(
+                          ([stage, io]) => (
+                            <div key={stage}>
+                              {stage} ({io.intervals}) ·{" "}
+                              {fmtBytes(io.read_bytes ?? undefined)} /{" "}
+                              {fmtBytes(io.write_bytes ?? undefined)}
+                            </div>
+                          ),
+                        )}
+                      </details>
+                    ),
                 )}
                 {hasDiagnostics && viewMode === "tables" && (
                   <div className="diagSection">
@@ -982,10 +1169,13 @@ export function Performance() {
                             const d = v.diagnostics ?? {};
                             return (
                               <tr key={v.variant}>
-                                <th><b>{v.variant}</b></th>
+                                <th>
+                                  <b>{v.variant}</b>
+                                </th>
                                 <td>{fmtBytes(d.available_min)}</td>
                                 <td>
-                                  {fmtBytes(d.pss_peak)} / {fmtBytes(d.rss_peak)}
+                                  {fmtBytes(d.pss_peak)} /{" "}
+                                  {fmtBytes(d.rss_peak)}
                                 </td>
                                 <td>
                                   {typeof d.psi_some_ms === "number"
@@ -1058,7 +1248,11 @@ export function Performance() {
                       >
                         {doneHistory.map((r) => (
                           <option key={r.id} value={r.id}>
-                            {r.title} ({new Date(r.created_at).toLocaleDateString(i18n.language)})
+                            {r.title} (
+                            {new Date(r.created_at).toLocaleDateString(
+                              i18n.language,
+                            )}
+                            )
                           </option>
                         ))}
                       </select>
@@ -1088,7 +1282,11 @@ export function Performance() {
                       >
                         {doneHistory.map((r) => (
                           <option key={r.id} value={r.id}>
-                            {r.title} ({new Date(r.created_at).toLocaleDateString(i18n.language)})
+                            {r.title} (
+                            {new Date(r.created_at).toLocaleDateString(
+                              i18n.language,
+                            )}
+                            )
                           </option>
                         ))}
                       </select>
@@ -1144,7 +1342,8 @@ export function Performance() {
                             ] as const
                           ).map(([k, label]) => {
                             const st = cmpResult.stages[k];
-                            if (!st || (st.a == null && st.b == null)) return null;
+                            if (!st || (st.a == null && st.b == null))
+                              return null;
                             const maxV = Math.max(1, st.a ?? 0, st.b ?? 0);
                             return (
                               <div className="cmpStageRow" key={k}>
@@ -1238,7 +1437,9 @@ export function Performance() {
                                 if (!st) return null;
                                 return (
                                   <tr key={k}>
-                                    <th><b>{label}</b></th>
+                                    <th>
+                                      <b>{label}</b>
+                                    </th>
                                     <td>{formatDurationMs(st.a, lang)}</td>
                                     <td>{formatDurationMs(st.b, lang)}</td>
                                     <td>
@@ -1261,7 +1462,10 @@ export function Performance() {
                       {cmpResult.a.image_url && cmpResult.b.image_url && (
                         <div className="comparison" style={{ marginTop: 12 }}>
                           <div className="split">
-                            <img src={cmpResult.a.image_url} alt={cmpResult.a.variant} />
+                            <img
+                              src={cmpResult.a.image_url}
+                              alt={cmpResult.a.variant}
+                            />
                             <img
                               src={cmpResult.b.image_url}
                               alt={cmpResult.b.variant}
@@ -1274,12 +1478,18 @@ export function Performance() {
                               type="range"
                               aria-label={t("compareRuns")}
                               value={cmpCut}
-                              onChange={(e) => setCmpCut(Number(e.target.value))}
+                              onChange={(e) =>
+                                setCmpCut(Number(e.target.value))
+                              }
                             />
                           </div>
                           <div className="heading">
-                            <small>A: {cmpResult.a.title} ({cmpResult.a.variant})</small>
-                            <small>B: {cmpResult.b.title} ({cmpResult.b.variant})</small>
+                            <small>
+                              A: {cmpResult.a.title} ({cmpResult.a.variant})
+                            </small>
+                            <small>
+                              B: {cmpResult.b.title} ({cmpResult.b.variant})
+                            </small>
                           </div>
                         </div>
                       )}
@@ -1293,10 +1503,12 @@ export function Performance() {
                   <div className="heading">
                     <h2>
                       <ArrowLeftRight />
-                      {t("compare")} ({comparePair[0].variant} vs {comparePair[1].variant})
+                      {t("compare")} ({comparePair[0].variant} vs{" "}
+                      {comparePair[1].variant})
                     </h2>
                     <small>
-                      SSIM {fmtStat(comparePair[1].measured.ssim, "ssim", lang)} · PSNR{" "}
+                      SSIM {fmtStat(comparePair[1].measured.ssim, "ssim", lang)}{" "}
+                      · PSNR{" "}
                       {comparePair[1].measured.psnr
                         ? fmtStat(comparePair[1].measured.psnr, "psnr", lang)
                         : "∞"}

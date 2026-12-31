@@ -323,6 +323,7 @@ def test_benchmark_api_and_cli(tmp_path, monkeypatch):
                 "series": "sweep",
                 "profile": "wai",
                 "sweep_param": "vae_tiling",
+                "fixture": True,
                 "fast": True,
             },
         )

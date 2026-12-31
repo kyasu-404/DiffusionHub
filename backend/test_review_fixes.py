@@ -332,6 +332,12 @@ def test_p2_01_exclusive_lease_blocks_parallel_worker_and_benchmark(tmp_path):
             active_count -= 1
         return {"status": "done", "total_ms": 50.0, "png": _png_bytes()}
 
+    runner.plan = lambda req, prepared: benchmark.estimate_plan(
+        req.series,
+        req.profile,
+        benchmark.resolve_variants(req.series, req.profile),
+        fast=req.fast,
+    )
     runner._exec_real = fake_real
 
     worker.thread.start()
@@ -402,7 +408,7 @@ def test_p2_02_strict_lora_matching_and_no_duplicate_sweep(tmp_path):
     }
     files = {
         "diffusion_models/qwen.gguf": "diffusion_models",
-        "text_encoders/qwen_llm.gguf": "text_encoders",
+        "text_encoders/Qwen3VL.safetensors": "text_encoders",
         "vae/qwen_vae.safetensors": "vae",
     }
     tpl = profiles.template("qwen", PROFILES["qwen"][0], qwen_recipe, files, caps, {})
@@ -487,26 +493,13 @@ def test_p2_02_strict_lora_matching_and_no_duplicate_sweep(tmp_path):
     store.migrate()
     eng = external.External(FakeClient(), {})
     runner = benchmark.Runner(store, engine_getter=lambda: eng, poll_interval_s=0.01)
-    rec = runner.run_sync(
-        benchmark.BenchRequest(
-            series="sweep",
-            profile="qwen",
-            sweep_param="lora_variant",
-            fast=True,
-            fixture=False,
-            confirm=True,
-            components=files,
+    with pytest.raises(ValueError, match="missingLora:qwen_8step"):
+        runner.run_sync(
+            benchmark.BenchRequest(
+                series="sweep", profile="qwen", sweep_param="lora_variant", confirm=True
+            )
         )
-    )
-    assert rec["status"] == "failed"
-    assert rec["error"] == "missingLora:qwen_8step"
-    # Only the 4-step variant ran; 8-step was rejected instead of repeating 4-step
-    assert len(submitted) == 1
-    assert submitted[0]["lora"][0]["path"] == "qwen-4step.safetensors"
-    assert (
-        rec["metadata"]["effective_variants"]["lora_4step"]["loras"][0]["kind"]
-        == "qwen_4step"
-    )
+    assert submitted == []
 
 
 # --- P2-03 & P2-04: Strict VAE/TAE filtering, recipe default opt-out, and VAE tiling ---

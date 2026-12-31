@@ -779,3 +779,4 @@ def test_benchmark_compare_flags_mixed_cli_vs_server(tmp_path):
     assert cmp["mixed_execution_paths"] is True
     assert cmp["a"]["execution_path"] == "sd-cli"
     assert cmp["b"]["execution_path"] == "sd-server"
+    assert all(stage["speedup"] is None for stage in cmp["stages"].values())
