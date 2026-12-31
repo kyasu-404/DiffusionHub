@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -101,6 +102,34 @@ def audit(out, reviewed, reviewed_current):
                 git(src, "apply", "--check", *sd_patches)
 
 
+def write_manifests(out: Path, build: Path, targets: list[str]) -> tuple[str, str]:
+    """Write consistent SHA256SUMS for both build root ($out) and archive/package root ($build)."""
+    out_sums = "".join(
+        f"{digest(build / 'bin' / name)}  build/bin/{name}\n" for name in targets
+    )
+    pkg_sums = "".join(
+        f"{digest(build / 'bin' / name)}  bin/{name}\n" for name in targets
+    )
+    (out / "SHA256SUMS").write_text(out_sums, encoding="utf-8")
+    (build / "SHA256SUMS").write_text(pkg_sums, encoding="utf-8")
+    return out_sums, pkg_sums
+
+
+def package_archive(build: Path, archive_path: Path, targets: list[str]) -> Path:
+    """Create release tar.gz whose embedded SHA256SUMS matches extracted bin/<target> paths."""
+    pkg_sums = "".join(
+        f"{digest(build / 'bin' / name)}  bin/{name}\n" for name in targets
+    )
+    sums_file = build / "SHA256SUMS"
+    sums_file.write_text(pkg_sums, encoding="utf-8")
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "w:gz") as tar:
+        for name in targets:
+            tar.add(build / "bin" / name, arcname=f"bin/{name}")
+        tar.add(sums_file, arcname="SHA256SUMS")
+    return archive_path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -111,6 +140,12 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="disable optimization")
     parser.add_argument(
         "--jobs", type=int, default=None, help="override parallel build jobs"
+    )
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        default=None,
+        help="optional path to write tar.gz archive with matching bin/* SHA256SUMS",
     )
     args = parser.parse_args()
     out = args.out.resolve()
@@ -151,11 +186,10 @@ def main():
         check=True,
         env={**os.environ, "CMAKE_BUILD_PARALLEL_LEVEL": str(jobs)},
     )
-    sums = "".join(
-        f"{digest(build / 'bin' / name)}  build/bin/{name}\n" for name in targets
-    )
-    (out / "SHA256SUMS").write_text(sums)
-    print(sums)
+    out_sums, _ = write_manifests(out, build, targets)
+    if args.archive is not None:
+        package_archive(build, args.archive.resolve(), targets)
+    print(out_sums)
 
 
 if __name__ == "__main__":

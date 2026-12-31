@@ -21,7 +21,7 @@ import { Gauge, Images, SlidersHorizontal } from "lucide-react";
 import { Generation, type Template } from "./Generation";
 import { Queue, useQueue } from "./Queue";
 import { Art } from "./Art";
-import { formatBuildLabel, formatSeconds } from "./format";
+import { formatBuildLabel, formatSeconds, normalizeProfileId } from "./format";
 import "./i18n";
 import "@fontsource-variable/manrope";
 import "./style.css";
@@ -47,6 +47,7 @@ function App({ configured }: { configured: boolean }) {
   const [config, setConfig] = useState<Config>();
   const [offline, setOffline] = useState(false);
   const [selected, select] = useState("");
+  const [draftRevision, setDraftRevision] = useState(0);
   const [failed, setFailed] = useState("");
   const queue = useQueue();
   const { job } = queue;
@@ -85,14 +86,8 @@ function App({ configured }: { configured: boolean }) {
   const visibleTemplates = baseTemplates.length
     ? baseTemplates
     : (config?.templates ?? []);
-  const normalizedSelected =
-    selected === "wai_dmd2"
-      ? "wai"
-      : selected === "janku_dmd2"
-        ? "janku"
-        : selected === "dmd2"
-          ? "wai"
-          : selected;
+  const visibleIds = visibleTemplates.map((item) => item.id);
+  const normalizedSelected = normalizeProfileId(selected, visibleIds);
   const profile =
     visibleTemplates.find((item) => item.id === normalizedSelected) ??
     config?.templates.find((item) => item.id === selected) ??
@@ -134,12 +129,9 @@ function App({ configured }: { configured: boolean }) {
       result.current?.scrollIntoView();
     }
   }
-  const disabled =
-    !config?.queueEnabled ||
-    offline ||
-    !queue.state ||
-    queue.disconnected ||
-    queue.busy;
+  const localDisabled =
+    offline || !queue.state || queue.disconnected || queue.busy;
+  const disabled = !config?.queueEnabled || localDisabled;
   const src = "/api/jobs/" + job?.id + "/image";
   const size = job?.size;
   const done = job?.status === "done" && failed !== job.id;
@@ -334,13 +326,20 @@ function App({ configured }: { configured: boolean }) {
                 }
               } else {
                 queue.clearError();
-                const { profile, ...draft } = data;
+                const { profile: rawProfile, ...draft } = data;
+                const targetProfile = normalizeProfileId(rawProfile, visibleIds);
+                const decoderMode = draft.components.tae
+                  ? "tae"
+                  : draft.components.vae
+                    ? "vae"
+                    : "auto";
                 localStorage.setItem(
-                  "dh.draft.1." + mode + "." + profile,
-                  JSON.stringify(draft),
+                  "dh.draft.1." + mode + "." + targetProfile,
+                  JSON.stringify({ ...draft, decoderMode }),
                 );
-                localStorage.setItem("model." + mode, profile);
-                select(profile);
+                localStorage.setItem("model." + mode, targetProfile);
+                select(targetProfile);
+                setDraftRevision((v) => v + 1);
                 void connect();
               }
               location.hash = "#generate";
@@ -350,7 +349,7 @@ function App({ configured }: { configured: boolean }) {
           <div className="panels">
             {config && profile ? (
               <Generation
-                key={mode + profile.id}
+                key={mode + "." + profile.id + "." + draftRevision}
                 mode={mode}
                 profile={profile}
                 profiles={visibleTemplates}
@@ -517,6 +516,7 @@ function App({ configured }: { configured: boolean }) {
                   mode={mode}
                   cancel={!!config?.cancel}
                   disabled={disabled}
+                  localDisabled={localDisabled}
                   show={show}
                 />
               </div>

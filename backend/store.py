@@ -6,11 +6,13 @@ from threading import Lock
 from uuid import uuid4
 
 from .engine import snapshot
+from .lease import ExecutionLease
 
 
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self.lease = ExecutionLease(path.with_suffix(".gpu.lock"))
         self._live_lock = Lock()
         self._live: dict[str, dict] = {}
         if path.name == "database.sqlite3":

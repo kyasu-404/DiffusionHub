@@ -167,6 +167,7 @@ class Managed(External):
         self._out_dir = self.data_dir / "managed-output"
         self._dgl_dir = self.data_dir / "managed-dgl"
         self._proc: subprocess.Popen | None = None
+        self._ready: bool = False
         self._log_fp = None
         self._lock = Lock()
         self._stop = Event()
@@ -280,14 +281,15 @@ class Managed(External):
         env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev_ld}" if prev_ld else lib_dir
         return env
 
-    def _spawn(self) -> None:
+    def _spawn(self) -> subprocess.Popen:
         self._out_dir.mkdir(parents=True, exist_ok=True)
         self._dgl_dir.mkdir(parents=True, exist_ok=True)
         _write_secret_file(self._key_file, self._key)
         self._close_log()
         self._log_fp = self._log_file.open("a", encoding="utf-8", errors="replace")
         argv = self._build_argv()
-        self._proc = subprocess.Popen(
+        self._ready = False
+        proc = subprocess.Popen(
             argv,
             stdout=self._log_fp,
             stderr=subprocess.STDOUT,
@@ -295,6 +297,24 @@ class Managed(External):
             env=self._build_env(),
             shell=False,
         )
+        self._proc = proc
+        return proc
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen | None) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except OSError:
+                pass
+        except OSError:
+            pass
 
     def _close_log(self) -> None:
         if self._log_fp is not None:
@@ -304,27 +324,39 @@ class Managed(External):
                 pass
             self._log_fp = None
 
-    def _wait_ready(self) -> bool:
+    def _wait_ready(self, proc: subprocess.Popen | None = None) -> bool:
         deadline = time.monotonic() + self.ready_timeout
+        target = proc if proc is not None else self._proc
         while time.monotonic() < deadline and not self._stop.is_set():
-            proc = self._proc
-            if proc is None or proc.poll() is not None:
+            if target is None or target.poll() is not None:
                 return False
             try:
                 self.client.capabilities()
-                return True
+                return target.poll() is None and not self._stop.is_set()
             except EngineError as exc:
                 if exc.code == "auth":
                     return False
-                time.sleep(0.25)
+                self._stop.wait(0.25)
         return False
 
     def start(self) -> None:
         with self._lock:
             self._stop.clear()
             self.failed_reason = None
-            self._spawn()
-        if not self._wait_ready():
+            self._ready = False
+            proc = self._spawn()
+        ready = self._wait_ready(proc)
+        if ready:
+            with self._lock:
+                if (
+                    not self._stop.is_set()
+                    and self._proc is proc
+                    and proc.poll() is None
+                ):
+                    self._ready = True
+                else:
+                    ready = False
+        if not ready:
             self.stop()
             raise RuntimeError("managedStartFailed")
         self._supervisor = Thread(
@@ -333,29 +365,37 @@ class Managed(External):
         self._supervisor.start()
 
     def _supervise(self) -> None:
-        while not self._stop.wait(1.0):
+        while not self._stop.is_set():
             with self._lock:
                 proc = self._proc
-                if proc is None or proc.poll() is None:
-                    continue
-                code = proc.returncode
-                now = time.monotonic()
-                while self._restarts and now - self._restarts[0] > RESTART_WINDOW:
-                    self._restarts.popleft()
-                if len(self._restarts) >= MAX_RESTARTS:
-                    log.error(
-                        "Managed sd-server exited (%s) and exceeded %d restarts in %ds",
-                        code,
-                        MAX_RESTARTS,
-                        int(RESTART_WINDOW),
-                    )
-                    self.failed_reason = "managedCrashed"
-                    return
-                attempt = len(self._restarts)
-                self._restarts.append(now)
+                if proc is not None and proc.poll() is None and self._ready:
+                    need_restart = False
+                    code = None
+                    attempt = 0
+                else:
+                    self._ready = False
+                    need_restart = True
+                    code = proc.returncode if proc is not None else None
+                    now = time.monotonic()
+                    while self._restarts and now - self._restarts[0] > RESTART_WINDOW:
+                        self._restarts.popleft()
+                    if len(self._restarts) >= MAX_RESTARTS:
+                        log.error(
+                            "Managed sd-server exited/unready (%s) and exceeded %d restarts in %ds",
+                            code,
+                            MAX_RESTARTS,
+                            int(RESTART_WINDOW),
+                        )
+                        self.failed_reason = "managedCrashed"
+                        return
+                    attempt = len(self._restarts)
+                    self._restarts.append(now)
+            if not need_restart:
+                self._stop.wait(1.0)
+                continue
             backoff = BACKOFFS[min(attempt, len(BACKOFFS) - 1)]
             log.warning(
-                "Managed sd-server exited (%s); restarting in %.1fs (%d/%d)",
+                "Managed sd-server exited/unready (%s); restarting in %.1fs (%d/%d)",
                 code,
                 backoff,
                 attempt + 1,
@@ -367,12 +407,33 @@ class Managed(External):
                 if self._stop.is_set():
                     return
                 try:
-                    self._spawn()
+                    spawned = self._spawn()
                 except OSError:
                     self.failed_reason = "managedCrashed"
                     return
-            if not self._wait_ready():
-                log.warning("Managed sd-server failed readiness check after restart")
+            ready = self._wait_ready(spawned)
+            kill_after: subprocess.Popen | None = None
+            with self._lock:
+                if self._stop.is_set():
+                    if self._proc is spawned:
+                        self._proc = None
+                    self._ready = False
+                    kill_after = spawned
+                elif ready and self._proc is spawned and spawned.poll() is None:
+                    self._ready = True
+                else:
+                    self._ready = False
+                    if self._proc is spawned:
+                        self._proc = None
+                    kill_after = spawned
+            if kill_after is not None:
+                if not self._stop.is_set():
+                    log.warning(
+                        "Managed sd-server failed readiness check after restart; terminating process"
+                    )
+                self._terminate_proc(kill_after)
+                if self._stop.is_set():
+                    return
 
     @property
     def pid(self) -> int | None:
@@ -385,6 +446,7 @@ class Managed(External):
         with self._lock:
             return (
                 self.failed_reason is None
+                and self._ready
                 and self._proc is not None
                 and self._proc.poll() is None
             )
@@ -392,19 +454,19 @@ class Managed(External):
     def stop(self) -> None:
         self._stop.set()
         with self._lock:
+            self._ready = False
             proc = self._proc
             self._proc = None
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+        self._terminate_proc(proc)
         sup = self._supervisor
         if sup is not None and sup.is_alive() and sup is not current_thread():
             sup.join(timeout=5)
         self._supervisor = None
+        with self._lock:
+            leftover = self._proc
+            self._proc = None
+            self._ready = False
+        self._terminate_proc(leftover)
         self._close_log()
         try:
             self._key_file.unlink(missing_ok=True)
@@ -414,9 +476,13 @@ class Managed(External):
     def catalog(self, profiles):
         if self.failed_reason:
             raise EngineError(self.failed_reason)
+        if not self.healthy():
+            raise EngineError("unavailableEngine")
         return super().catalog(profiles)
 
     def execute(self, run):
         if self.failed_reason:
             raise EngineError(self.failed_reason, uncertain=run.recovering)
+        if not self.healthy():
+            raise EngineError("unavailableEngine", uncertain=run.recovering)
         return super().execute(run)

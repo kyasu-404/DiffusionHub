@@ -161,12 +161,14 @@ export function useQueue() {
 export function Queue({
   queue,
   disabled,
+  localDisabled,
   mode,
   cancel,
   show,
 }: {
   queue: ReturnType<typeof useQueue>;
   disabled: boolean;
+  localDisabled?: boolean;
   mode?: string;
   cancel: boolean;
   show: () => void;
@@ -174,6 +176,7 @@ export function Queue({
   const { t, i18n } = useTranslation();
   const { state, send, active, job, select } = queue;
   if (!state) return null;
+  const safeLocalDisabled = localDisabled ?? disabled;
   const waiting = state.jobs.filter((j) => j.status === "queued");
   const paused = state.paused;
   const toggle = paused ? "resume" : "pause";
@@ -187,7 +190,7 @@ export function Queue({
         </h2>
         <button
           className="example"
-          disabled={disabled}
+          disabled={paused ? disabled : safeLocalDisabled}
           onClick={() => send({ action: toggle })}
         >
           {paused ? <Play size={16} /> : <Pause size={16} />}
@@ -208,12 +211,13 @@ export function Queue({
             action: "up" | "down" | "cancel" | "retry",
             icon: React.ReactNode,
             blocked = false,
+            localOnly = false,
           ) {
             return (
               <button
                 aria-label={t(action)}
                 title={t(action)}
-                disabled={disabled || blocked}
+                disabled={(localOnly ? safeLocalDisabled : disabled) || blocked}
                 onClick={() => {
                   if (
                     action === "retry" &&
@@ -286,13 +290,13 @@ export function Queue({
               <div className="tools">
                 {queued && (
                   <>
-                    {control("up", <ArrowUp />, j === waiting[0])}
-                    {control("down", <ArrowDown />, j === waiting.at(-1))}
+                    {control("up", <ArrowUp />, j === waiting[0], true)}
+                    {control("down", <ArrowDown />, j === waiting.at(-1), true)}
                   </>
                 )}
                 {queued || running
                   ? (queued || (cancel && !!j.can_cancel)) &&
-                    control("cancel", <X />)
+                    control("cancel", <X />, false, queued)
                   : j.mode === mode &&
                     j.status !== "cancelling" &&
                     control("retry", <RotateCcw />)}

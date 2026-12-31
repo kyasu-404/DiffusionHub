@@ -14,6 +14,7 @@ from .profiles import (
     native_settings,
     template,
     validate,
+    wire_models,
 )
 from .sdcpp import Client, EngineError, png, require
 
@@ -98,6 +99,10 @@ class External:
         return cancel, errors
 
     def catalog(self, profiles):
+        cancel, templates, errors, _ = self._catalog_with_recipes(profiles)
+        return cancel, templates, errors
+
+    def _catalog_with_recipes(self, profiles):
         caps = self.client.capabilities()
         try:
             require(caps["generation_model_selection"] is True)
@@ -124,6 +129,9 @@ class External:
             )
             recipes = {r["id"]: r for r in self.client.recipes()["recipes"]}
             files = {f["id"]: f["category"] for f in self.client.model_files()["files"]}
+            tiling_locked = bool(
+                self.mode == "managed" and getattr(self, "vae_tiling", False)
+            )
             errors = {}
             templates = {}
             for name in dict.fromkeys([*profiles, *PROFILES]):
@@ -133,7 +141,14 @@ class External:
                     errors[name] = "selection"
                     continue
                 item = template(
-                    name, PROFILES[name][0], recipe, files, caps, features, profile
+                    name,
+                    PROFILES[name][0],
+                    recipe,
+                    files,
+                    caps,
+                    features,
+                    profile,
+                    tiling_locked=tiling_locked,
                 )
                 templates[name] = item
                 if not profile:
@@ -145,7 +160,7 @@ class External:
                     problem = "missingLora"
                 if problem:
                     errors[name] = problem
-            return cancel, templates, errors
+            return cancel, templates, errors, recipes
         except (TypeError, KeyError, AttributeError, ValueError):
             raise EngineError("incompatible") from None
 
@@ -182,12 +197,15 @@ class External:
             lora=request.lora,
             multiplier=request.multiplier,
         )
-        cancel, templates, errors = self.catalog({request.profile: profile})
+        cancel, templates, errors, recipes = self._catalog_with_recipes(
+            {request.profile: profile}
+        )
         if request.profile in errors:
             raise EngineError(errors[request.profile])
+        tpl = templates[request.profile]
         if request.settings:
             validate(
-                templates[request.profile],
+                tpl,
                 request.settings,
                 profile.models,
                 request.loras,
@@ -195,8 +213,10 @@ class External:
         run.progress(-1, "submitting", cancel)
         if run.cancelled():
             raise Cancelled
+        recipe_def = recipes.get(profile.recipe)
+        wire_selection = wire_models(recipe_def, profile.models)
         body = {
-            "model": {"recipe": profile.recipe, "models": profile.models},
+            "model": {"recipe": profile.recipe, "models": wire_selection},
             "prompt": request.prompt,
             "seed": request.seed,
             "width": request.size[0],
@@ -217,7 +237,13 @@ class External:
             else [],
         }
         if request.settings:
-            body.update(native_settings(request.settings))
+            body.update(
+                native_settings(
+                    request.settings,
+                    tiling_supported=bool(tpl.get("tiling")),
+                    tiling_locked=bool(tpl.get("tilingLocked")),
+                )
+            )
             body["lora"] = [
                 {**entry.model_dump(), "is_high_noise": False}
                 for entry in request.loras
@@ -228,7 +254,9 @@ class External:
         return self.poll(run, job, created, deadline)
 
     def poll(self, run, job, created, deadline):
-        sent = False
+        cancel_confirmed = False
+        cancel_attempts = 0
+        max_cancel_attempts = 5
         pending = None
         failures = 0
         while not run.stop.is_set():
@@ -250,6 +278,8 @@ class External:
                 if status == "cancelled":
                     raise Cancelled
                 require(status in ("queued", "generating"))
+                if reply.get("cancel_requested") is True:
+                    cancel_confirmed = True
                 if time.time() >= deadline:
                     raise EngineError("jobTimeout")
                 phase, ratio, step_done, step_total, eta_s = progress_detail(
@@ -262,14 +292,36 @@ class External:
                     total_steps=step_total,
                     eta_s=eta_s,
                 )
-                if run.cancelled() and not sent:
-                    sent = True
+                failures = 0
+                if (
+                    run.cancelled()
+                    and not cancel_confirmed
+                    and cancel_attempts < max_cancel_attempts
+                    and time.time() < deadline
+                ):
+                    cancel_attempts += 1
                     # A terminal reply may already contain the only copy before TTL.
                     response = self.client.cancel(job)
-                    if response.get("status") in ("completed", "cancelled", "failed"):
-                        pending = response
+                    if response:
+                        if "id" in response:
+                            require(response.get("id") == job)
+                        if "created" in response:
+                            require(response.get("created") == created)
+                        if response.get("status") in (
+                            "completed",
+                            "cancelled",
+                            "failed",
+                        ):
+                            cancel_confirmed = True
+                            pending = response
+                            continue
+                        if (
+                            response.get("status") in ("queued", "generating")
+                            or response.get("cancel_requested") is True
+                        ):
+                            cancel_confirmed = True
+                    # 409 returns {} so the next GET re-reads the actual state.
                     continue
-                failures = 0
             except EngineError as exc:
                 if (
                     exc.code in ("network", "unavailableEngine")

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
@@ -20,6 +20,7 @@ import {
   formatProfileName,
   formatSeconds,
 } from "./format";
+import { computeStageBreakdown } from "./perfChart";
 import "./performance.css";
 
 type StatBlock = {
@@ -222,6 +223,10 @@ export function Performance() {
   const [cmpResult, setCmpResult] = useState<CompareResult | null>(null);
   const [cmpCut, setCmpCut] = useState(50);
   const [viewMode, setViewMode] = useState<"charts" | "tables">("charts");
+  const detailAbortRef = useRef<AbortController | null>(null);
+  const detailReqRef = useRef(0);
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
 
   const profileSweeps = sweeps[profile] ?? {};
   const validSweep =
@@ -236,7 +241,8 @@ export function Performance() {
       setSweeps(data.sweeps ?? {});
       setActive(data.active ?? null);
       setRealAvailable(!!data.real_available);
-      if (!selectedId && data.runs?.length) setSelectedId(data.runs[0].id);
+      if (!selectedIdRef.current && data.runs?.length)
+        setSelectedId(data.runs[0].id);
       const doneRuns = (data.runs ?? []).filter(
         (x: BenchRecord) => x.status === "done",
       );
@@ -249,24 +255,51 @@ export function Performance() {
   }
 
   async function loadDetail(id: string) {
+    detailAbortRef.current?.abort();
+    const reqId = ++detailReqRef.current;
     if (!id) {
+      detailAbortRef.current = null;
       setDetail(null);
       return;
     }
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     try {
-      const r = await api("/api/benchmarks/" + id);
+      const r = await api("/api/benchmarks/" + id, {
+        signal: controller.signal,
+      });
       if (!r.ok) throw Error();
-      setDetail(await r.json());
+      const data: BenchRecord = await r.json();
+      if (
+        controller.signal.aborted ||
+        reqId !== detailReqRef.current ||
+        selectedIdRef.current !== id ||
+        data.id !== id
+      ) {
+        return;
+      }
+      setDetail(data);
     } catch {
-      setError("failed");
+      if (
+        !controller.signal.aborted &&
+        reqId === detailReqRef.current &&
+        selectedIdRef.current === id
+      ) {
+        setError("failed");
+      }
     }
   }
 
   useEffect(() => {
     void refreshList();
+    return () => {
+      detailAbortRef.current?.abort();
+    };
   }, []);
 
   useEffect(() => {
+    selectedIdRef.current = selectedId;
+    setDetail((prev) => (prev && prev.id === selectedId ? prev : null));
     void loadDetail(selectedId);
   }, [selectedId]);
 
@@ -284,6 +317,7 @@ export function Performance() {
         const r = await api("/api/benchmarks/compare?" + qs.toString(), {
           signal: controller.signal,
         });
+        if (controller.signal.aborted) return;
         if (r.ok) setCmpResult(await r.json());
         else setCmpResult(null);
       } catch {
@@ -298,7 +332,7 @@ export function Performance() {
     if (!active && detail?.status !== "running") return;
     const timer = window.setInterval(() => {
       void refreshList();
-      if (selectedId) void loadDetail(selectedId);
+      if (selectedIdRef.current) void loadDetail(selectedIdRef.current);
     }, 1000);
     return () => clearInterval(timer);
   }, [active, detail?.status, selectedId]);
@@ -362,6 +396,7 @@ export function Performance() {
         return;
       }
       const started = await r.json();
+      selectedIdRef.current = started.id;
       setSelectedId(started.id);
       await refreshList();
       await loadDetail(started.id);
@@ -378,7 +413,11 @@ export function Performance() {
     await loadDetail(id);
   }
 
-  const variants = detail?.summary?.variants ? Object.values(detail.summary.variants) : [];
+  const activeDetail =
+    detail && (!selectedId || detail.id === selectedId) ? detail : null;
+  const variants = activeDetail?.summary?.variants
+    ? Object.values(activeDetail.summary.variants)
+    : [];
   const comparePair = variants.filter((v) => v.sample_image_id).slice(0, 2);
   const doneHistory = runs.filter((r) => r.status === "done");
   const runAVariants = Object.keys(
@@ -606,7 +645,7 @@ export function Performance() {
               {runs.map((r) => (
                 <li
                   key={r.id}
-                  aria-current={detail?.id === r.id}
+                  aria-current={selectedId === r.id}
                   onClick={() => setSelectedId(r.id)}
                 >
                   <button type="button" className="entry">
@@ -623,7 +662,7 @@ export function Performance() {
         </section>
 
         <section className="perfResults">
-          {!detail ? (
+          {!activeDetail ? (
             <div className="card">
               <p>{t("benchEmpty")}</p>
             </div>
@@ -632,8 +671,8 @@ export function Performance() {
               <div className="card">
                 <div className="heading">
                   <h2>
-                    {detail.fixture ? <FlaskConical /> : <Activity />}
-                    {detail.title}
+                    {activeDetail.fixture ? <FlaskConical /> : <Activity />}
+                    {activeDetail.title}
                   </h2>
                   <div className="actions">
                     <div className="viewSwitch" role="group" aria-label={t("performance")}>
@@ -656,21 +695,21 @@ export function Performance() {
                         {t("viewTables")}
                       </button>
                     </div>
-                    {detail.fixture && (
+                    {activeDetail.fixture && (
                       <span className="fixtureBadge">{t("fixtureBadge")}</span>
                     )}
                     <a
                       className="link"
-                      href={`/api/benchmarks/${detail.id}/export?format=csv`}
-                      download={`benchmark-${detail.id.slice(0, 8)}.csv`}
+                      href={`/api/benchmarks/${activeDetail.id}/export?format=csv`}
+                      download={`benchmark-${activeDetail.id.slice(0, 8)}.csv`}
                     >
                       <Download />
                       CSV
                     </a>
                     <a
                       className="link"
-                      href={`/api/benchmarks/${detail.id}/export?format=json`}
-                      download={`benchmark-${detail.id.slice(0, 8)}.json`}
+                      href={`/api/benchmarks/${activeDetail.id}/export?format=json`}
+                      download={`benchmark-${activeDetail.id.slice(0, 8)}.json`}
                     >
                       <Download />
                       JSON
@@ -680,19 +719,19 @@ export function Performance() {
                 <div className="metaStrip">
                   <span>
                     {t("benchStatus")}:{" "}
-                    <b>{t("bench_" + detail.status, { defaultValue: detail.status })}</b>
-                    {detail.error ? ` (${t(detail.error, { defaultValue: detail.error })})` : ""}
+                    <b>{t("bench_" + activeDetail.status, { defaultValue: activeDetail.status })}</b>
+                    {activeDetail.error ? ` (${t(activeDetail.error, { defaultValue: activeDetail.error })})` : ""}
                   </span>
-                  {detail.metadata?.resolution && (
+                  {activeDetail.metadata?.resolution && (
                     <span>
-                      {detail.metadata.resolution.join("×")} · {t("steps")}{" "}
-                      {detail.metadata.steps} · Seed {detail.metadata.seed}
+                      {activeDetail.metadata.resolution.join("×")} · {t("steps")}{" "}
+                      {activeDetail.metadata.steps} · Seed {activeDetail.metadata.seed}
                     </span>
                   )}
-                  {detail.metadata?.driver?.gpu_name && (
+                  {activeDetail.metadata?.driver?.gpu_name && (
                     <span>
-                      {detail.metadata.driver.gpu_name} ·{" "}
-                      {detail.metadata.driver.vulkan_driver ?? ""}
+                      {activeDetail.metadata.driver.gpu_name} ·{" "}
+                      {activeDetail.metadata.driver.vulkan_driver ?? ""}
                     </span>
                   )}
                 </div>
@@ -712,23 +751,24 @@ export function Performance() {
                         <i className="segVae" />
                         {t("stageVae")}
                       </span>
+                      <span>
+                        <i className="segOther" />
+                        {t("stageOther")}
+                      </span>
                     </div>
                     {variants.map((v) => {
-                      const total = v.measured.total_ms?.median ?? 0;
-                      const load =
-                        (v.measured.load_ms?.median ?? 0) +
-                        (v.measured.text_ms?.median ?? 0);
-                      const sample = v.measured.sample_ms?.median ?? 0;
-                      const vae = v.measured.vae_ms?.median ?? 0;
-                      const knownSum = load + sample + vae;
-                      const barPct = Math.max(
-                        4,
-                        Math.min(100, (total / maxVariantTotal) * 100),
+                      const bd = computeStageBreakdown(
+                        v.measured,
+                        v.completed_measured,
                       );
-                      const denom = knownSum > 0 ? knownSum : total || 1;
-                      const loadPct = (load / denom) * 100;
-                      const samplePct = (sample / denom) * 100;
-                      const vaePct = (vae / denom) * 100;
+                      const total = bd.totalMs ?? 0;
+                      const barPct =
+                        bd.totalMs != null && bd.totalMs > 0
+                          ? Math.max(
+                              4,
+                              Math.min(100, (bd.totalMs / maxVariantTotal) * 100),
+                            )
+                          : 0;
                       const rng = fmtRange(v.measured.total_ms, lang);
                       const sd = v.measured.total_ms?.stdev;
                       return (
@@ -742,7 +782,7 @@ export function Performance() {
                             </div>
                             <div className="chartMetrics">
                               <strong>
-                                {formatDurationMs(total, lang)}
+                                {formatDurationMs(bd.totalMs, lang)}
                               </strong>
                               {v.speedup_vs_baseline != null && (
                                 <span
@@ -764,41 +804,42 @@ export function Performance() {
                             <div
                               className="stageBar"
                               style={{ width: `${barPct}%` }}
-                              title={`${t("totalTime")}: ${formatDurationMs(total, lang)} · ${t("stageSample")}: ${formatDurationMs(sample, lang)} · ${t("stageVae")}: ${formatDurationMs(vae, lang)}`}
+                              title={`${t("totalTime")}: ${formatDurationMs(bd.totalMs, lang)} · ${t("stageLoadText")}: ${formatDurationMs(bd.loadMs, lang)} · ${t("stageSample")}: ${formatDurationMs(bd.sampleMs, lang)} · ${t("stageVae")}: ${formatDurationMs(bd.vaeMs, lang)} · ${t("stageOther")}: ${formatDurationMs(bd.otherMs, lang)}`}
                             >
-                              {knownSum > 0 ? (
-                                <>
-                                  {load > 0 && (
-                                    <span
-                                      className="segLoad"
-                                      style={{ width: `${loadPct}%` }}
-                                    />
-                                  )}
-                                  {sample > 0 && (
-                                    <span
-                                      className="segSample"
-                                      style={{ width: `${samplePct}%` }}
-                                    />
-                                  )}
-                                  {vae > 0 && (
-                                    <span
-                                      className="segVae"
-                                      style={{ width: `${vaePct}%` }}
-                                    />
-                                  )}
-                                </>
-                              ) : (
+                              {bd.loadPct > 0 && (
+                                <span
+                                  className="segLoad"
+                                  style={{ width: `${bd.loadPct}%` }}
+                                />
+                              )}
+                              {bd.samplePct > 0 && (
                                 <span
                                   className="segSample"
-                                  style={{ width: "100%" }}
+                                  style={{ width: `${bd.samplePct}%` }}
+                                />
+                              )}
+                              {bd.vaePct > 0 && (
+                                <span
+                                  className="segVae"
+                                  style={{ width: `${bd.vaePct}%` }}
+                                />
+                              )}
+                              {bd.otherPct > 0 && (
+                                <span
+                                  className="segOther"
+                                  style={{ width: `${bd.otherPct}%` }}
                                 />
                               )}
                             </div>
                           </div>
                           <div className="chartSub">
                             <span>
-                              {t("stageSample")}: {formatDurationMs(sample || null, lang)} ·{" "}
-                              {t("stageVae")}: {formatDurationMs(vae || null, lang)}
+                              {t("stageSample")}:{" "}
+                              {formatDurationMs(bd.sampleMs, lang)} ·{" "}
+                              {t("stageVae")}: {formatDurationMs(bd.vaeMs, lang)}
+                              {bd.otherPct >= 1 && bd.otherMs != null && total > 0
+                                ? ` · ${t("stageOther")}: ${formatDurationMs(bd.otherMs, lang)}`
+                                : ""}
                             </span>
                             {rng && (
                               <span>
@@ -809,6 +850,17 @@ export function Performance() {
                               </span>
                             )}
                           </div>
+                          {(bd.inconsistent ||
+                            bd.incomplete ||
+                            bd.independentMedians) && (
+                            <small className="chartNote">
+                              {bd.inconsistent
+                                ? t("chartInconsistentNote")
+                                : bd.incomplete
+                                  ? t("chartIncompleteNote")
+                                  : t("chartMediansNote")}
+                            </small>
+                          )}
                         </div>
                       );
                     })}
@@ -820,7 +872,7 @@ export function Performance() {
                     className="tableWrap"
                     tabIndex={0}
                     role="region"
-                    aria-label={detail.title}
+                    aria-label={activeDetail.title}
                   >
                     <table className="benchTable">
                       <thead>
@@ -1240,7 +1292,7 @@ export function Performance() {
                     {comparePair.map((v, idx) => (
                       <img
                         key={v.variant}
-                        src={`/api/benchmarks/${detail.id}/image/${v.sample_image_id}`}
+                        src={`/api/benchmarks/${activeDetail.id}/image/${v.sample_image_id}`}
                         alt={v.variant}
                         style={
                           idx ? { clipPath: `inset(0 0 0 ${cut}%)` } : undefined

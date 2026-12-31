@@ -1,11 +1,11 @@
 """Opt-in Chromium check against the local HTTP fixture and built frontend."""
 
+import os
 import shutil
 import socket
 from threading import Thread
 
 import uvicorn
-from fastapi.staticfiles import StaticFiles
 from playwright.sync_api import expect, sync_playwright
 
 from backend import main
@@ -26,8 +26,7 @@ def test_external_ui(server, monkeypatch):
     }
     server.files.append({"id": "fixture-vae", "category": "vae"})
     server.features["cancel_generating"] = False
-    monkeypatch.setattr(main.app.router, "routes", list(main.app.router.routes))
-    main.app.mount("/", StaticFiles(directory="web/dist", html=True))
+    monkeypatch.setenv("DIFFUSIONHUB_STATIC", "web/dist")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{sock.getsockname()[1]}"
@@ -39,7 +38,11 @@ def test_external_ui(server, monkeypatch):
         try:
             until(lambda: api.started)
             with sync_playwright() as pw:
-                browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+                browser = pw.chromium.launch(
+                    executable_path=os.getenv("PLAYWRIGHT_EXECUTABLE_PATH")
+                    or shutil.which("chromium")
+                    or shutil.which("google-chrome-stable")
+                )
                 page = browser.new_page(viewport={"width": 390, "height": 844})
                 requests = []
                 page.on("request", lambda req: requests.append(req.url))
@@ -74,9 +77,8 @@ def test_external_ui(server, monkeypatch):
                 model.select_option("janku")
                 expect(prompt).to_have_value("")
                 prompt.fill("Озеро")
-                model.select_option("dmd2")
-                expect(page.locator(".launch .warning")).to_contain_text("LoRA")
-                expect(page.locator(".generate")).to_be_disabled()
+                model.select_option("wai")
+                expect(prompt).to_have_value("Лес")
                 model.select_option("janku")
                 expect(prompt).to_have_value("Озеро")
                 model.select_option("wai")

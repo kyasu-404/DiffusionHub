@@ -40,6 +40,12 @@ def atomic(path, data):
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp, path)
+        if hasattr(os, "O_DIRECTORY"):
+            dir_fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -83,7 +89,9 @@ def safe(value):
         value,
     )
     return re.sub(
-        r"(?<![\w.-])(?:[A-Za-z]:[\\/]|[\\/]|\.\.[\\/])[^\n]*", "[redacted]", value
+        r"(?<![\w.-])(?:[A-Za-z]:[\\/]|[\\/]\S|\.\.[\\/])[^\n]*",
+        "[redacted]",
+        value,
     )
 
 
@@ -206,7 +214,12 @@ def prepare(store, job, snap, duration=None, observed=None):
     adapters = list(snap.loras)
     if not adapters and snap.lora:
         adapters = [Adapter(path=snap.lora, multiplier=snap.multiplier)]
-    version = {"qwen": "2.1", "wai": "v8", "janku": "v5"}.get(snap.profile)
+    version = {
+        "qwen": "2.1",
+        "wai": "v8",
+        "janku": "v5",
+        "zimage": "v2-Q8_0",
+    }.get(snap.profile)
     engine = (
         "DiffusionHub mock 1"
         if snap.mode == "mock"
@@ -259,11 +272,17 @@ def prepare(store, job, snap, duration=None, observed=None):
     return record
 
 
-def index(db, r, linked=True):
+def index(db, r, linked=True, *, local_snap=None):
+    prompt_text = local_snap.prompt if (linked and local_snap is not None) else r.prompt
+    neg_text = (
+        local_snap.settings.negative_prompt
+        if (linked and local_snap is not None and local_snap.settings)
+        else (r.requested.negative_prompt if r.requested else "")
+    )
     search = " ".join(
         [
-            r.prompt,
-            r.requested.negative_prompt if r.requested else "",
+            prompt_text,
+            neg_text,
             str(r.seed),
             str(r.confirmed.seed or 0) if r.confirmed.seed is not None else "",
             r.model,
@@ -289,17 +308,44 @@ def index(db, r, linked=True):
 
 def backfill(store):
     with store.connect() as db:
-        rows = db.execute("""SELECT j.id,j.snapshot FROM jobs j LEFT JOIN gallery g ON j.id=g.id
-            WHERE j.status='done' AND g.id IS NULL""").fetchall()
+        has_legacy = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_jobs'"
+            ).fetchone()
+            is not None
+        )
+        if has_legacy:
+            rows = db.execute(
+                """SELECT j.id,j.snapshot,l.png AS legacy_png
+                FROM jobs j
+                LEFT JOIN gallery g ON j.id=g.id
+                LEFT JOIN legacy_jobs l ON j.id=l.id
+                WHERE j.status='done' AND g.id IS NULL"""
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT j.id,j.snapshot,NULL AS legacy_png
+                FROM jobs j
+                LEFT JOIN gallery g ON j.id=g.id
+                WHERE j.status='done' AND g.id IS NULL"""
+            ).fetchall()
     for row in rows:
         try:
-            if not ID.fullmatch(row["id"]):
+            job_id = row["id"]
+            if not ID.fullmatch(job_id):
                 continue
-            record = prepare(
-                store, row["id"], Snapshot.model_validate_json(row["snapshot"])
-            )
+            img_path = store.image(job_id)
+            legacy_png = row["legacy_png"]
+            if not img_path.exists() and legacy_png:
+                blob = bytes(legacy_png)
+                if len(blob) > PNG_LIMIT:
+                    raise ValueError("Legacy PNG exceeds size limit")
+                inspect_png(blob)
+                atomic(img_path, blob)
+            snap = Snapshot.model_validate_json(row["snapshot"])
+            record = prepare(store, job_id, snap)
             with store.connect(write=True) as db:
-                index(db, record)
+                index(db, record, local_snap=snap)
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             log.warning("Cannot index old image %s", row["id"])
 

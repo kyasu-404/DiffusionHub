@@ -125,6 +125,57 @@ def test_decoder_selection_and_family_filtering():
     ]
     assert "sdxl_lightning_8step_lora.safetensors" in dmd2_tpl["loras"]
 
+    # Z-Image Turbo v2 Q8_0 uses FLUX 16-ch VAE and must NOT mix SDXL/Qwen TAEs
+    z_files = {
+        **files,
+        "diffusion_models/z_image_nsfw_v2-Q8_0.gguf": "diffusion_models",
+        "text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf": "text_encoders",
+        "vae/flux-ae.safetensors": "vae",
+    }
+    z_recipe = {
+        "id": "z-image-turbo-v2-q8",
+        "slots": [
+            {
+                "id": "diffusion_model",
+                "required": True,
+                "categories": ["diffusion_models"],
+            },
+            {"id": "llm", "required": True, "categories": ["text_encoders"]},
+            {"id": "vae", "required": False, "categories": ["vae"]},
+            {"id": "tae", "required": False, "categories": ["vae", "vae_approx"]},
+        ],
+        "required_any": [["vae", "tae"]],
+        "models": {
+            "diffusion_model": "diffusion_models/z_image_nsfw_v2-Q8_0.gguf",
+            "llm": "text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+            "vae": "vae/flux-ae.safetensors",
+        },
+        "defaults": {
+            "width": 768,
+            "height": 768,
+            "steps": 8,
+            "cfg_scale": 1,
+            "sampling_method": "euler",
+            "scheduler": "discrete",
+        },
+        "features": ["flow_shift"],
+    }
+    z_tpl = profiles.template(
+        "zimage", PROFILES["zimage"][0], z_recipe, z_files, caps, {}
+    )
+    assert z_tpl["recipe"] == "z-image-turbo-v2-q8"
+    assert z_tpl["needsLora"] is False
+    assert z_tpl["initial"]["settings"]["width"] == 768
+    assert z_tpl["initial"]["settings"]["steps"] == 8
+    assert z_tpl["initial"]["settings"]["cfg"] == 1.0
+    assert z_tpl["initial"]["settings"]["sampler"] == "euler"
+    assert z_tpl["initial"]["settings"]["scheduler"] == "discrete"
+    assert z_tpl["initial"]["settings"]["vae_tiling"] is True
+    assert z_tpl["initial"]["components"]["vae"] == "vae/flux-ae.safetensors"
+    assert z_tpl["decoder"]["tae"] is None
+    z_tae_slot = next(s for s in z_tpl["slots"] if s["id"] == "tae")
+    assert z_tae_slot["choices"] == []
+
 
 def test_managed_extra_model_dirs(tmp_path, monkeypatch):
     engines = tmp_path / "engines"

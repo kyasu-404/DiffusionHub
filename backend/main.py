@@ -190,8 +190,8 @@ def config():
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
 
 
-def command(key, payload, apply):
-    if not app.state.engine:
+def command(key, payload, apply, *, require_engine=True):
+    if require_engine and not app.state.engine:
         raise HTTPException(
             503,
             f"Engine unavailable: {MODE if MODE in ('mock', 'external', 'managed') else 'invalid'}",
@@ -224,6 +224,7 @@ def create(request: Request, key: Key):
     if request.profile not in PROFILES:
         raise HTTPException(422, "Unknown profile")
     resolved_recipe = None
+    effective_request = request
     if request.settings and engine:
         # Discovery may block on the network. Never hold a SQLite writer lock here.
         with app.state.store.connect() as db:
@@ -241,12 +242,21 @@ def create(request: Request, key: Key):
                 templates = {p["id"]: p for p in demo_templates(PROFILES)}
             if request.profile not in templates:
                 raise EngineError("selection")
-            resolved_recipe = templates[request.profile]["recipe"]
+            tpl = templates[request.profile]
+            resolved_recipe = tpl["recipe"]
+            if tpl.get("tilingLocked") and not request.settings.vae_tiling:
+                effective_request = request.model_copy(
+                    update={
+                        "settings": request.settings.model_copy(
+                            update={"vae_tiling": True}
+                        )
+                    }
+                )
             validate(
-                templates[request.profile],
-                request.settings,
-                request.components,
-                request.loras,
+                tpl,
+                effective_request.settings,
+                effective_request.components,
+                effective_request.loras,
             )
         except EngineError as exc:
             raise HTTPException(422, exc.code) from None
@@ -260,12 +270,12 @@ def create(request: Request, key: Key):
             if request.seed is None
             else [(request.seed + i) % 2**32 for i in range(request.count)]
         )
-        if request.settings:
+        if effective_request.settings:
             return enqueue(
                 db,
                 [
                     configured_snapshot(
-                        request,
+                        effective_request,
                         seed,
                         MODE,
                         getattr(engine, "target", None),
@@ -302,9 +312,16 @@ def lookup(db, job):
 @app.post("/api/queue")
 def change(request: Action, key: Key):
     job, action = request.id, request.action
+    engine_label = MODE if MODE in ("mock", "external", "managed") else "invalid"
+    # Safe local state operations (pause, reorder queued, cancel queued) remain usable
+    # even when the engine is disabled (e.g. wrongMode), while execution commands and
+    # cancelling active remote jobs require a running engine.
+    require_engine = action in ("resume", "retry")
 
     def apply(db):
         if action in ("pause", "resume"):
+            if action == "resume":
+                app.state.store.lease.clear_block()
             db.execute(
                 "UPDATE queue SET paused=?,revision=revision+1", (action == "pause",)
             )
@@ -316,12 +333,14 @@ def change(request: Action, key: Key):
                 raise HTTPException(409, "wrongMode")
             return enqueue(db, [row["snapshot"]])
         if action == "cancel" and state in ("queued", "running", "cancelling"):
-            if state == "running" and not row["can_cancel"]:
-                raise HTTPException(409, "cancelUnsupported")
             if state == "queued":
                 finish(db, job, "cancelled")
-            else:
-                db.execute("UPDATE jobs SET status='cancelling' WHERE id=?", (job,))
+                return {}
+            if not app.state.engine:
+                raise HTTPException(503, f"Engine unavailable: {engine_label}")
+            if state == "running" and not row["can_cancel"]:
+                raise HTTPException(409, "cancelUnsupported")
+            db.execute("UPDATE jobs SET status='cancelling' WHERE id=?", (job,))
             return {}
         if action in ("up", "down") and state == "queued":
             comparison, order = ("<", "DESC") if action == "up" else (">", "ASC")
@@ -338,7 +357,7 @@ def change(request: Action, key: Key):
             return {}
         raise HTTPException(409, "Job state changed")
 
-    return command(key, request.model_dump_json(), apply)
+    return command(key, request.model_dump_json(), apply, require_engine=require_engine)
 
 
 @app.get("/api/queue")
@@ -384,6 +403,37 @@ def status(job: str):
         ).fetchone()
         item["peaks"] = json.loads(peaks[0]) if peaks else {}
         return item
+
+
+@app.get("/api/jobs/{job}/remote")
+def remote_status(job: str):
+    """Read-only inspection of a job's remote sd-server status by local job ID."""
+    with app.state.store.connect() as db:
+        row = lookup(db, job)
+    engine_id = row["engine_id"]
+    base = {
+        "job_id": job,
+        "local_status": row["status"],
+        "engine_id": engine_id,
+    }
+    if not engine_id:
+        return {**base, "remote_status": "unknown", "reason": "noRemoteId"}
+    engine = app.state.engine
+    if not isinstance(engine, External):
+        return {**base, "remote_status": "unavailable", "reason": "notHttpEngine"}
+    try:
+        reply = engine.client.job(engine_id)
+    except EngineError as exc:
+        return {**base, "remote_status": "error", "error": exc.code}
+    prog = reply.get("progress")
+    stage = prog.get("stage") if isinstance(prog, dict) else None
+    return {
+        **base,
+        "remote_status": reply.get("status"),
+        "created": reply.get("created"),
+        "cancel_requested": bool(reply.get("cancel_requested", False)),
+        "stage": stage,
+    }
 
 
 @app.get("/api/jobs/{job}/image")

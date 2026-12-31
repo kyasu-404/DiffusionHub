@@ -9,6 +9,7 @@
 | 11 | Оптимизация производительности на мини-ПК `hs` (TAE, DMD2, `vega-current`, память, сравнение) | Выполнен |
 | LAN HTTP | Доступ исключительно из домашней подсети `192.168.0.0/24` по HTTP без Nginx/HTTPS | Выполнен |
 | UI + Vega | Переключение сервера `hs` на `vega-current`, доработки UI/UX и исправление метрик бенчмарков | Выполнен |
+| Code review | Исправление всех 19 замечаний ревью (`P1-01..P1-02`, `P2-01..P2-15`, `P3-01..P3-02`), деплой `0.1.5-review-fixes` | Выполнен |
 
 ## Проверено
 
@@ -78,14 +79,41 @@
   - Прогресс генерации и очереди обновлён: цветной индикатор с процентами, текущим шагом (`Шаг X из Y`), прошедшим и оценкой оставшегося времени (живой прогресс из `backend/worker.py` / `backend/external.py` / `backend/store.py`).
   - Человекочитаемые названия LoRA и компонентов (`DMD2 SDXL (4-step) · FP16`, `SDXL Lightning (8-step)`, `TAESDXL`, `TAEQI2.1`) и форматирование длительностей (`2 мин 21 с` вместо `140970 ms`) в бенчмарках, галерее и очереди.
   - В разделе «Производительность» добавлен переключатель **Диаграммы** (упрощённый режим по умолчанию со stacked-диаграммами по этапам и визуальным A/B-сравнением) / **Таблицы** (подробные адаптивные таблицы с фиксированными заголовками).
+- **Профиль Z-Image Turbo v2 (`0.1.4-zimage`):** добавлен четвёртой моделью (`zimage`, рецепт `z-image-turbo-v2-q8`, `z_image_nsfw_v2-Q8_0.gguf` + `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` + `flux-ae.safetensors`, `768×768`, 8 шагов, CFG 1, `euler/discrete`, `vae_tiling=True`) в список моделей, пресеты и фильтр галереи; для слота `tae` исключены несовместимые 4-канальные `taesdxl`/`taeqi2_1` (допускается только FLUX `taef1`). Проверено тестами (`ruff`, `60 passed`, `tsc`, `vite build`, `tests/browser_acceptance.py`) и живой генерацией через активный `vega-current sd-server` (`512×512`, 4 ш., `76.15 с`, PNG `614 KiB`, `stddev=[66.6, 55.8, 67.5]`).
 - Проверено на `hs`: `uvx ruff check`, `uvx ruff format --check` (`32 files`), `uv run --locked pytest -q` (**60 passed**), `tsc --noEmit`, `vite build`, `tests/browser_acceptance.py` (**1 passed**), `tests/browser_external.py` (**passed**), визуальная проверка в реальном Google Chrome (0 ошибок и предупреждений в консоли).
+
+### 7. Исправление замечаний code-review (`0.1.5-review-fixes`, все 19 пунктов)
+- **P1-01, P1-02 (`deploy/install.sh`):** убрано подавление ошибок `|| true` перед миграцией; резервное копирование выполняется через SQLite online backup во временный файл с `PRAGMA integrity_check`, проверкой `PRAGMA user_version`, `fsync` + атомарным `os.replace` и метаданными `metadata.json` (SHA-256, версия схемы, исходный/целевой релиз). При сбое бэкапа или миграции предыдущий сервис восстанавливается без переключения ссылок. Для отката сохранена явная связь релиз ↔ `db_snapshot` (`v3 → v1` и последовательный `v3 → v2 → v1` восстанавливают точную БД целевого релиза с предварительной подтверждённой остановкой сервиса, online safety-бэкапом WAL, предупреждением о новых outputs/метаданных и пост-проверкой `Store.migrate()` + `integrity_check`).
+- **P2-01 (`backend/lease.py`, `backend/store.py`, `backend/worker.py`, `backend/benchmark.py`):** внедрён единый межпоточный и межпроцессный (`flock`) эксклюзивный GPU-lease (`ExecutionLease`); задания могут ставиться в очередь во время бенчмарка, но не стартуют параллельно с CLI/серверным бенчмарком.
+- **P2-02 (`backend/profiles.py`, `backend/benchmark.py`, `web/src/Generation.tsx`):** добавлена явная классификация LoRA по семейству/роли/шагам (`classify_lora`, `match_accelerator`, `accelerators` в `/api/config`); стилистические адаптеры и LoRA чужого семейства (включая SDXL DMD2 для Qwen) не подставляются, отсутствующие ускорители явно блокируют пресет/вариант без дублирующих запросов, а эффективные параметры записываются в `metadata.effective_variants` и `raw_metrics.effective`.
+- **P2-03, P2-04 (`backend/profiles.py`, `backend/external.py`, `backend/main.py`, `web/src/Generation.tsx`):** убран fallback `family or pool` для VAE/TAE (несовместимые декодеры не предлагаются); `wire_models` отправляет явное `""` для отключения дефолтного слота пользовательского рецепта (контракт pinned `stable-diffusion.cpp 400a530`). В `managed`-режиме с `DIFFUSIONHUB_VAE_TILING=1` чекбокс `VAE tiling` закреплён (`tilingLocked: true`) с пояснением в UI и сохранением эффективного значения в `snapshot`; в редактируемых режимах отправляется явное `vae_tiling_params: {"enabled": false|true}`.
+- **P2-05, P2-06 (`backend/worker.py`, `backend/managed.py`, `backend/main.py`):** `managed` и `external` одинаково переводят неопределённый исход в `review` с автопаузой очереди; при рестарте или исчерпании `MAX_RESTARTS` ожидающие задания сохраняются в `queued`; добавлен read-only маршрут `GET /api/jobs/{job}/remote`. В `Managed` введено отдельное состояние готовности `_ready` — зависшие после рестарта процессы без готовности `/capabilities` завершаются, засчитываются в `MAX_RESTARTS` и корректно синхронизируются с `stop()`.
+- **P2-07, P2-08 (`backend/external.py`, `backend/benchmark.py`):** разделены попытка и подтверждение отмены с ограниченными повторами при временных 503/сетевых сбоях и обработкой гонки `completed`. В серверном бенчмарке добавлены общий deadline, реальный `time.sleep(poll_interval_s)` после отмены (без busy-spin), ожидание терминального статуса перед возвратом `overheat`/`cancelled`/`timeout` и блокировка последующих запусков с паузой очереди и статусом `stopUnconfirmed`, если остановку не удалось подтвердить.
+- **P2-09..P2-13 (`backend/main.py`, `backend/gallery.py`, `backend/history.py`, `backend/restore.py`, `web/src/main.tsx`, `web/src/Queue.tsx`, `web/src/Gallery.tsx`):**
+  - Безопасные локальные команды очереди (`pause`, `up`/`down`, `cancel` для `queued`) работают даже при `wrongMode`, тогда как `resume`/`retry`/запуск и отмена `running` требуют активного движка.
+  - Локальная галерея (`GET /api/gallery`) гидратируется из неизменяемого `jobs.snapshot` (оригинальные промпты с пунктуацией и URL сохраняются без искажения), при этом переносимый sidecar и `/api/gallery/{id}/json` остаются санитизированными, а импортированные неполные записи явно помечаются.
+  - Нормализация ID профилей `wai_dmd2`/`janku_dmd2`/`dmd2` (`normalizeProfileId` + `draftRevision`) при восстановлении параметров в `Gallery`/`main.tsx` предотвращает открытие старого черновика, а проверка `requiredAny` в `Gallery.tsx` исключает отправку неполных повторов.
+  - `backend/restore.py` получил CLI (`--data`, `--db`, `--layout`), автоопределение `outputs/` при потере `database.sqlite3` и явные предупреждения при 0 импорта.
+  - `history.backfill` идемпотентно извлекает старые `done` PNG BLOB из `legacy_jobs` с проверкой PNG и атомарной записью без удаления `legacy_jobs`.
+- **P2-14, P2-15, P3-01, P3-02 (`web/src/perfChart.ts`, `web/src/Performance.tsx`, `engine/build.py`, `.github/workflows/{engine,release}.yml`):**
+  - Диаграмма этапов (`computeStageBreakdown`) хранит `null`, показывает нейтральный остаток `segOther` вместо отнесения неизвестного времени к семплированию и явно отмечает неполные/перекрывающиеся медианы.
+  - `loadDetail` в `Performance.tsx` защищён `AbortController` и счётчиком поколений запроса; ссылки экспорта всегда соответствуют выбранной записи.
+  - `engine/build.py` формирует согласованные `SHA256SUMS` для корня сборки (`build/bin/*`) и архива (`bin/*` через `package_archive`/`--archive`), а `engine.yml` и `release.yml` компилируют и проверяют `vega-current` (включая `sd-server`, `check-conv.sh`, распаковку архива и `sha256sum -c`).
+- **Проверено на `hs` (`~/dh-work`) и живом сервисе (`0.1.5-review-fixes`):**
+  - `bash -n deploy/install.sh` — OK.
+  - `uvx ruff check backend tests engine` — **All checks passed!**
+  - `uvx ruff format --check backend tests engine` — **35 files already formatted**.
+  - `uv run --locked pytest -q backend` — **76 passed** (включая новый набор `backend/test_review_fixes.py` по всем пунктам P1/P2/P3-01).
+  - `node --test tests/perf_chart.test.mjs` — **4 passed**.
+  - `npm --prefix web run typecheck && npm --prefix web run build` — **0 ошибок**, сборка за `~380 мс`.
+  - `PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable uv run --locked python -m pytest -q tests/browser_acceptance.py tests/browser_review_fixes.py tests/browser_gallery.py tests/browser_external.py` — **4 passed** (включая `tests/browser_review_fixes.py` для P2-11, P2-14 и P3-02).
+  - Развёрнут релиз `0.1.5-review-fixes` (`sudo bash deploy/install.sh --source /home/kyasu/dh-work --version 0.1.5-review-fixes`): `diffusionhub.service` `active`, `uvicorn` слушает `192.168.0.100:8000`, `vega-current/bin/sd-server` — `127.0.0.1:8370` с `--vae-tiling`, `SHA256SUMS` (`vega-current` и `vanilla`) `OK`, `GET / -> 200`, `GET /api/auth -> 200`, сохранён проверенный pre-migrate бэкап `0.1.4-zimage` (`db_snapshot` + `metadata.json`), владелец/пароль/модели не затронуты.
 
 ## Пропущено
 
-- Публикация релиза и слияние веток — не выполнялись.
-- Автоматическое назначение `vega-current`, TAE или DMD2 настройками по умолчанию — оставлено за владельцем после проверки качества (в `/etc/diffusionhub/config.env` по умолчанию сохранён `DIFFUSIONHUB_ENGINE=vanilla`, в UI по умолчанию — полноценный VAE).
-- Повтор заведомо аварийного прогона 1024×1024 без `--vae-tiling` — сознательно пропущен (подтверждено `ErrorDeviceLost` на этапе 10).
-- Установка постоянного пароля владельца на `hs` — оставлена владельцу, чтобы не сохранять сторонний пароль в БД и логах.
+- Публикация релиза, `git commit` / `git push` и слияние веток — не выполнялись (ожидают отдельной команды владельца).
+- Повтор заведомо аварийного прогона 1024×1024 без `--vae-tiling` и симуляция перегрева на реальном железе — сознательно пропущены (проверено на фикстурах и fake-сенсоре).
+- Реальная компиляция `vega-current` внутри GitHub Actions — не запускалась (проверено локально через `package_archive` + `sha256sum -c` + `resolve_engine_binary` и проверку workflow-файлов; локальный `vega-current` уже собран и проверен на `hs`).
 
 ## Заблокировано / Ограничения
 
@@ -94,5 +122,5 @@
 
 ## Следующий шаг
 
-1. При желании закоммитить и отправить правки релиза `0.1.3-ui-vega` в GitHub (по отдельной команде владельца).
-2. При необходимости отката движка на `vanilla` — заменить `DIFFUSIONHUB_ENGINE=vanilla` в `/etc/diffusionhub/config.env` и выполнить `sudo systemctl restart diffusionhub.service`.
+1. При желании закоммитить и отправить правки (`0.1.4-zimage` + `0.1.5-review-fixes`) в GitHub (по отдельной команде владельца) и запустить workflow `engine.yml` для облачной проверки компиляции `vega-current`.
+2. При необходимости отката релиза — выполнить `sudo bash deploy/install.sh --rollback 0.1.4-zimage`; для отката только движка на `vanilla` — заменить `DIFFUSIONHUB_ENGINE=vanilla` в `/etc/diffusionhub/config.env` и выполнить `sudo systemctl restart diffusionhub.service`.

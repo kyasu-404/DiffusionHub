@@ -64,13 +64,22 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/engines"
-          for variant in current historical vega; do
+          for variant in current vega-current historical vega; do
             out="$RUNNER_TEMP/build-$variant"
-            python3 engine/build.py "$variant" "$out"
-            tar -czf "$RUNNER_TEMP/engines/sdcpp-${variant}-vulkan-linux-x86_64.tar.gz" \
-                -C "$out/build" bin -C "$out" SHA256SUMS
+            archive="$RUNNER_TEMP/engines/sdcpp-${variant}-vulkan-linux-x86_64.tar.gz"
+            python3 engine/build.py "$variant" "$out" --archive "$archive"
+            (cd "$out" && sha256sum -c SHA256SUMS)
+            (cd "$out/build" && sha256sum -c SHA256SUMS)
+            verify="$RUNNER_TEMP/verify-$variant"
+            mkdir -p "$verify"
+            tar -xzf "$archive" -C "$verify"
+            (cd "$verify" && sha256sum -c SHA256SUMS)
+            engine/run.sh "$verify/bin/sd-cli" --help
+            if [ "$variant" = current ] || [ "$variant" = vega-current ]; then
+              engine/run.sh "$verify/bin/sd-server" --help
+            fi
           done
-          (cd "$RUNNER_TEMP/engines" && sha256sum *.tar.gz > SHA256SUMS)
+          (cd "$RUNNER_TEMP/engines" && sha256sum *.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: diffusionhub-vulkan-engines

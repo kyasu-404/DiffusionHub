@@ -20,18 +20,20 @@ jobs:
           persist-credentials: false
       - name: Verify pins and expected patch matrix
         run: python3 engine/build.py audit "$RUNNER_TEMP/audit"
-      - name: Build clean engines before experimental GGML
+      - name: Build clean engines and vega-current before experimental GGML
         shell: bash
         run: |
           set -eu
-          for variant in current historical vega; do
+          for variant in current vega-current historical vega; do
             out="$RUNNER_TEMP/$variant"
             python3 engine/build.py "$variant" "$out" --smoke
             (cd "$out" && sha256sum -c SHA256SUMS)
+            (cd "$out/build" && sha256sum -c SHA256SUMS)
             engine/run.sh "$out/build/bin/sd-cli" --help
-            if [ "$variant" = current ]; then
+            if [ "$variant" = current ] || [ "$variant" = vega-current ]; then
               engine/run.sh "$out/build/bin/sd-server" --help
-            else
+            fi
+            if [ "$variant" != current ]; then
               engine/check-conv.sh "$out/src" "$out/build"
             fi
           done

@@ -67,10 +67,12 @@ export type Template = {
   schedulers: string[];
   negative: boolean;
   tiling: boolean;
+  tilingLocked?: boolean;
   flow: boolean;
   clip: boolean;
   needsLora: boolean;
   loras: string[];
+  accelerators?: Record<string, string | null>;
   multiple: number;
   minWidth: number;
   maxWidth: number;
@@ -184,43 +186,93 @@ export function Generation({
     (components.tae ? "tae" : components.vae ? "auto" : "auto");
   const isExperimental =
     p.id === "dmd2" || p.id === "wai_dmd2" || p.id === "janku_dmd2";
-  const findLora = (needle: string) =>
-    p.loras.find((l) => l.toLowerCase().includes(needle));
-  const dmd2Lora = findLora("dmd2");
-  const lightningLora = findLora("lightning");
-  const hasDmd2 = loras.some((l) => l.path.toLowerCase().includes("dmd2"));
-  const hasLightning = loras.some((l) =>
-    l.path.toLowerCase().includes("lightning"),
-  );
+  const effectiveTiling = p.tilingLocked ? true : s.vae_tiling;
+  const fallbackAccel = (kind: "dmd2" | "lightning" | "qwen_4step" | "qwen_8step") => {
+    for (const item of p.loras) {
+      const low = item.toLowerCase();
+      const compact = low.replace(/[-_\s]+/g, "");
+      if (kind === "dmd2" && low.includes("dmd2") && !/(qwen|flux|zimage)/.test(low))
+        return item;
+      if (
+        kind === "lightning" &&
+        low.includes("lightning") &&
+        !/(qwen|flux|zimage)/.test(low)
+      )
+        return item;
+      const isQwenHint =
+        !low.includes("sdxl") &&
+        !low.includes("dmd2") &&
+        !low.includes("lightning") &&
+        /(qwen|omni|turbo|^demo)/.test(low.split("/").pop() ?? low);
+      if (kind === "qwen_4step" && isQwenHint && compact.includes("4step"))
+        return item;
+      if (kind === "qwen_8step" && isQwenHint && compact.includes("8step"))
+        return item;
+    }
+    return null;
+  };
+  const dmd2Lora =
+    p.accelerators && "dmd2" in p.accelerators
+      ? p.accelerators.dmd2
+      : fallbackAccel("dmd2");
+  const lightningLora =
+    p.accelerators && "lightning" in p.accelerators
+      ? p.accelerators.lightning
+      : fallbackAccel("lightning");
+  const qwen4Lora =
+    p.accelerators && "qwen_4step" in p.accelerators
+      ? p.accelerators.qwen_4step
+      : fallbackAccel("qwen_4step");
+  const qwen8Lora =
+    p.accelerators && "qwen_8step" in p.accelerators
+      ? p.accelerators.qwen_8step
+      : fallbackAccel("qwen_8step");
+  const hasDmd2 = !!dmd2Lora && loras.some((l) => l.path === dmd2Lora);
+  const hasLightning =
+    !!lightningLora && loras.some((l) => l.path === lightningLora);
   const activeAccel: "none" | "dmd2" | "lightning" = hasDmd2
     ? "dmd2"
     : hasLightning
       ? "lightning"
       : "none";
   const usingTae = !!components.tae && !components.vae;
-  const activePreset: "quality" | "balanced" | "speed" | null = (() => {
+  function presetUnavailable(kind: "quality" | "balanced" | "speed"): string | null {
+    if (p.id === "zimage") return null;
     if (p.id === "qwen") {
-      if (usingTae) return "speed";
-      if (
-        s.steps >= 8 ||
-        loras.some((l) => l.path.toLowerCase().includes("8step"))
-      ) {
-        return "quality";
-      }
-      if (
-        s.steps <= 6 &&
-        loras.some(
-          (l) =>
-            l.path.toLowerCase().includes("4step") ||
-            l.path.startsWith("DEMO"),
-        )
-      ) {
-        return "balanced";
+      if (kind === "quality" && !qwen8Lora) return t("presetNeedsQwen8");
+      if (kind === "balanced" && !qwen4Lora) return t("presetNeedsQwen4");
+      if (kind === "speed") {
+        if (!qwen4Lora) return t("presetNeedsQwen4");
+        if (!defaultTae) return t("decoderNoTae");
       }
       return null;
     }
+    if (kind === "balanced" && !dmd2Lora && !lightningLora)
+      return t("presetNeedsSdxlAccel");
+    if (kind === "speed") {
+      if (!dmd2Lora && !lightningLora) return t("presetNeedsSdxlAccel");
+      if (!defaultTae) return t("decoderNoTae");
+    }
+    return null;
+  }
+  const activePreset: "quality" | "balanced" | "speed" | null = (() => {
+    if (p.id === "zimage") {
+      if (s.steps <= 5) return "speed";
+      if (s.width >= 1024 || s.height >= 1024) return "quality";
+      if (s.steps >= 6 && s.steps <= 10 && s.cfg <= 2) return "balanced";
+      return null;
+    }
+    if (p.id === "qwen") {
+      if (usingTae && !!qwen4Lora && loras.some((l) => l.path === qwen4Lora))
+        return "speed";
+      if (!usingTae && !!qwen8Lora && loras.some((l) => l.path === qwen8Lora))
+        return "quality";
+      if (!usingTae && !!qwen4Lora && loras.some((l) => l.path === qwen4Lora))
+        return "balanced";
+      return null;
+    }
     const hasAccel = hasDmd2 || hasLightning;
-    if (usingTae && (hasAccel || s.steps <= 8)) return "speed";
+    if (usingTae && hasAccel) return "speed";
     if (!usingTae && hasAccel) return "balanced";
     if (!usingTae && !hasAccel && s.cfg >= 3 && s.steps >= 16) return "quality";
     return null;
@@ -292,6 +344,7 @@ export function Generation({
     update({ components: next, settings: nextSettings, decoderMode: modeChoice });
   }
   function applyPreset(kind: "quality" | "balanced" | "speed") {
+    if (presetUnavailable(kind)) return;
     const nextComp = { ...components };
     let nextLoras = [...loras];
     const nextSettings: Settings = { ...s };
@@ -299,8 +352,6 @@ export function Generation({
       pref.find((x) => p.samplers.includes(x)) ?? s.sampler;
     const pickScheduler = (pref: string[]) =>
       pref.find((x) => p.schedulers.includes(x)) ?? s.scheduler;
-    const findLora = (needle: string) =>
-      p.loras.find((l) => l.toLowerCase().includes(needle));
     const useTae = kind === "speed" && !!defaultTae;
     if (useTae && defaultTae) {
       nextComp.tae = defaultTae;
@@ -309,29 +360,38 @@ export function Generation({
       nextComp.vae = defaultVae;
       delete nextComp.tae;
     }
-    if (p.tiling) nextSettings.vae_tiling = !useTae;
-    if (p.id === "qwen") {
-      const qwenLoras = p.loras.filter(
-        (l) => !/(sdxl|dmd2|lightning)/i.test(l),
-      );
-      const l8 = qwenLoras.find((l) => l.toLowerCase().includes("8step"));
-      const l4 =
-        qwenLoras.find((l) => l.toLowerCase().includes("4step")) ??
-        qwenLoras[0];
+    if (p.tiling) nextSettings.vae_tiling = p.tilingLocked ? true : !useTae;
+    if (p.id === "zimage") {
+      nextSettings.cfg = 1;
+      nextSettings.sampler = pickSampler(["euler"]);
+      nextSettings.scheduler = pickScheduler(["discrete"]);
+      nextLoras = [];
+      if (kind === "quality") {
+        nextSettings.width = 1024;
+        nextSettings.height = 1024;
+        nextSettings.steps = 8;
+      } else if (kind === "balanced") {
+        nextSettings.width = 768;
+        nextSettings.height = 768;
+        nextSettings.steps = 8;
+      } else {
+        nextSettings.width = 768;
+        nextSettings.height = 768;
+        nextSettings.steps = 4;
+      }
+    } else if (p.id === "qwen") {
       nextSettings.width = 1024;
       nextSettings.height = 1024;
       nextSettings.cfg = 1;
       nextSettings.sampler = pickSampler(["euler"]);
-      if (kind === "quality" && l8) {
+      if (kind === "quality" && qwen8Lora) {
         nextSettings.steps = 8;
-        nextLoras = [{ path: l8, multiplier: 1 }];
-      } else {
+        nextLoras = [{ path: qwen8Lora, multiplier: 1 }];
+      } else if (qwen4Lora) {
         nextSettings.steps = 4;
-        nextLoras = l4 ? [{ path: l4, multiplier: 1 }] : nextLoras;
+        nextLoras = [{ path: qwen4Lora, multiplier: 1 }];
       }
     } else {
-      const lightning = findLora("lightning");
-      const dmd2 = findLora("dmd2");
       nextSettings.width = 1024;
       nextSettings.height = 1024;
       if (kind === "quality") {
@@ -340,30 +400,19 @@ export function Generation({
         nextSettings.sampler = pickSampler(["euler_a", "euler"]);
         nextSettings.scheduler = pickScheduler(["discrete", "karras"]);
         nextLoras = [];
-      } else if (kind === "balanced") {
-        const accel = dmd2 ?? lightning;
-        const isDmd2 = !!dmd2 && accel === dmd2;
-        nextSettings.steps = accel ? (isDmd2 ? 4 : 8) : 12;
-        nextSettings.cfg = accel ? 1 : 5;
+      } else {
+        const accel = dmd2Lora ?? lightningLora;
+        if (!accel) return;
+        const isDmd2 = !!dmd2Lora && accel === dmd2Lora;
+        nextSettings.steps = isDmd2 ? 4 : 8;
+        nextSettings.cfg = 1;
         nextSettings.sampler = pickSampler(
           isDmd2 ? ["lcm", "euler"] : ["euler", "euler_a"],
         );
         nextSettings.scheduler = pickScheduler(
           isDmd2 ? ["discrete", "sgm_uniform"] : ["sgm_uniform", "discrete"],
         );
-        nextLoras = accel ? [{ path: accel, multiplier: 1 }] : [];
-      } else {
-        const accel = dmd2 ?? lightning;
-        const isDmd2 = !!dmd2 && accel === dmd2;
-        nextSettings.steps = accel ? (isDmd2 ? 4 : 8) : 4;
-        nextSettings.cfg = accel ? 1 : 4;
-        nextSettings.sampler = pickSampler(
-          isDmd2 ? ["lcm", "euler"] : ["euler"],
-        );
-        nextSettings.scheduler = pickScheduler(
-          isDmd2 ? ["discrete", "sgm_uniform"] : ["sgm_uniform", "discrete"],
-        );
-        nextLoras = accel ? [{ path: accel, multiplier: 1 }] : [];
+        nextLoras = [{ path: accel, multiplier: 1 }];
       }
     }
     update({
@@ -466,7 +515,13 @@ export function Generation({
         e.preventDefault();
         if (!blocked) {
           const { decoderMode: _unused, ...cleanDraft } = draft;
-          submit({ ...cleanDraft, profile: p.id });
+          submit({
+            ...cleanDraft,
+            settings: p.tilingLocked
+              ? { ...cleanDraft.settings, vae_tiling: true }
+              : cleanDraft.settings,
+            profile: p.id,
+          });
         }
       }}
       onKeyDown={(e) => {
@@ -602,7 +657,10 @@ export function Generation({
           <small className="warning">{t("dmdWarning")}</small>
         )}
       </div>
-      {(p.id === "wai" || p.id === "janku" || p.id === "qwen") && (
+      {(p.id === "wai" ||
+        p.id === "janku" ||
+        p.id === "qwen" ||
+        p.id === "zimage") && (
         <div className="presetRow">
           <div className="heading">
             <small>{t("presets")}</small>
@@ -611,24 +669,34 @@ export function Generation({
           <div className="presetButtons">
             {(["quality", "balanced", "speed"] as const).map((kind) => {
               const isSelected = activePreset === kind;
-              const family = p.id === "qwen" ? "qwen" : "sdxl";
+              const unavailable = presetUnavailable(kind);
+              const family =
+                p.id === "qwen"
+                  ? "qwen"
+                  : p.id === "zimage"
+                    ? "zimage"
+                    : "sdxl";
               return (
                 <button
                   key={kind}
                   type="button"
+                  disabled={!!unavailable}
+                  title={unavailable ?? undefined}
                   aria-pressed={isSelected}
                   className={isSelected ? "presetBtn active" : "presetBtn"}
                   onClick={() => applyPreset(kind)}
                 >
                   <span className="presetTitle">{t("preset_" + kind)}</span>
                   <span className="presetSub">
-                    {t(`presetHint_${kind}_${family}`)}
+                    {unavailable ?? t(`presetHint_${kind}_${family}`)}
                   </span>
                 </button>
               );
             })}
           </div>
-          {p.id !== "qwen" && (dmd2Lora || lightningLora) && (
+          {p.id !== "qwen" &&
+            p.id !== "zimage" &&
+            (dmd2Lora || lightningLora) && (
             <div className="accelRow">
               <small>{t("accelProfile")}</small>
               <div className="accelPills">
@@ -951,14 +1019,18 @@ export function Generation({
                     <input
                       id="tiling"
                       type="checkbox"
-                      checked={s.vae_tiling}
-                      onChange={(e) =>
-                        settings({ vae_tiling: e.target.checked })
-                      }
+                      checked={effectiveTiling}
+                      disabled={!!p.tilingLocked}
+                      onChange={(e) => {
+                        if (!p.tilingLocked)
+                          settings({ vae_tiling: e.target.checked });
+                      }}
                     />{" "}
                     VAE tiling
                   </label>
-                  <small>{t("tilingHelp")}</small>
+                  <small>
+                    {t(p.tilingLocked ? "tilingLockedHelp" : "tilingHelp")}
+                  </small>
                 </div>
               )}
               {(["clip_skip", "flow_shift"] as const).map((id) => {

@@ -23,6 +23,7 @@ import {
   formatComponentName,
   formatDurationMs,
   formatLoraName,
+  normalizeProfileId,
 } from "./format";
 import "./gallery.css";
 
@@ -47,6 +48,8 @@ type Item = {
   };
   favorite: boolean;
   collections: number[];
+  imported?: boolean;
+  incomplete?: boolean;
 } & Pick<Submission, "prompt" | "seed" | "profile" | "components" | "loras">;
 type Page = {
   items: Item[];
@@ -230,28 +233,41 @@ export function Gallery({
       );
   }
   function actions(r: Item) {
-    const p = profiles.find((x) => x.id === r.profile && mode === r.mode);
+    const normalizedId = normalizeProfileId(r.profile);
+    const p =
+      mode === r.mode
+        ? (profiles.find((x) => x.id === normalizedId) ??
+          profiles.find((x) => x.id === r.profile))
+        : undefined;
     if (!p) return <small className="warning">{t("wrongProfile")}</small>;
-    const missing = Object.entries(r.components)
+    const baseComponents =
+      mode === "mock" && !Object.keys(r.components).length
+        ? p.initial.components
+        : r.components;
+    const resolvedComponents = Object.fromEntries(
+      Object.entries(baseComponents).filter(([id]) =>
+        p.slots.some((slot) => slot.id === id),
+      ),
+    );
+    const missing = Object.entries(resolvedComponents)
       .filter(([k, v]) => !p.slots.find((s) => s.id === k)?.choices.includes(v))
       .map(([, v]) => v);
     for (const l of r.loras)
       if (!p.loras.includes(l.path)) missing.push(l.path);
     const remap =
       missing.length > 0 ||
-      p.slots.some((s) => s.required && !r.components[s.id]) ||
+      p.slots.some((s) => s.required && !resolvedComponents[s.id]) ||
+      p.requiredAny.some(
+        (group) => !group.some((id) => resolvedComponents[id]),
+      ) ||
       (p.needsLora && !r.loras.length) ||
       (!!r.recipe && p.recipe !== r.recipe);
     const draft: Submission = {
-      profile: r.profile,
+      profile: p.id,
       prompt: r.prompt,
       seed: seed(r),
       count: 1,
-      components: Object.fromEntries(
-        Object.entries(r.components).filter(([id]) =>
-          p.slots.some((slot) => slot.id === id),
-        ),
-      ),
+      components: resolvedComponents,
       loras: r.loras,
       settings: r.requested ?? {
         ...p.initial.settings,
@@ -262,6 +278,11 @@ export function Gallery({
     };
     return (
       <>
+        {r.imported && (
+          <small className={r.incomplete ? "warning" : undefined}>
+            {t(r.incomplete ? "importedIncomplete" : "importedRecord")}
+          </small>
+        )}
         {remap && (
           <small className="warning">
             {t("remap")} {missing.join(", ")}
@@ -504,6 +525,7 @@ export function Gallery({
             qwen: "Qwen-Image 2.1",
             wai: "WAI Illustrious v8",
             janku: "Janku v5",
+            zimage: "Z-Image Turbo v2",
             dmd2: "SDXL · DMD2",
           }).map(([k, v]) => (
             <option key={k} value={k}>

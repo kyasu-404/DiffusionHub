@@ -10,7 +10,6 @@ from threading import Thread
 from uuid import uuid4
 
 import uvicorn
-from fastapi.staticfiles import StaticFiles
 from playwright.sync_api import expect, sync_playwright
 
 from backend import history, main
@@ -68,13 +67,17 @@ def serve():
 def test_gallery(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "DATABASE", tmp_path / "hub.sqlite3")
     monkeypatch.setattr(main, "MODE", "mock")
-    monkeypatch.setattr(main.app.router, "routes", list(main.app.router.routes))
-    main.app.mount("/", StaticFiles(directory="web/dist", html=True))
+    monkeypatch.setenv("DIFFUSIONHUB_STATIC", "web/dist")
     store = Store(main.DATABASE)
     store.migrate()
     populate(store)
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+        exe = (
+            os.getenv("PLAYWRIGHT_EXECUTABLE_PATH")
+            or shutil.which("chromium")
+            or shutil.which("google-chrome-stable")
+        )
+        browser = pw.chromium.launch(executable_path=exe)
         desktop = browser.new_page(viewport={"width": 1366, "height": 800})
         desktop.set_default_timeout(6500)
         requests = []
@@ -133,7 +136,7 @@ def test_gallery(tmp_path, monkeypatch):
             expect(desktop.locator("#width")).to_have_value("512")
             expect(desktop.locator("#seed")).to_have_value("11")
             assert not desktop.request.get(url + "/api/queue").json()["jobs"]
-            desktop.locator(".navLink").click()
+            desktop.locator('a.navLink[href="#gallery"]').click()
             desktop.locator("input[type=search]").fill("Северное")
             expect(tiles).to_have_count(12)
             with desktop.expect_response("**/api/jobs") as sent:
@@ -144,7 +147,7 @@ def test_gallery(tmp_path, monkeypatch):
             before = desktop.request.get(url + "/api/jobs/" + job + "/image").body()
             desktop.close()
         browser.close()
-        second = pw.chromium.launch(executable_path=shutil.which("chromium"))
+        second = pw.chromium.launch(executable_path=exe)
         with serve() as url:
             page = second.new_page()
             page.goto(url + "/#gallery")

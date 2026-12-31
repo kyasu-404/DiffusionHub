@@ -25,6 +25,57 @@ def lookup(db, key):
     return row
 
 
+def _has_redaction(meta: dict) -> bool:
+    marker = "[redacted]"
+    if marker in str(meta.get("prompt") or ""):
+        return True
+    req = meta.get("requested")
+    if isinstance(req, dict) and marker in str(req.get("negative_prompt") or ""):
+        return True
+    comps = meta.get("components")
+    if isinstance(comps, dict) and any(marker in str(v) for v in comps.values()):
+        return True
+    loras = meta.get("loras")
+    return bool(
+        isinstance(loras, list)
+        and any(
+            isinstance(x, dict) and marker in str(x.get("path") or "") for x in loras
+        )
+    )
+
+
+def _hydrate_local(meta: dict, raw_snapshot: str | None) -> dict:
+    """Use immutable jobs.snapshot for authenticated local views while keeping exports scrubbed."""
+    if not raw_snapshot:
+        return {
+            **meta,
+            "imported": True,
+            "incomplete": meta.get("requested") is None or _has_redaction(meta),
+        }
+    snap = json.loads(raw_snapshot)
+    snap.pop("target", None)
+    hydrated = dict(meta)
+    if "prompt" in snap:
+        hydrated["prompt"] = snap["prompt"]
+    if "seed" in snap:
+        hydrated["seed"] = snap["seed"]
+    if snap.get("recipe") is not None:
+        hydrated["recipe"] = snap["recipe"]
+    if snap.get("components"):
+        hydrated["components"] = dict(snap["components"])
+    if snap.get("loras"):
+        hydrated["loras"] = list(snap["loras"])
+    elif snap.get("lora"):
+        hydrated["loras"] = [
+            {"path": snap["lora"], "multiplier": snap.get("multiplier", 1.0)}
+        ]
+    if snap.get("settings") is not None:
+        hydrated["requested"] = snap["settings"]
+    hydrated["imported"] = False
+    hydrated["incomplete"] = False
+    return hydrated
+
+
 @router.get("")
 def page(
     request: Request,
@@ -37,32 +88,36 @@ def page(
     page: int = Query(1, ge=1, le=1000000),
     limit: int = Query(24, ge=1, le=60),
 ):
-    where = "mode=? AND trash=?"
+    where = "g.mode=? AND g.trash=?"
     args = [mode, trash]
     if q.strip():
-        where += " AND instr(search,?)>0"
+        where += " AND instr(g.search,?)>0"
         args.append(q.strip().casefold())
     if profile:
-        where += " AND profile=?"
+        where += " AND g.profile=?"
         args.append(profile)
     if favorite:
-        where += " AND favorite=1"
+        where += " AND g.favorite=1"
     if collection is not None:
-        where += " AND id IN (SELECT image_id FROM memberships WHERE collection_id=?)"
+        where += " AND g.id IN (SELECT image_id FROM memberships WHERE collection_id=?)"
         args.append(collection)
     with request.app.state.store.connect() as db:
         total = db.execute(
-            "SELECT count(*) FROM gallery WHERE " + where, args
+            "SELECT count(*) FROM gallery g WHERE " + where, args
         ).fetchone()[0]
         rows = db.execute(
-            """SELECT id,favorite,metadata FROM gallery WHERE """
+            """SELECT g.id,g.job_id,g.favorite,g.metadata,j.snapshot
+            FROM gallery g LEFT JOIN jobs j ON j.id=g.job_id WHERE """
             + where
-            + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
+            + " ORDER BY g.created DESC,g.id DESC LIMIT ? OFFSET ?",
             [*args, limit, (page - 1) * limit],
         )
         items = []
         for row in rows:
-            meta = json.loads(row["metadata"])
+            meta = _hydrate_local(
+                json.loads(row["metadata"]),
+                row["snapshot"] if row["job_id"] else None,
+            )
             ids = [
                 v[0]
                 for v in db.execute(

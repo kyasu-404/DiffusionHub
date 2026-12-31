@@ -5,6 +5,7 @@ const colors: Record<string, string[]> = {
   wai_dmd2: ["#df6789", "#ffd9a8", "#ea8a74", "#b84463", "#772b4d", "#3d1b3e"],
   janku: ["#4c9fbe", "#f5ffd2", "#8cdacb", "#3999a3", "#216680", "#123649"],
   janku_dmd2: ["#3b89ab", "#e6f5c9", "#74c5bd", "#2d7f8d", "#1b556e", "#102c3d"],
+  zimage: ["#c86d42", "#ffe7b3", "#d48a5b", "#964d4e", "#532c44", "#26172d"],
   dmd2: ["#7d66c2", "#f9cf9f", "#9e7fd1", "#6856a5", "#443678", "#231c47"],
   empty: ["#b8a5ff", "#ffe0d9", "#c9aff7", "#a485ef", "#8060d7", "#563aa9"],
 };

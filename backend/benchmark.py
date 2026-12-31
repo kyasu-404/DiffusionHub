@@ -39,7 +39,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import history, monitor
 from .engine import PROFILES
 from .external import External
-from .profiles import Adapter, Settings, native_settings
+from .profiles import (
+    Adapter,
+    Settings,
+    classify_lora,
+    match_accelerator,
+    native_settings,
+    profile_family,
+    wire_models,
+)
 from .sdcpp import EngineError
 from .sdcpp import png as decode_sdcpp_png
 
@@ -911,17 +919,49 @@ def _find_in_model_dirs(
     return None
 
 
+def _find_lora_in_dirs(dirs: list[Path], profile: str, kind: str) -> Path | None:
+    """Find a LoRA file matching the profile family and requested accelerator kind."""
+    family = profile_family(profile)
+    matches: list[tuple[dict, Path]] = []
+    for root in dirs:
+        folder = root / "loras"
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if not p.is_file():
+                continue
+            meta = classify_lora(p.name)
+            if meta["family"] != family or meta["role"] != "accelerator":
+                continue
+            if kind == "configured":
+                matches.append((meta, p))
+            elif meta["kind"] == kind:
+                return p
+    if kind == "configured" and matches:
+        # Prefer lightning/dmd2 in deterministic order
+        for pref in ("lightning", "dmd2", "qwen_4step", "qwen_8step"):
+            for meta, p in matches:
+                if meta["kind"] == pref:
+                    return p
+        return matches[0][1]
+    return None
+
+
 def _resolve_model_cli_args(
     profile: str,
     models_dir: Path,
     req: BenchRequest,
     variant_params: dict,
+    *,
+    effective_out: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build deterministic sd-cli argv for wai/janku/qwen without mixing weights."""
     args: list[str] = []
     hashed_files: dict[str, Path] = {}
     prompt = req.prompt
     search_dirs = _all_model_dirs(models_dir)
+    resolved_loras: list[dict] = []
+    resolved_decoder = "vae"
 
     if profile in ("wai", "janku"):
         unet = models_dir / "diffusion_models" / profile / "unet.safetensors"
@@ -950,6 +990,7 @@ def _resolve_model_cli_args(
                 raise ValueError("missingTaesdxl")
             args += ["--taesd", str(tae)]
             hashed_files["tae"] = tae
+            resolved_decoder = "tae"
         else:
             if not vae.is_file():
                 raise ValueError("missingModel:vae")
@@ -957,15 +998,20 @@ def _resolve_model_cli_args(
             hashed_files["vae"] = vae
         lora_mode = variant_params.get("lora_mode")
         if lora_mode in ("configured", "lightning", "dmd2"):
-            pat = "*dmd2*" if lora_mode == "dmd2" else "*lightning*"
-            lora_file = _find_in_model_dirs(search_dirs, ("loras",), pat)
-            if not lora_file and lora_mode == "configured":
-                lora_file = _find_in_model_dirs(search_dirs, ("loras",), "*sdxl*")
+            lora_file = _find_lora_in_dirs(search_dirs, profile, lora_mode)
             if not lora_file:
-                raise ValueError("missingLora")
+                raise ValueError(f"missingLora:{lora_mode}")
             args += ["--lora-model-dir", str(lora_file.parent)]
             prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
             hashed_files["lora"] = lora_file
+            resolved_loras.append(
+                {
+                    "id": lora_file.name,
+                    "multiplier": 1.0,
+                    "sha256": file_sha256(lora_file) or "",
+                    **classify_lora(lora_file.name),
+                }
+            )
     elif profile == "qwen":
         diff = next(
             (
@@ -1019,23 +1065,29 @@ def _resolve_model_cli_args(
                 raise ValueError("missingTaeqi2_1")
             args += ["--taesd", str(tae)]
             hashed_files["tae"] = tae
+            resolved_decoder = "tae"
         else:
             if not vae or not vae.is_file():
                 raise ValueError("missingModel:vae")
             args += ["--vae", str(vae)]
             hashed_files["vae"] = vae
-        lora_dir = models_dir / "loras"
         lora_mode = variant_params.get("lora_mode", "qwen_4step")
-        if lora_mode != "none" and lora_dir.is_dir():
-            needle = "8step" if lora_mode == "qwen_8step" else "4step"
-            lora_file = next(
-                (p for p in sorted(lora_dir.glob(f"*{needle}*")) if p.is_file()),
-                None,
+        if lora_mode != "none":
+            target_kind = "qwen_8step" if lora_mode == "qwen_8step" else "qwen_4step"
+            lora_file = _find_lora_in_dirs(search_dirs, profile, target_kind)
+            if not lora_file:
+                raise ValueError(f"missingLora:{target_kind}")
+            args += ["--lora-model-dir", str(lora_file.parent)]
+            prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
+            hashed_files["lora"] = lora_file
+            resolved_loras.append(
+                {
+                    "id": lora_file.name,
+                    "multiplier": 1.0,
+                    "sha256": file_sha256(lora_file) or "",
+                    **classify_lora(lora_file.name),
+                }
             )
-            if lora_file:
-                args += ["--lora-model-dir", str(lora_dir)]
-                prompt = f"{prompt} <lora:{lora_file.stem}:1.0>"
-                hashed_files["lora"] = lora_file
 
     args += [
         "-p",
@@ -1067,6 +1119,25 @@ def _resolve_model_cli_args(
         args.append("--clip-on-cpu")
 
     hashes = {k: file_sha256(p) or "" for k, p in hashed_files.items()}
+    if effective_out is not None:
+        effective_out.update(
+            {
+                "profile": profile,
+                "decoder": resolved_decoder,
+                "components": {k: p.name for k, p in hashed_files.items()},
+                "loras": resolved_loras,
+                "width": req.width,
+                "height": req.height,
+                "steps": req.steps,
+                "cfg": req.cfg,
+                "sampler": req.sampler or "auto",
+                "scheduler": req.scheduler or "auto",
+                "flash_attn": bool(variant_params.get("flash_attn")),
+                "vae_tiling": bool(variant_params.get("vae_tiling", True)),
+                "clip_on_cpu": bool(variant_params.get("clip_on_cpu")),
+                "build": variant_params.get("build", "vanilla"),
+            }
+        )
     return args, hashes
 
 
@@ -1106,14 +1177,16 @@ def _exec_cli_variant(
         binary = _find_cli_binary(build)
     if not binary:
         return {"status": "failed", "error": f"missingBinary:{build}"}
+    effective: dict = {}
     try:
         argv_args, hashes = _resolve_model_cli_args(
-            req.profile, models_dir, req, params
+            req.profile, models_dir, req, params, effective_out=effective
         )
     except ValueError as exc:
         return {"status": "failed", "error": str(exc)}
 
     metadata.setdefault("model_hashes", {}).update(hashes)
+    metadata.setdefault("effective_variants", {})[variant["id"]] = effective
     metadata.setdefault("revisions", {})[variant["id"]] = {
         "version": binary_version(binary),
         "binary_sha256": file_sha256(binary),
@@ -1121,13 +1194,15 @@ def _exec_cli_variant(
     }
     tmp_out = store.benchmarks / f"cli-{uuid4().hex}.png"
     try:
-        return run_sd_cli_iteration(
+        result = run_sd_cli_iteration(
             binary,
             argv_args,
             tmp_out,
             max_temp_c=req.max_temp_c,
             cancel=cancel,
         )
+        result.setdefault("raw", {})["effective"] = effective
+        return result
     finally:
         tmp_out.unlink(missing_ok=True)
 
@@ -1135,10 +1210,22 @@ def _exec_cli_variant(
 class Runner:
     """Single-benchmark orchestrator attached to FastAPI app state or CLI."""
 
-    def __init__(self, store, collector=None, engine_getter=None):
+    def __init__(
+        self,
+        store,
+        collector=None,
+        engine_getter=None,
+        *,
+        timeout_s: float = 3600.0,
+        poll_interval_s: float = 0.5,
+        cancel_grace_s: float = 30.0,
+    ):
         self.store = store
         self.collector = collector
         self.engine_getter = engine_getter
+        self.timeout_s = float(timeout_s)
+        self.poll_interval_s = float(poll_interval_s)
+        self.cancel_grace_s = float(cancel_grace_s)
         self._lock = Lock()
         self._active_id: str | None = None
         self._cancel = Event()
@@ -1189,12 +1276,24 @@ class Runner:
             height=req.height,
             steps=req.steps,
         )
+        lease_owner = None
         with self._lock:
             if self._active_id is not None:
                 raise RuntimeError("benchmarkRunning")
-            if not req.fixture and self._queue_busy():
-                raise RuntimeError("queueBusy")
             bench_id = uuid4().hex
+            if not req.fixture:
+                blocked = self.store.lease.blocked_reason()
+                if blocked:
+                    raise RuntimeError(blocked)
+                if self._queue_busy():
+                    raise RuntimeError("queueBusy")
+                candidate_owner = f"benchmark:{bench_id}"
+                if not self.store.lease.try_acquire(candidate_owner, timeout=0.2):
+                    raise RuntimeError("queueBusy")
+                if self._queue_busy():
+                    self.store.lease.release(candidate_owner)
+                    raise RuntimeError("queueBusy")
+                lease_owner = candidate_owner
             self._active_id = bench_id
             self._cancel = Event()
             self._progress = {
@@ -1205,59 +1304,67 @@ class Runner:
                 "current_phase": None,
             }
 
-        title = f"{req.series.upper()} · {PROFILES[req.profile][0]}"
-        if req.series == "sweep" and req.sweep_param:
-            title += f" · {req.sweep_param}"
-        if req.fixture:
-            title += " [FIXTURE]"
-        metadata = {
-            "seed": req.seed,
-            "resolution": [req.width, req.height],
-            "steps": req.steps,
-            "cfg": req.cfg,
-            "sampler": req.sampler or "auto",
-            "scheduler": req.scheduler or "auto",
-            "max_temp_c": req.max_temp_c,
-            "fixture": req.fixture,
-            "driver": {
-                "pci": "fixture",
-                "vulkan_driver": "FIXTURE (no GPU)",
-                "gpu_name": "FIXTURE",
+        try:
+            title = f"{req.series.upper()} · {PROFILES[req.profile][0]}"
+            if req.series == "sweep" and req.sweep_param:
+                title += f" · {req.sweep_param}"
+            if req.fixture:
+                title += " [FIXTURE]"
+            metadata = {
+                "seed": req.seed,
+                "resolution": [req.width, req.height],
+                "steps": req.steps,
+                "cfg": req.cfg,
+                "sampler": req.sampler or "auto",
+                "scheduler": req.scheduler or "auto",
+                "max_temp_c": req.max_temp_c,
+                "fixture": req.fixture,
+                "driver": {
+                    "pci": "fixture",
+                    "vulkan_driver": "FIXTURE (no GPU)",
+                    "gpu_name": "FIXTURE",
+                }
+                if req.fixture
+                else detect_driver_info(),
+                "model_hashes": {},
+                "revisions": {},
             }
-            if req.fixture
-            else detect_driver_info(),
-            "model_hashes": {},
-            "revisions": {},
-        }
-        now = datetime.now(UTC).isoformat()
-        with self.store.connect(write=True) as db:
-            db.execute(
-                """INSERT INTO benchmarks(
-                    id,created_at,series,status,fixture,fast,profile,title,config,metadata,summary
-                ) VALUES(?,?,?,'running',?,?,?,?,?,?,?)""",
-                (
-                    bench_id,
-                    now,
-                    req.series,
-                    int(req.fixture),
-                    int(req.fast),
-                    req.profile,
-                    title,
-                    req.model_dump_json(),
-                    json.dumps(metadata),
-                    "{}",
-                ),
-            )
+            now = datetime.now(UTC).isoformat()
+            with self.store.connect(write=True) as db:
+                db.execute(
+                    """INSERT INTO benchmarks(
+                        id,created_at,series,status,fixture,fast,profile,title,config,metadata,summary
+                    ) VALUES(?,?,?,'running',?,?,?,?,?,?,?)""",
+                    (
+                        bench_id,
+                        now,
+                        req.series,
+                        int(req.fixture),
+                        int(req.fast),
+                        req.profile,
+                        title,
+                        req.model_dump_json(),
+                        json.dumps(metadata),
+                        "{}",
+                    ),
+                )
 
-        thread = Thread(
-            target=self._run_worker,
-            args=(bench_id, req, plan, metadata, fixture_faults or {}),
-            name="diffusion-benchmark",
-            daemon=True,
-        )
-        self._thread = thread
-        thread.start()
-        return {"id": bench_id, "plan": plan}
+            thread = Thread(
+                target=self._run_worker,
+                args=(bench_id, req, plan, metadata, fixture_faults or {}, lease_owner),
+                name="diffusion-benchmark",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+            return {"id": bench_id, "plan": plan}
+        except Exception:
+            if lease_owner is not None:
+                self.store.lease.release(lease_owner)
+            with self._lock:
+                if self._active_id == bench_id:
+                    self._active_id = None
+            raise
 
     def run_sync(
         self, req: BenchRequest, *, fixture_faults: dict | None = None
@@ -1274,6 +1381,7 @@ class Runner:
         plan: dict,
         metadata: dict,
         faults: dict,
+        lease_owner: str | None = None,
     ):
         final_status = "done"
         final_error = None
@@ -1361,6 +1469,14 @@ class Runner:
                             json.dumps(result.get("raw", {})),
                         ),
                     )
+                if result.get("stop_unconfirmed"):
+                    # Do not allow subsequent GPU jobs until remote execution is reconciled.
+                    self.store.lease.block("stopUnconfirmed")
+                    with self.store.connect(write=True) as db:
+                        db.execute("UPDATE queue SET paused=1")
+                    final_status = "aborted"
+                    final_error = "stopUnconfirmed"
+                    break
                 if result["status"] == "overheat":
                     final_status = "aborted"
                     final_error = "overheat"
@@ -1377,6 +1493,9 @@ class Runner:
             final_status = "failed"
             final_error = str(exc)[:200]
         finally:
+            if lease_owner is not None:
+                self.store.lease.release(lease_owner)
+            metadata.pop("_variant_fingerprints", None)
             runs = self._load_runs(bench_id)
             summary = summarize_runs(runs, baseline_variant)
             with self.store.connect(write=True) as db:
@@ -1505,28 +1624,45 @@ class Runner:
             return {"status": "overheat", "temp_peak": hot0, "error": "overheat"}
 
         try:
-            _, templates, _ = engine.catalog(engine.profiles)
+            if hasattr(engine, "_catalog_with_recipes"):
+                _, templates, _, recipes = engine._catalog_with_recipes(engine.profiles)
+            else:
+                _, templates, _ = engine.catalog(engine.profiles)
+                recipes = {}
             tpl = templates.get(req.profile)
             if not tpl:
                 return {"status": "failed", "error": "selection"}
-            components = req.components or tpl["initial"]["components"]
+            components = dict(req.components or tpl["initial"]["components"])
             loras = list(req.loras)
             if not loras and tpl["initial"]["loras"]:
                 loras = [Adapter(**x) for x in tpl["initial"]["loras"]]
             params = variant.get("params", {})
-            vae_tiling = params.get(
-                "vae_tiling", tpl["initial"]["settings"]["vae_tiling"]
-            )
-            if params.get("lora_mode") == "none":
+            tiling_locked = bool(tpl.get("tilingLocked"))
+            if "vae_tiling" in params:
+                req_tiling = bool(params["vae_tiling"])
+                if tiling_locked and not req_tiling:
+                    return {"status": "failed", "error": "tilingLocked"}
+                vae_tiling = req_tiling
+            else:
+                vae_tiling = (
+                    True
+                    if tiling_locked
+                    else bool(tpl["initial"]["settings"]["vae_tiling"])
+                )
+
+            lora_mode = params.get("lora_mode")
+            if lora_mode == "none":
                 loras = []
-            elif params.get("lora_mode") == "qwen_4step":
-                match = next((x for x in tpl["loras"] if "4step" in x.lower()), None)
-                if match:
-                    loras = [Adapter(path=match, multiplier=1.0)]
-            elif params.get("lora_mode") == "qwen_8step":
-                match = next((x for x in tpl["loras"] if "8step" in x.lower()), None)
-                if match:
-                    loras = [Adapter(path=match, multiplier=1.0)]
+            elif lora_mode in ("qwen_4step", "qwen_8step", "dmd2", "lightning"):
+                match = match_accelerator(tpl["loras"], req.profile, lora_mode)
+                if not match:
+                    return {"status": "failed", "error": f"missingLora:{lora_mode}"}
+                loras = [Adapter(path=match, multiplier=1.0)]
+            elif lora_mode == "configured" and not loras:
+                match = match_accelerator(tpl["loras"], req.profile)
+                if not match:
+                    return {"status": "failed", "error": "missingLora:configured"}
+                loras = [Adapter(path=match, multiplier=1.0)]
 
             settings = Settings(
                 width=req.width,
@@ -1538,8 +1674,10 @@ class Runner:
                 negative_prompt=req.negative_prompt,
                 vae_tiling=bool(vae_tiling),
             )
+            recipe_def = recipes.get(tpl["recipe"])
+            wire_selection = wire_models(recipe_def, components)
             body = {
-                "model": {"recipe": tpl["recipe"], "models": components},
+                "model": {"recipe": tpl["recipe"], "models": wire_selection},
                 "prompt": req.prompt,
                 "seed": req.seed,
                 "width": settings.width,
@@ -1550,9 +1688,45 @@ class Runner:
                 "embed_image_metadata": False,
                 "lora": [{**a.model_dump(), "is_high_noise": False} for a in loras],
             }
-            body.update(native_settings(settings))
+            body.update(
+                native_settings(
+                    settings,
+                    tiling_supported=bool(tpl.get("tiling")),
+                    tiling_locked=tiling_locked,
+                )
+            )
+
+            effective = {
+                "recipe": tpl["recipe"],
+                "components": components,
+                "wire_models": wire_selection,
+                "decoder": "tae" if "tae" in components else "vae",
+                "loras": [{**a.model_dump(), **classify_lora(a.path)} for a in loras],
+                "settings": settings.model_dump(),
+            }
+            if req.series == "sweep":
+                fingerprint = json.dumps(
+                    {
+                        "model": body["model"],
+                        "lora": body["lora"],
+                        "sample_params": body.get("sample_params"),
+                        "vae_tiling_params": body.get("vae_tiling_params"),
+                    },
+                    sort_keys=True,
+                )
+                seen_fp = metadata.setdefault("_variant_fingerprints", {})
+                for other_id, other_fp in seen_fp.items():
+                    if other_id != variant["id"] and other_fp == fingerprint:
+                        return {
+                            "status": "failed",
+                            "error": "identicalVariants",
+                            "raw": {"effective": effective},
+                        }
+                seen_fp[variant["id"]] = fingerprint
+            metadata.setdefault("effective_variants", {})[variant["id"]] = effective
 
             t_start = time.monotonic()
+            deadline = t_start + self.timeout_s
             job_id, _created = engine.client.submit(body)
             stage_times: dict[str, float] = {}
             cur_stage: str | None = None
@@ -1563,8 +1737,53 @@ class Runner:
                 "swap_peak": s0.get("swap"),
                 "temp_peak": hot0,
             }
-            cancelled_sent = False
-            overheated = False
+            stopping_reason: str | None = None
+            stop_deadline: float | None = None
+            cancel_confirmed = False
+            cancel_attempts = 0
+            max_cancel_attempts = 5
+            poll_failures = 0
+
+            def _terminal_for_stop(remote_status: str) -> dict:
+                run_status = (
+                    "overheat"
+                    if stopping_reason == "overheat"
+                    else "cancelled"
+                    if stopping_reason == "cancelled"
+                    else "failed"
+                )
+                return {
+                    "status": run_status,
+                    **peaks,
+                    "error": stopping_reason,
+                    "raw": {
+                        "stage_times": stage_times,
+                        "effective": effective,
+                        "remote_terminal": remote_status,
+                    },
+                }
+
+            def _unconfirmed(trigger: str) -> dict:
+                run_status = (
+                    "overheat"
+                    if trigger == "overheat"
+                    else "cancelled"
+                    if trigger == "cancelled"
+                    else "failed"
+                )
+                return {
+                    "status": run_status,
+                    **peaks,
+                    "error": "stopUnconfirmed",
+                    "stop_unconfirmed": True,
+                    "raw": {
+                        "stage_times": stage_times,
+                        "effective": effective,
+                        "trigger": trigger,
+                        "remote_job_id": job_id,
+                    },
+                }
+
             while True:
                 sample, hot = self._sample_system(sampler)
                 for dst, src in (
@@ -1576,26 +1795,66 @@ class Runner:
                     if isinstance(src, (int, float)):
                         prev = peaks[dst]
                         peaks[dst] = src if prev is None else max(prev, src)
-                if hot is not None and hot >= req.max_temp_c and not overheated:
-                    overheated = True
+
+                now_m = time.monotonic()
+                if stopping_reason is None:
+                    if hot is not None and hot >= req.max_temp_c:
+                        stopping_reason = "overheat"
+                        stop_deadline = now_m + self.cancel_grace_s
+                    elif self._cancel.is_set():
+                        stopping_reason = "cancelled"
+                        stop_deadline = now_m + self.cancel_grace_s
+                    elif now_m >= deadline:
+                        stopping_reason = "timeout"
+                        stop_deadline = now_m + self.cancel_grace_s
+
+                if (
+                    stopping_reason is not None
+                    and not cancel_confirmed
+                    and cancel_attempts < max_cancel_attempts
+                ):
+                    cancel_attempts += 1
                     try:
-                        engine.client.cancel(job_id)
+                        cresp = engine.client.cancel(job_id)
+                        cstatus = (
+                            cresp.get("status") if isinstance(cresp, dict) else None
+                        )
+                        if cstatus in ("cancelled", "failed", "completed"):
+                            return _terminal_for_stop(cstatus)
+                        if cstatus in ("queued", "generating") or (
+                            isinstance(cresp, dict)
+                            and cresp.get("cancel_requested") is True
+                        ):
+                            cancel_confirmed = True
                     except EngineError:
                         pass
-                    return {
-                        "status": "overheat",
-                        **peaks,
-                        "error": "overheat",
-                    }
-                if self._cancel.is_set() and not cancelled_sent:
-                    cancelled_sent = True
-                    try:
-                        engine.client.cancel(job_id)
-                    except EngineError:
-                        pass
-                reply = engine.client.job(job_id)
+
+                try:
+                    reply = engine.client.job(job_id)
+                    poll_failures = 0
+                except EngineError as exc:
+                    poll_failures += 1
+                    now_err = time.monotonic()
+                    if stopping_reason is not None:
+                        if (
+                            stop_deadline is not None and now_err >= stop_deadline
+                        ) or poll_failures >= 5:
+                            return _unconfirmed(stopping_reason)
+                        time.sleep(self.poll_interval_s)
+                        continue
+                    if (
+                        exc.code in ("network", "unavailableEngine")
+                        and poll_failures < 3
+                        and now_err < deadline
+                    ):
+                        self._cancel.wait(self.poll_interval_s)
+                        continue
+                    return _unconfirmed(exc.code)
+
                 now_m = time.monotonic()
                 status = reply.get("status")
+                if reply.get("cancel_requested") is True:
+                    cancel_confirmed = True
                 prog = reply.get("progress") or {}
                 stage = prog.get("stage") if isinstance(prog, dict) else None
                 if stage != cur_stage:
@@ -1605,6 +1864,16 @@ class Runner:
                         )
                     cur_stage = stage
                     cur_since = now_m
+
+                if stopping_reason is not None:
+                    if status in ("cancelled", "failed", "completed"):
+                        return _terminal_for_stop(status)
+                    if stop_deadline is not None and now_m >= stop_deadline:
+                        return _unconfirmed(stopping_reason)
+                    # Real sleep interval even when self._cancel is already set (no busy-spin).
+                    time.sleep(self.poll_interval_s)
+                    continue
+
                 if status == "completed":
                     if cur_stage is not None:
                         stage_times[cur_stage] = stage_times.get(cur_stage, 0.0) + (
@@ -1643,13 +1912,23 @@ class Runner:
                         "save_ms": save_ms,
                         **peaks,
                         "png": raw_png,
-                        "raw": {"stage_times": stage_times},
+                        "raw": {"stage_times": stage_times, "effective": effective},
                     }
                 if status == "cancelled":
-                    return {"status": "cancelled", **peaks, "error": "cancelled"}
+                    return {
+                        "status": "cancelled",
+                        **peaks,
+                        "error": "cancelled",
+                        "raw": {"stage_times": stage_times, "effective": effective},
+                    }
                 if status == "failed":
-                    return {"status": "failed", **peaks, "error": "engine"}
-                self._cancel.wait(0.5)
+                    return {
+                        "status": "failed",
+                        **peaks,
+                        "error": "engine",
+                        "raw": {"stage_times": stage_times, "effective": effective},
+                    }
+                self._cancel.wait(self.poll_interval_s)
         except EngineError as exc:
             return {"status": "failed", "error": exc.code}
 

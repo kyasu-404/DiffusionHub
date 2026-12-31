@@ -1,5 +1,8 @@
 """Public form schema and validation shared by submission and execution."""
 
+import re
+from pathlib import Path
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from .sdcpp import EngineError
@@ -10,6 +13,7 @@ RECIPES = {
     "wai_dmd2": "sdxl-checkpoint",
     "janku": "sdxl-checkpoint",
     "janku_dmd2": "sdxl-checkpoint",
+    "zimage": "z-image-turbo-v2-q8",
     "dmd2": "sdxl-checkpoint",
 }
 RECIPE_CANDIDATES = {
@@ -18,6 +22,7 @@ RECIPE_CANDIDATES = {
     "wai_dmd2": ("wai-sdxl-flex", "wai-sdxl", "sdxl-checkpoint"),
     "janku": ("janku-sdxl-flex", "janku-sdxl", "sdxl-checkpoint"),
     "janku_dmd2": ("janku-sdxl-flex", "janku-sdxl", "sdxl-checkpoint"),
+    "zimage": ("z-image-turbo-v2-q8", "z-image-turbo", "z-image"),
     "dmd2": (
         "sdxl-checkpoint",
         "wai-sdxl-flex",
@@ -84,26 +89,184 @@ class Settings(BaseModel):
     vae_tiling: bool = False
 
 
+def profile_family(key: str) -> str:
+    if key == "qwen":
+        return "qwen"
+    if key == "zimage":
+        return "zimage"
+    return "sdxl"
+
+
+def classify_lora(path: str) -> dict:
+    """Classify a LoRA catalog ID or filename into explicit family, role, kind and steps.
+
+    Stylistic adapters are never classified as step accelerators.
+    """
+    name = Path(path).name.lower()
+    compact = re.sub(r"[-_\s]+", "", name)
+    is_sdxl = "sdxl" in name
+    is_qwen_or_flux = any(k in name for k in ("qwen", "flux", "zimage"))
+    if "dmd2" in name and not is_qwen_or_flux:
+        steps = 8 if "8step" in compact else 4
+        return {
+            "path": path,
+            "family": "sdxl",
+            "role": "accelerator",
+            "kind": "dmd2",
+            "steps": steps,
+        }
+    if "lightning" in name and not is_qwen_or_flux:
+        steps = 4 if "4step" in compact else 8
+        return {
+            "path": path,
+            "family": "sdxl",
+            "role": "accelerator",
+            "kind": "lightning",
+            "steps": steps,
+        }
+    is_qwen_hint = not is_sdxl and (
+        "qwen" in name or "omni" in name or "turbo" in name or name.startswith("demo")
+    )
+    if is_qwen_hint and "4step" in compact:
+        return {
+            "path": path,
+            "family": "qwen",
+            "role": "accelerator",
+            "kind": "qwen_4step",
+            "steps": 4,
+        }
+    if is_qwen_hint and "8step" in compact:
+        return {
+            "path": path,
+            "family": "qwen",
+            "role": "accelerator",
+            "kind": "qwen_8step",
+            "steps": 8,
+        }
+    family = (
+        "sdxl"
+        if is_sdxl
+        else "qwen"
+        if ("qwen" in name or "omni" in name)
+        else "zimage"
+        if "zimage" in name
+        else "unknown"
+    )
+    return {
+        "path": path,
+        "family": family,
+        "role": "style",
+        "kind": None,
+        "steps": None,
+    }
+
+
+def match_accelerator(
+    loras: list[str], key: str, kind: str | None = None
+) -> str | None:
+    """Return a LoRA matching the profile family and requested accelerator kind, or None."""
+    family = profile_family(key)
+    for item in loras:
+        meta = classify_lora(item)
+        if meta["family"] != family or meta["role"] != "accelerator":
+            continue
+        if kind is None or meta["kind"] == kind:
+            return item
+    return None
+
+
+def accelerators_for_profile(key: str, loras: list[str]) -> dict[str, str | None]:
+    family = profile_family(key)
+    if family == "qwen":
+        return {
+            "qwen_4step": match_accelerator(loras, key, "qwen_4step"),
+            "qwen_8step": match_accelerator(loras, key, "qwen_8step"),
+        }
+    if family == "zimage":
+        return {}
+    return {
+        "dmd2": match_accelerator(loras, key, "dmd2"),
+        "lightning": match_accelerator(loras, key, "lightning"),
+    }
+
+
+def wire_models(recipe: dict | None, selected: dict[str, str]) -> dict[str, str]:
+    """Build sd-server `model.models`, explicitly opting out of omitted recipe defaults.
+
+    In pinned stable-diffusion.cpp (400a530), omitting a slot that has a default in the
+    recipe causes the server to merge the default back in; sending an empty string opts out.
+    """
+    out = dict(selected)
+    if not recipe:
+        return out
+    defaults = recipe.get("models") or {}
+    required_any = recipe.get("required_any") or []
+    for slot_id, default_val in defaults.items():
+        if not default_val or slot_id in out:
+            continue
+        if slot_id in ("tae", "taesd") and ("tae" in out or "taesd" in out):
+            continue
+        if any(
+            slot_id in group and set(out).intersection(group) for group in required_any
+        ):
+            out[slot_id] = ""
+    return out
+
+
 def _filter_decoder_choices(key, slot_id, raw_choices, files):
-    """Keep VAE and TAE choices cleanly matched to the model family."""
+    """Keep VAE and TAE choices strictly matched to the model family; never return incompatible files."""
     qwen = key == "qwen"
+    zimage = key == "zimage"
     if slot_id == "tae":
         tae_only = [
             f for f in raw_choices if files.get(f) == "vae_approx" or "tae" in f.lower()
         ]
-        pool = tae_only or raw_choices
+        if zimage:
+            # Z-Image uses FLUX 16-channel latents (taef1); never offer 4-ch TAESDXL or Qwen TAEQI2.1.
+            return [f for f in tae_only if "taef1" in f.lower() or "flux" in f.lower()]
         if qwen:
-            family = [f for f in pool if "taesd" not in f.lower()]
-            return family or pool
-        family = [f for f in pool if "taeqi" not in f.lower()]
-        return family or pool
+            return [
+                f
+                for f in tae_only
+                if "taesd" not in f.lower()
+                and "taef1" not in f.lower()
+                and "flux" not in f.lower()
+            ]
+        return [
+            f
+            for f in tae_only
+            if "taeqi" not in f.lower()
+            and "qwen" not in f.lower()
+            and "taef1" not in f.lower()
+            and "flux" not in f.lower()
+        ]
     if slot_id == "vae":
         non_tae = [
             f
             for f in raw_choices
             if files.get(f) != "vae_approx" and "tae" not in f.lower()
         ]
-        return non_tae or raw_choices
+        if qwen:
+            return [
+                f
+                for f in non_tae
+                if "flux" not in f.lower()
+                and "sdxl" not in f.lower()
+                and "/wai/" not in f.lower()
+                and "/janku/" not in f.lower()
+            ]
+        if zimage:
+            return [
+                f
+                for f in non_tae
+                if "qwen" not in f.lower()
+                and "sdxl" not in f.lower()
+                and "/wai/" not in f.lower()
+                and "/janku/" not in f.lower()
+            ]
+        return [
+            f for f in non_tae if "qwen" not in f.lower() and "flux" not in f.lower()
+        ]
     return raw_choices
 
 
@@ -112,7 +275,7 @@ def _default_decoder_file(key, slot_id, choices):
     if not choices:
         return None
     if slot_id == "tae":
-        needle = "taeqi" if key == "qwen" else "taesdxl"
+        needle = "taeqi" if key == "qwen" else "taef1" if key == "zimage" else "taesdxl"
         return next((c for c in choices if needle in c.lower()), choices[0])
     if key in ("wai", "wai_dmd2"):
         return next((c for c in choices if "wai" in c.lower()), choices[0])
@@ -120,10 +283,14 @@ def _default_decoder_file(key, slot_id, choices):
         return next((c for c in choices if "janku" in c.lower()), choices[0])
     if key == "qwen":
         return next((c for c in choices if "qwen" in c.lower()), choices[0])
+    if key == "zimage":
+        return next((c for c in choices if "flux" in c.lower()), choices[0])
     return choices[0]
 
 
-def template(key, name, recipe, files, caps, features, preset=None):
+def template(
+    key, name, recipe, files, caps, features, preset=None, *, tiling_locked=False
+):
     """Expose only relevant slot IDs and catalog choices, never server paths."""
     qwen = key == "qwen"
     dmd2_variant = key in ("wai_dmd2", "janku_dmd2")
@@ -182,7 +349,9 @@ def template(key, name, recipe, files, caps, features, preset=None):
         preset_models = {
             slot_id: file_id
             for slot_id, file_id in recipe["models"].items()
-            if isinstance(file_id, str) and file_id in files
+            if isinstance(file_id, str)
+            and file_id in files
+            and file_id in slot_choices.get(slot_id, ())
         }
         if len(preset_models) == len(
             [v for v in recipe["models"].values() if isinstance(v, str) and v]
@@ -204,8 +373,9 @@ def template(key, name, recipe, files, caps, features, preset=None):
         if preset and preset.lora
         else []
     )
+    accels = accelerators_for_profile(key, loras)
     if dmd2_variant and not initial_loras:
-        dmd2_match = next((x for x in loras if "dmd2" in x.lower()), None)
+        dmd2_match = accels.get("dmd2")
         if dmd2_match:
             initial_loras = [{"path": dmd2_match, "multiplier": 1.0}]
 
@@ -222,7 +392,24 @@ def template(key, name, recipe, files, caps, features, preset=None):
         scheduler = "discrete" if "discrete" in schedulers else ""
     else:
         sampler = defaults.get("sampling_method", "")
-        scheduler = ""
+        scheduler = defaults.get("scheduler", "") if key == "zimage" else ""
+    tiling_supported = supported("vae_tiling", True)
+    effective_tiling_locked = bool(tiling_locked and tiling_supported)
+    server_tiling_default = bool(
+        caps.get("defaults_by_mode", {})
+        .get("img_gen", {})
+        .get("vae_tiling_params", {})
+        .get("enabled", False)
+    )
+    initial_tiling = bool(
+        tiling_supported
+        and (
+            effective_tiling_locked
+            or server_tiling_default
+            or dmd2_variant
+            or key == "zimage"
+        )
+    )
     return {
         "id": key,
         "name": name,
@@ -236,9 +423,11 @@ def template(key, name, recipe, files, caps, features, preset=None):
             "tae": default_tae,
         },
         "loras": loras,
+        "accelerators": accels,
         "needsLora": key in ACCELERATED,
         "negative": supported("negative_prompt", True),
-        "tiling": supported("vae_tiling", True),
+        "tiling": tiling_supported,
+        "tilingLocked": effective_tiling_locked,
         "clip": supported("clip_skip"),
         "flow": supported("flow_shift"),
         "samplers": samplers,
@@ -263,7 +452,7 @@ def template(key, name, recipe, files, caps, features, preset=None):
                 cfg=1.0 if (qwen or dmd2_variant) else defaults.get("cfg_scale", 5),
                 sampler=sampler if sampler in samplers else "",
                 scheduler=scheduler if scheduler in schedulers else "",
-                vae_tiling=bool(dmd2_variant and supported("vae_tiling", True)),
+                vae_tiling=initial_tiling,
             ).model_dump(),
         },
     }
@@ -278,17 +467,30 @@ def demo_templates(profiles):
                 {"id": "tae", "required": False, "category": "vae_approx"},
             ],
             "required_any": [["vae", "tae"]],
-            "features": ["flow_shift" if key == "qwen" else "clip_skip"],
+            "features": ["flow_shift" if key in ("qwen", "zimage") else "clip_skip"],
+            "defaults": (
+                {
+                    "width": 768,
+                    "height": 768,
+                    "steps": 8,
+                    "cfg_scale": 1,
+                    "sampling_method": "euler",
+                    "scheduler": "discrete",
+                }
+                if key == "zimage"
+                else {}
+            ),
         }
         caps = {
             "samplers": ["euler", "euler_a", "dpm++2m", "lcm"],
             "schedulers": ["discrete", "karras", "exponential", "sgm_uniform"],
             "loras": [] if key in DMD2_PROFILES else [{"path": DEMO_LORA}],
         }
-        demo_files = {
-            "DEMO · VAE": "vae",
-            "DEMO · TAEQI2.1" if key == "qwen" else "DEMO · TAESDXL": "vae_approx",
-        }
+        demo_files = {"DEMO · VAE": "vae"}
+        if key != "zimage":
+            demo_files["DEMO · TAEQI2.1" if key == "qwen" else "DEMO · TAESDXL"] = (
+                "vae_approx"
+            )
         item = template(key, name, recipe, demo_files, caps, {})
         if key == "qwen":
             item["initial"]["loras"] = [{"path": DEMO_LORA, "multiplier": 1}]
@@ -335,7 +537,7 @@ def validate(item, settings, models, loras):
         raise EngineError("unsupported")
 
 
-def native_settings(settings):
+def native_settings(settings, *, tiling_supported=True, tiling_locked=False):
     sample = {"sample_steps": settings.steps, "guidance": {"txt_cfg": settings.cfg}}
     if settings.sampler:
         sample["sample_method"] = settings.sampler
@@ -348,6 +550,10 @@ def native_settings(settings):
         result["negative_prompt"] = settings.negative_prompt
     if settings.clip_skip is not None:
         result["clip_skip"] = settings.clip_skip
-    if settings.vae_tiling:
+    if tiling_locked:
+        result["vae_tiling_params"] = {"enabled": True}
+    elif tiling_supported:
+        result["vae_tiling_params"] = {"enabled": bool(settings.vae_tiling)}
+    elif settings.vae_tiling:
         result["vae_tiling_params"] = {"enabled": True}
     return result

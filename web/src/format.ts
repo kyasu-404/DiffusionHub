@@ -123,8 +123,20 @@ export function formatProfileName(id: string): string {
     wai_dmd2: "WAI Illustrious v8",
     janku: "Janku v5",
     janku_dmd2: "Janku v5",
+    zimage: "Z-Image Turbo v2",
     qwen: "Qwen-Image 2.1",
     dmd2: "SDXL",
   };
   return map[id] ?? id;
+}
+
+export function normalizeProfileId(id: string, visibleIds?: string[]): string {
+  if (visibleIds && visibleIds.includes(id)) return id;
+  if (id === "wai_dmd2") return "wai";
+  if (id === "janku_dmd2") return "janku";
+  if (id === "dmd2") {
+    if (!visibleIds || visibleIds.includes("wai")) return "wai";
+    if (visibleIds.includes("janku")) return "janku";
+  }
+  return id;
 }

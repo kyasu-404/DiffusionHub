@@ -17,6 +17,7 @@ PROFILES = {
     "wai_dmd2": ("WAI Illustrious v8 · DMD2", "Experimental", "8f4578", "f9be8e"),
     "janku": ("Janku v5", "SDXL", "16668d", "92f1dd"),
     "janku_dmd2": ("Janku v5 · DMD2", "Experimental", "236087", "a9e4d7"),
+    "zimage": ("Z-Image Turbo v2", "GGUF · Q8_0", "2e5b73", "f6c28b"),
     "dmd2": ("SDXL · DMD2", "Experimental", "6856a5", "f9be8e"),
 }
 

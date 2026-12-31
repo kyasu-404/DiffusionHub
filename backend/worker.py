@@ -70,7 +70,31 @@ class Worker:
                 log.exception("Queue unavailable, rechecking active job")
                 self.stop.wait(1)
 
+    def _engine_ready(self):
+        healthy = getattr(self.engine, "healthy", None)
+        return bool(healthy()) if callable(healthy) else True
+
     def step(self):
+        # Peek read-only before acquiring the GPU lease so an idle worker never contends with benchmarks.
+        with self.store.connect() as db:
+            has_work = (
+                db.execute(
+                    """SELECT 1 FROM jobs WHERE status IN ('running','cancelling')
+                    OR (status='queued' AND NOT (SELECT paused FROM queue)) LIMIT 1"""
+                ).fetchone()
+                is not None
+            )
+        if not has_work:
+            return False
+        if not self.store.lease.try_acquire("worker"):
+            return False
+        try:
+            return self._step_locked()
+        finally:
+            self.store.lease.release("worker")
+
+    def _step_locked(self):
+        is_http = self.engine.mode in ("external", "managed")
         with self.store.connect(write=True) as db:
             row = db.execute(
                 "SELECT * FROM jobs WHERE status IN ('running','cancelling')"
@@ -78,6 +102,9 @@ class Worker:
             recovering = row is not None
             if not recovering:
                 if db.execute("SELECT paused FROM queue").fetchone()[0]:
+                    return False
+                if not self._engine_ready():
+                    # Keep queued jobs waiting until managed sd-server is ready again.
                     return False
                 row = db.execute(
                     """UPDATE jobs SET status='running',engine_id=?
@@ -112,6 +139,13 @@ class Worker:
             if recovering and self.recover_file(path):
                 status = "done"
             else:
+                if (
+                    recovering
+                    and not self._engine_ready()
+                    and not getattr(self.engine, "failed_reason", None)
+                ):
+                    # Managed server is mid-restart; wait for readiness before resolving.
+                    return False
                 run = Execution(
                     request,
                     recovering,
@@ -140,7 +174,7 @@ class Worker:
             raise
         except Exception as exc:
             log.exception("Job %s failed", job)
-            if path.exists() or recovering or self.engine.mode == "external":
+            if path.exists() or recovering or is_http:
                 status = "review"
             else:
                 status = "failed"
@@ -163,11 +197,11 @@ class Worker:
         # This transaction may fail after rename. The next step checks disk first.
         self.store.clear_live(job)
         with self.store.connect(write=True) as db:
-            if status == "review" and self.engine.mode == "external":
+            if status == "review" and is_http:
                 db.execute("UPDATE queue SET paused=1")
             finish(db, job, status, error)
             if record:
-                history.index(db, record)
+                history.index(db, record, local_snap=request)
         return True
 
     def recover_file(self, path):

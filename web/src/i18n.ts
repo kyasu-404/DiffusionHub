@@ -54,6 +54,10 @@ const ru = {
   remap: "Выберите замену в форме генерации.",
   legacy:
     "В старой записи часть настроек отсутствует. Проверьте значения шаблона.",
+  importedRecord:
+    "Импортированная запись из sidecar-файла (без связи с локальным заданием).",
+  importedIncomplete:
+    "Импортированная запись: часть исходных параметров была скрыта при экспорте или отсутствует.",
   mapFiles: "Сопоставить файлы",
   restoreSettings: "Восстановить параметры",
   sameSeed: "Повторить с тем же seed",
@@ -113,9 +117,16 @@ const ru = {
   presetHint_quality_qwen: "Full VAE · 8 ш.",
   presetHint_balanced_qwen: "Full VAE · 4 ш.",
   presetHint_speed_qwen: "TAEQI2.1 · 4 ш.",
+  presetHint_quality_zimage: "1024×1024 · 8 ш.",
+  presetHint_balanced_zimage: "768×768 · 8 ш.",
+  presetHint_speed_zimage: "768×768 · 4 ш.",
+  presetNeedsQwen4: "Нет ускоряющей LoRA Qwen 4-step",
+  presetNeedsQwen8: "Нет ускоряющей LoRA Qwen 8-step",
+  presetNeedsSdxlAccel: "Нет ускоряющей LoRA SDXL (DMD2/Lightning)",
   modelDesc_wai: "SDXL · Аниме и иллюстрации",
   modelDesc_janku: "SDXL · Художественный стиль",
   modelDesc_qwen: "GGUF · Фотореализм и текст",
+  modelDesc_zimage: "GGUF Q8_0 · 8 шагов без LoRA",
   accelProfile: "Профиль ускорения",
   accel_none: "Стандарт (без LoRA)",
   accel_dmd2: "DMD2 · 4 шага",
@@ -129,6 +140,13 @@ const ru = {
   rangeLabel: "Диапазон",
   stdevLabel: "СКО (σ)",
   stageLoadText: "Загрузка и текст",
+  stageOther: "Прочее / не измерено",
+  chartIncompleteNote:
+    "Часть этапов не измерена; остаток до полного времени показан нейтрально.",
+  chartInconsistentNote:
+    "Сумма медиан этапов превышает медиану полного времени (независимые медианы / перекрытие).",
+  chartMediansNote:
+    "Этапы показаны как независимые медианы по повторам (их сумма может слегка отличаться от медианы общего времени).",
   warnDiffModels:
     "Сравниваются разные модели ({{a}} и {{b}}): метрики SSIM/PSNR для принципиально разных изображений неинформативны.",
   warnDiffImages:
@@ -202,6 +220,12 @@ const ru = {
   bench_aborted: "Прервано",
   bench_failed: "Ошибка",
   overheat: "Превышен порог температуры",
+  stopUnconfirmed:
+    "Остановка удалённой генерации не подтверждена; последующие запуски заблокированы до проверки.",
+  identicalVariants:
+    "Варианты сравнения совпали по эффективным параметрам; прогон остановлен.",
+  tilingLocked:
+    "VAE tiling закреплён сервером для защиты от ErrorDeviceLost.",
   benchmarkRunning: "Уже выполняется другой бенчмарк",
   queueBusy: "Дождитесь завершения активного задания в очереди",
   variant: "Вариант",
@@ -229,6 +253,8 @@ const ru = {
   weight: "Вес LoRA",
   advanced: "Дополнительно",
   tilingHelp: "Обработка по частям снижает расход памяти при декодировании.",
+  tilingLockedHelp:
+    "Закреплено сервером (DIFFUSIONHUB_VAE_TILING=1) для стабильной работы на iGPU и предотвращения ErrorDeviceLost при декодировании 1024×1024.",
   clip_skipHelp:
     "Пропуск последних слоёв CLIP. Оставьте Авто, если модель не требует иного.",
   flow_shiftHelp:
@@ -366,6 +392,10 @@ const en: Record<keyof typeof ru, string> = {
   remap: "Choose replacements in the generation form.",
   legacy:
     "Some settings are missing from this older record. Check template defaults.",
+  importedRecord:
+    "Imported record from a sidecar file (not linked to a local job snapshot).",
+  importedIncomplete:
+    "Imported record: some original parameters were redacted on export or are missing.",
   mapFiles: "Match files",
   restoreSettings: "Restore settings",
   sameSeed: "Repeat with same seed",
@@ -424,9 +454,16 @@ const en: Record<keyof typeof ru, string> = {
   presetHint_quality_qwen: "Full VAE · 8 steps",
   presetHint_balanced_qwen: "Full VAE · 4 steps",
   presetHint_speed_qwen: "TAEQI2.1 · 4 steps",
+  presetHint_quality_zimage: "1024×1024 · 8 steps",
+  presetHint_balanced_zimage: "768×768 · 8 steps",
+  presetHint_speed_zimage: "768×768 · 4 steps",
+  presetNeedsQwen4: "Requires Qwen 4-step acceleration LoRA",
+  presetNeedsQwen8: "Requires Qwen 8-step acceleration LoRA",
+  presetNeedsSdxlAccel: "Requires SDXL acceleration LoRA (DMD2/Lightning)",
   modelDesc_wai: "SDXL · Anime & illustration",
   modelDesc_janku: "SDXL · Artistic style",
   modelDesc_qwen: "GGUF · Photorealism & text",
+  modelDesc_zimage: "GGUF Q8_0 · 8 steps, no LoRA",
   accelProfile: "Acceleration profile",
   accel_none: "Standard (no LoRA)",
   accel_dmd2: "DMD2 · 4-step",
@@ -440,6 +477,13 @@ const en: Record<keyof typeof ru, string> = {
   rangeLabel: "Range",
   stdevLabel: "Std dev (σ)",
   stageLoadText: "Load & text",
+  stageOther: "Other / unmeasured",
+  chartIncompleteNote:
+    "Stage breakdown is partial; unmeasured remainder is shown neutrally against total time.",
+  chartInconsistentNote:
+    "Sum of stage medians exceeds total median (independent medians or overlapping clocks).",
+  chartMediansNote:
+    "Stages reflect independent medians across iterations and may not sum exactly to total median.",
   warnDiffModels:
     "Comparing different models ({{a}} vs {{b}}): SSIM/PSNR metrics are not meaningful for fundamentally different images.",
   warnDiffImages:
@@ -511,6 +555,12 @@ const en: Record<keyof typeof ru, string> = {
   bench_aborted: "Aborted",
   bench_failed: "Failed",
   overheat: "Temperature threshold exceeded",
+  stopUnconfirmed:
+    "Remote generation stop could not be confirmed; further execution is blocked until verified.",
+  identicalVariants:
+    "Sweep variants resolved to identical effective parameters; run aborted.",
+  tilingLocked:
+    "VAE tiling is locked by server configuration to prevent ErrorDeviceLost.",
   benchmarkRunning: "Another benchmark is already running",
   queueBusy: "Wait for the active queue job to finish",
   variant: "Variant",
@@ -538,6 +588,8 @@ const en: Record<keyof typeof ru, string> = {
   weight: "LoRA weight",
   advanced: "Advanced",
   tilingHelp: "Process tiles to reduce decoding memory.",
+  tilingLockedHelp:
+    "Locked by the server (DIFFUSIONHUB_VAE_TILING=1) to keep Vega iGPU stable and prevent ErrorDeviceLost at 1024×1024.",
   clip_skipHelp:
     "Skip final CLIP layers. Use Auto unless the model specifies otherwise.",
   flow_shiftHelp: "Shift the noise schedule. Requires a compatible scheduler.",
