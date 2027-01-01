@@ -86,6 +86,13 @@ def test_ux_tabs_monitor_server_aspect_duration_sse_gallery_and_history(tmp_path
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=_chrome_path())
             page = browser.new_page(viewport={"width": 1366, "height": 900})
+            page.add_init_script("""window.completions = 0;
+              addEventListener("dh-toast", e => {
+                if(e.detail.message.startsWith("Генерация завершена")) window.completions++;
+              });
+              if(!location.hash) window.EventSource = class extends EventSource {
+                constructor(url){ super(url); window.stream = this; }
+              };""")
             page.goto(base)
             expect(page.locator("#prompt")).to_be_visible(timeout=10000)
 
@@ -121,9 +128,16 @@ def test_ux_tabs_monitor_server_aspect_duration_sse_gallery_and_history(tmp_path
             assert page.evaluate("document.body.scrollWidth") <= 390
             page.set_viewport_size({"width": 1366, "height": 900})
 
-            # 4. Aspect ratio quick buttons (1:1, 2:3, 3:2, 16:9) on Generation page
+            # 4. Aspect ratios and size independent of quality on Generation page
             page.locator('header nav.primaryNav a[href="#generate"]').click()
-            expect(page.locator(".aspectBtn")).to_have_count(4)
+            expect(page.locator(".aspectBtn")).to_have_count(7)
+            page.locator(".aspectBtn", has_text="9:16").click()
+            expect(page.locator("#height")).to_have_value("1344")
+            page.locator(".baseChoice select").select_option("768")
+            page.locator(".presetBtn:enabled").first.click()
+            expect(page.locator("#width")).to_have_value("576")
+            expect(page.locator("#height")).to_have_value("1024")
+            page.locator(".baseChoice select").select_option("1024")
             page.locator(".aspectBtn", has_text="16:9").click()
             expect(page.locator("#width")).to_have_value("1344")
             expect(page.locator("#height")).to_have_value("768")
@@ -139,6 +153,13 @@ def test_ux_tabs_monitor_server_aspect_duration_sse_gallery_and_history(tmp_path
             expect(page.locator(".queue li[data-status='done']")).to_have_count(
                 1, timeout=15000
             )
+            expect(page.locator(".notices")).to_contain_text("Генерация завершена")
+            page.evaluate("window.stream.dispatchEvent(new Event('error'))")
+            page.wait_for_function("window.stream.readyState === EventSource.OPEN")
+            expect(page.locator(".notices")).not_to_contain_text(
+                "Генерация завершена", timeout=6500
+            )
+            assert page.evaluate("window.completions") == 1
             expect(page.locator(".resultMetaLine")).to_contain_text("832×")
             expect(page.locator(".resultMetaLine")).to_contain_text("с")
             expect(

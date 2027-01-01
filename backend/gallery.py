@@ -3,16 +3,21 @@
 import hashlib
 import json
 import logging
+import time
 from io import BytesIO
+from tempfile import TemporaryFile
 from threading import BoundedSemaphore
 from typing import Literal
+from zipfile import ZipFile
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import latents
 from .history import ID, PNG_LIMIT, atomic, clean_png, read
+from .sdcpp import EngineError
 
 log = logging.getLogger(__name__)
 thumbnail_slots = BoundedSemaphore(2)
@@ -79,10 +84,35 @@ def _hydrate_local(meta: dict, raw_snapshot: str | None) -> dict:
     return hydrated
 
 
+def latent_expiry(data, key):
+    try:
+        tensor, meta, _ = latents.paths_for(data, key)
+        if (
+            tensor.is_symlink()
+            or meta.is_symlink()
+            or not tensor.is_file()
+            or not meta.is_file()
+            or meta.stat().st_size > 8192
+        ):
+            return None
+        info = json.loads(meta.read_bytes())
+        expires = min(float(info["expires"]), tensor.stat().st_mtime + latents.TTL)
+        if info["job"] == key and expires > time.time():
+            return expires
+    except (EngineError, OSError, ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return None
+
+
 @router.get("")
 def page(
     request: Request,
     mode: Literal["external", "managed", "mock"] = "external",
+    sort: Literal["date", "bytes", "duration"] = "date",
+    ascending: bool = False,
+    series: bool = False,
+    slides: bool = False,
+    image: str | None = None,
     q: str = Query("", max_length=200),
     profile: str = "",
     favorite: bool = False,
@@ -93,6 +123,9 @@ def page(
 ):
     where = "g.mode=? AND g.trash=?"
     args = [mode, trash]
+    if image:
+        where += " AND g.id=?"
+        args.append(image)
     if q.strip():
         where += " AND instr(g.search,?)>0"
         args.append(q.strip().casefold())
@@ -108,11 +141,38 @@ def page(
         total = db.execute(
             "SELECT count(*) FROM gallery g WHERE " + where, args
         ).fetchone()[0]
+        metric = {
+            "date": "g.created",
+            "bytes": "json_extract(g.metadata,'$.bytes')",
+            "duration": "json_extract(g.metadata,'$.duration_ms')",
+        }[sort]
+        direction = " ASC" if ascending else " DESC"
+        batch = "coalesce(j.enqueued_at,g.id)"
+        order = metric + direction + " NULLS LAST,g.id DESC"
+        if series:
+            aggregate = "min" if ascending else "max"
+            order = (
+                f"{aggregate}({metric}) OVER (PARTITION BY {batch}){direction} NULLS LAST,{batch} DESC,"
+                + order
+            )
+        if slides:
+            rows = db.execute(
+                """SELECT g.id,json_extract(g.metadata,'$.confirmed.width') AS width,
+                json_extract(g.metadata,'$.confirmed.height') AS height
+                FROM gallery g LEFT JOIN jobs j ON j.id=g.job_id WHERE """
+                + where
+                + " ORDER BY "
+                + order,
+                args,
+            )
+            return [dict(row) for row in rows]
         rows = db.execute(
-            """SELECT g.id,g.job_id,g.favorite,g.metadata,j.snapshot
+            """SELECT g.id,g.job_id,g.favorite,g.metadata,j.snapshot,j.enqueued_at
             FROM gallery g LEFT JOIN jobs j ON j.id=g.job_id WHERE """
             + where
-            + " ORDER BY g.created DESC,g.id DESC LIMIT ? OFFSET ?",
+            + " ORDER BY "
+            + order
+            + " LIMIT ? OFFSET ?",
             [*args, limit, (page - 1) * limit],
         )
         items = []
@@ -121,6 +181,19 @@ def page(
                 json.loads(row["metadata"]),
                 row["snapshot"] if row["job_id"] else None,
             )
+            if series:
+                meta["series"] = str(row["enqueued_at"] or row["id"])
+            source = meta.get("decode_from") or row["id"]
+            if meta.get("decode_from"):
+                meta["source_available"] = bool(
+                    db.execute(
+                        "SELECT 1 FROM gallery WHERE id=? AND trash=0", (source,)
+                    ).fetchone()
+                )
+            if source and (meta.get("keep_latent") or meta.get("source_available")):
+                meta["expires"] = latent_expiry(
+                    request.app.state.store.path.parent, source
+                )
             ids = [
                 v[0]
                 for v in db.execute(
@@ -132,7 +205,12 @@ def page(
         groups = [
             dict(r) for r in db.execute("SELECT * FROM collections ORDER BY name")
         ]
-    return {"items": items, "total": total, "collections": groups}
+    return {
+        "server_time": time.time(),
+        "items": items,
+        "total": total,
+        "collections": groups,
+    }
 
 
 class Edit(BaseModel):
@@ -355,6 +433,45 @@ def original(store, key, *, allow_unindexed=False):
         return data
     except (ValueError, OSError) as exc:
         raise HTTPException(404) from exc
+
+
+class Selection(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=100)
+
+
+@router.post("/move")
+def move(request: Request, selection: Selection, trash: bool):
+    with request.app.state.store.connect(write=True) as db:
+        for key in selection.ids:
+            if bool(lookup(db, key)["trash"]) == trash:
+                raise HTTPException(409)
+            db.execute("UPDATE gallery SET trash=? WHERE id=?", (trash, key))
+        db.execute(
+            "UPDATE queue SET revision=revision+1, gallery_revision=gallery_revision+1"
+        )
+    return Response(status_code=204)
+
+
+@router.post("/archive")
+def archive(request: Request, selection: Selection):
+    stream = TemporaryFile()  # noqa: SIM115 - closed by the streaming iterator
+    try:
+        with ZipFile(stream, "w") as archive:
+            for key in dict.fromkeys(selection.ids):
+                archive.writestr(key + ".png", original(request.app.state.store, key))
+                if stream.tell() > 512 * 1024 * 1024:
+                    raise HTTPException(413)
+        stream.seek(0)
+    except BaseException:
+        stream.close()
+        raise
+
+    def chunks():
+        with stream:
+            while chunk := stream.read(1024 * 1024):
+                yield chunk
+
+    return StreamingResponse(chunks(), media_type="application/zip")
 
 
 @router.get("/{key}/{kind}")

@@ -1,3 +1,4 @@
+import { notify } from "./Toast";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -87,6 +88,9 @@ export function ServerStatus() {
   const [info, setInfo] = useState<ServerInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (error) notify(i18n.t(error), true);
+  }, [error, i18n]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -111,7 +115,10 @@ export function ServerStatus() {
   const dataDisk = info?.storage.data;
   const usedPct =
     dataDisk && dataDisk.totalBytes > 0
-      ? Math.min(100, Math.round((dataDisk.usedBytes / dataDisk.totalBytes) * 100))
+      ? Math.min(
+          100,
+          Math.round((dataDisk.usedBytes / dataDisk.totalBytes) * 100),
+        )
       : 0;
   const modelsDisk =
     info?.storage.models && !info.storage.models.sameFilesystem
@@ -193,7 +200,10 @@ export function ServerStatus() {
             )}
             {info.gpuBlock && (
               <p className="warning" role="alert">
-                {t("gpuBlockedBanner")}: {t(info.gpuBlock.reason, { defaultValue: info.gpuBlock.reason })}
+                {t("gpuBlockedBanner")}:{" "}
+                {t(info.gpuBlock.reason, {
+                  defaultValue: info.gpuBlock.reason,
+                })}
                 {info.gpuBlock.engineId ? ` (#${info.gpuBlock.engineId})` : ""}
               </p>
             )}
@@ -335,7 +345,9 @@ export function ServerStatus() {
                   </div>
                   <div className="modelAvailMeta">
                     {m.architecture !== "unknown" && (
-                      <span className="metaChip">{archLabel(m.architecture)}</span>
+                      <span className="metaChip">
+                        {archLabel(m.architecture)}
+                      </span>
                     )}
                     {m.sizeBytes != null && (
                       <span className="metaChip">

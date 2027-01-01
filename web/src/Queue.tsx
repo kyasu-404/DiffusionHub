@@ -1,3 +1,5 @@
+import { notify } from "./Toast";
+import i18n from "i18next";
 import { api, lock } from "./api";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -112,6 +114,8 @@ export function useQueue() {
   const [error, setError] = useState("");
   const [galleryTick, setGalleryTick] = useState(0);
   const pending = useRef(false);
+  const tracked = useRef(new Map<string, string>());
+  const initialized = useRef(false);
   const seenGalleryRevRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -144,6 +148,45 @@ export function useQueue() {
           }
           seenGalleryRevRef.current = next.galleryRevision;
         }
+        for (const j of next.jobs) {
+          const previous = tracked.current.get(j.id);
+          const terminal = j.status === "done" || j.status === "failed";
+          if (
+            terminal &&
+            initialized.current &&
+            previous !== j.status &&
+            (previous || !j.trashed)
+          ) {
+            if (j.status === "failed")
+              notify(
+                i18n.t("state_failed") +
+                  " · " +
+                  j.model +
+                  " · " +
+                  i18n.t(j.error || "error"),
+                true,
+              );
+            else if (isJobViewable(j)) {
+              const time = formatCompactDurationMs(j.durationMs, i18n.language);
+              notify(
+                i18n.t("finishedToast", {
+                  time: time ? i18n.t("inTime", { time }) : "",
+                }),
+                false,
+                i18n.t("openResult"),
+                () => {
+                  select(j.id);
+                  location.hash = "#generate";
+                  requestAnimationFrame(() =>
+                    document.querySelector(".display")?.scrollIntoView(),
+                  );
+                },
+              );
+            }
+          }
+          tracked.current.set(j.id, j.status);
+        }
+        initialized.current = true;
         setState(next);
         setDisconnected(false);
       };
@@ -190,11 +233,13 @@ export function useQueue() {
           return false;
         }
         setError(
-          response.status === 507
-            ? "space"
-            : response.status === 409
-              ? "conflict"
-              : "commandError",
+          response.status === 503
+            ? "serviceUnavailable"
+            : response.status === 507
+              ? "space"
+              : response.status === 409
+                ? "conflict"
+                : "commandError",
         );
         return;
       }
@@ -207,6 +252,15 @@ export function useQueue() {
       ) {
         select("");
       }
+      if (
+        !("action" in command) ||
+        ["decode", "retry"].includes(command.action)
+      )
+        notify(
+          i18n.t("queuedToast", {
+            count: "count" in command ? command.count : 1,
+          }),
+        );
       return true;
     } catch {
       setError("commandError");
@@ -219,6 +273,9 @@ export function useQueue() {
     }
   }
 
+  useEffect(() => {
+    if (error) notify(i18n.t(error, { n: "—", max: "—" }), true);
+  }, [error]);
   const jobs = state?.jobs ?? [];
   const active = jobs.find(
     (j) => j.status === "running" || j.status === "cancelling",
@@ -304,9 +361,7 @@ export function Queue({
   const waiting = state.jobs.filter((j) => j.status === "queued");
   const clearable = state.jobs.filter(
     (j) =>
-      j.status === "done" ||
-      j.status === "failed" ||
-      j.status === "cancelled",
+      j.status === "done" || j.status === "failed" || j.status === "cancelled",
   );
   const paused = state.paused;
   const toggle = paused ? "resume" : "pause";

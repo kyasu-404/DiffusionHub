@@ -192,3 +192,53 @@ def test_backfill_existing_jobs(store):
         assert c.get("/api/gallery?mode=mock").json()["items"][0]["seed"] == 42
         assert c.get("/api/gallery").json()["total"] == 0
         assert store.image(job).with_suffix(".json").is_file()
+
+
+def test_gallery_series_sort_slides_and_atomic_move(store):
+    records = [
+        pair(store, seed=i).model_copy(update={"duration_ms": duration})
+        for i, duration in enumerate([20, 60, 40])
+    ]
+    with local_client(main.app) as c:
+        with store.connect(write=True) as db:
+            for i, record in enumerate(records):
+                db.execute(
+                    "INSERT INTO jobs(id,snapshot,status,position,enqueued_at) VALUES(?,?,'done',?,?)",
+                    (record.id, main.snapshot("batch", "wai", i), i, 100 + i // 2),
+                )
+                history.index(db, record)
+        path = "/api/gallery?sort=duration"
+        assert [r["duration_ms"] for r in c.get(path).json()["items"]] == [60, 40, 20]
+        items = c.get(path + "&series=true").json()["items"]
+        assert [r["duration_ms"] for r in items] == [60, 20, 40]
+        assert items[0]["series"] == items[1]["series"] != items[2]["series"]
+        slides = c.get(path + "&series=true&slides=true&limit=1").json()
+        assert [r["id"] for r in slides] == [r["id"] for r in items]
+        assert slides[0]["width"] == items[0]["confirmed"]["width"]
+        ids = [r.id for r in records]
+        move = "/api/gallery/move?trash=true"
+        assert c.post(move, json={"ids": [*ids, uuid4().hex]}).status_code == 404
+        assert c.get(path).json()["total"] == 3
+        assert c.post(move, json={"ids": ids}).status_code == 204
+        assert c.get(path).json()["total"] == 0
+
+
+def test_gallery_latent_deadline(store):
+    import time
+
+    from . import latents
+    from .gallery import latent_expiry
+
+    key = uuid4().hex
+    root = store.path.parent
+    tensor, meta, _ = latents.paths_for(root, key)
+    tensor.parent.mkdir(parents=True, exist_ok=True)
+    tensor.write_bytes(b"fixture")
+    expiry = time.time() + 300
+    meta.write_text(json.dumps({"job": key, "expires": expiry}))
+    assert latent_expiry(root, key) == expiry
+    meta.write_text(json.dumps({"job": key, "expires": time.time() - 1}))
+    assert latent_expiry(root, key) is None
+    meta.write_text(json.dumps({"job": key, "expires": expiry}))
+    tensor.unlink()
+    assert latent_expiry(root, key) is None

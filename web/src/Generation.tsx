@@ -145,7 +145,7 @@ export type Template = {
 };
 
 type AspectPreset = {
-  id: "1:1" | "2:3" | "3:2" | "16:9";
+  id: "1:1" | "2:3" | "3:2" | "16:9" | "9:16" | "3:4" | "4:3";
   width: number;
   height: number;
 };
@@ -165,7 +165,10 @@ function clampAspect(
 ): { width: number; height: number } {
   const step = Math.max(1, p.multiple || 8);
   let w = Math.min(p.maxWidth, Math.max(p.minWidth, alignNearest(wRaw, step)));
-  let h = Math.min(p.maxHeight, Math.max(p.minHeight, alignNearest(hRaw, step)));
+  let h = Math.min(
+    p.maxHeight,
+    Math.max(p.minHeight, alignNearest(hRaw, step)),
+  );
   while (w * h > p.pixels && (w > p.minWidth || h > p.minHeight)) {
     const scale = Math.sqrt(p.pixels / (w * h));
     w = Math.max(p.minWidth, alignDown(w * scale, step));
@@ -179,28 +182,34 @@ function clampAspect(
   return { width: w, height: h };
 }
 
-export function aspectPresetsForTemplate(p: Template): AspectPreset[] {
-  const step = Math.max(1, p.multiple || 8);
-  const compactBase =
-    p.id === "zimage" ||
-    p.architecture === "z_image" ||
-    p.pixels < 1024 * 1024 ||
-    p.maxWidth < 1024 ||
-    p.maxHeight < 1024;
-  if (compactBase) {
-    return [
-      { id: "1:1", ...clampAspect(768, 768, p) },
-      { id: "2:3", ...clampAspect(640, 960, p) },
-      { id: "3:2", ...clampAspect(960, 640, p) },
-      { id: "16:9", ...clampAspect(1024, 576, p) },
-    ];
-  }
-  const portraitH = step >= 64 ? 1216 : 1248;
+export function aspectPresetsForTemplate(
+  p: Template,
+  base = 1024,
+): AspectPreset[] {
+  const shape = (
+    id: AspectPreset["id"],
+    w: number,
+    h: number,
+  ): AspectPreset => {
+    const scale = Math.min(1, p.maxWidth / w, p.maxHeight / h);
+    return { id, ...clampAspect(w * scale, h * scale, p) };
+  };
+  const short = base === 1024 ? 832 : Math.round(base * Math.sqrt(2 / 3));
+  const long =
+    base === 1024
+      ? p.multiple >= 64
+        ? 1216
+        : 1248
+      : Math.round(base * Math.sqrt(3 / 2));
+  const wide = base === 1024 ? 1344 : (base * 4) / 3;
   return [
-    { id: "1:1", ...clampAspect(1024, 1024, p) },
-    { id: "2:3", ...clampAspect(832, portraitH, p) },
-    { id: "3:2", ...clampAspect(portraitH, 832, p) },
-    { id: "16:9", ...clampAspect(1344, 768, p) },
+    shape("1:1", base, base),
+    shape("2:3", short, long),
+    shape("3:2", long, short),
+    shape("3:4", base * Math.sqrt(0.75), base / Math.sqrt(0.75)),
+    shape("4:3", base / Math.sqrt(0.75), base * Math.sqrt(0.75)),
+    shape("9:16", base * 0.75, wide),
+    shape("16:9", wide, base * 0.75),
   ];
 }
 
@@ -256,7 +265,9 @@ function buildFallbackSlotOptions(
     compatible: compatSet.has(id),
     compatibilityStatus: compatSet.has(id) ? "unknown" : "incompatible",
     recommended:
-      slot.recommended != null ? id === slot.recommended : idx === 0 && compatSet.has(id),
+      slot.recommended != null
+        ? id === slot.recommended
+        : idx === 0 && compatSet.has(id),
     reason: compatSet.has(id) ? null : "wrongArchitecture",
   }));
 }
@@ -351,7 +362,9 @@ function pickBestVisionForLlm(
     );
     if (dimExact) return dimExact;
   }
-  return compat.find((o) => o.compatibilityStatus === "compatible") ?? compat[0];
+  return (
+    compat.find((o) => o.compatibilityStatus === "compatible") ?? compat[0]
+  );
 }
 
 function shortTaeLabel(id: string | null): string {
@@ -363,7 +376,11 @@ function shortTaeLabel(id: string | null): string {
   return formatComponentName(id);
 }
 
-function reconcileDraft(saved: Draft | null, p: Template, initial: Draft): Draft {
+function reconcileDraft(
+  saved: Draft | null,
+  p: Template,
+  initial: Draft,
+): Draft {
   if (!saved?.settings || !saved.components || !Array.isArray(saved.loras)) {
     return initial;
   }
@@ -411,7 +428,9 @@ function reconcileDraft(saved: Draft | null, p: Template, initial: Draft): Draft
 
 function readDraft(key: string, p: Template, initial: Draft): Draft {
   try {
-    const saved = JSON.parse(localStorage.getItem(key) ?? "null") as Draft | null;
+    const saved = JSON.parse(
+      localStorage.getItem(key) ?? "null",
+    ) as Draft | null;
     return reconcileDraft(saved, p, initial);
   } catch {
     /* Storage can be disabled. */
@@ -561,16 +580,10 @@ export function Generation({
   const fallbackAccel = (
     kind: "dmd2" | "lightning" | "qwen_4step" | "qwen_8step",
   ) => {
-    if (
-      (kind === "dmd2" || kind === "lightning") &&
-      !isSdxl
-    ) {
+    if ((kind === "dmd2" || kind === "lightning") && !isSdxl) {
       return null;
     }
-    if (
-      (kind === "qwen_4step" || kind === "qwen_8step") &&
-      !isQwen
-    ) {
+    if ((kind === "qwen_4step" || kind === "qwen_8step") && !isQwen) {
       return null;
     }
     for (const item of p.loras) {
@@ -652,7 +665,23 @@ export function Generation({
     ) &&
     Object.entries(components).every(([k, v]) => !v || !!latent.models[k]);
 
-  const aspectPresets = useMemo(() => aspectPresetsForTemplate(p), [p]);
+  const bases = [512, 640, 768, 896, 1024, 1152, 1280, 1536].filter(
+    (n) =>
+      n >= Math.max(p.minWidth, p.minHeight) &&
+      n <= Math.min(p.maxWidth, p.maxHeight) &&
+      n * n <= p.pixels &&
+      n % p.multiple === 0,
+  );
+  if (!bases.length) bases.push(p.initial.settings.width);
+  const [base, setBase] = useState(
+    () =>
+      bases.find((n) =>
+        aspectPresetsForTemplate(p, n).some(
+          (a) => a.width === s.width && a.height === s.height,
+        ),
+      ) ?? bases.at(-1)!,
+  );
+  const aspectPresets = aspectPresetsForTemplate(p, base);
 
   type ResolvedPreset = {
     available: boolean;
@@ -661,8 +690,6 @@ export function Generation({
     decoderMode: "vae" | "tae";
     decoderSlot: "builtin" | "vae" | "tae" | null;
     decoderFile: string | null;
-    width: number;
-    height: number;
     steps: number;
     cfg: number;
     sampler: string;
@@ -688,19 +715,15 @@ export function Generation({
       const decoderSlot = flux ? "vae" : hasBuiltinVae ? "builtin" : null;
       const unavailableReason =
         showDecoder && !decoderSlot ? t("presetNeedsFullVae") : null;
-      const width = kind === "quality" ? 1024 : 768;
-      const height = width;
       const steps = kind === "speed" ? 4 : kind === "six" ? 6 : 8;
       const decoderPrefix = showDecoder ? "Full VAE · " : "";
       return {
         available: unavailableReason === null,
         unavailableReason,
-        hint: `${decoderPrefix}${width}×${height} · ${t("presetSteps", { n: steps })}`,
+        hint: `${decoderPrefix}${t("presetSteps", { n: steps })}`,
         decoderMode: "vae",
         decoderSlot,
         decoderFile: flux,
-        width,
-        height,
         steps,
         cfg: 1,
         sampler: pickSampler(["euler"]),
@@ -711,7 +734,6 @@ export function Generation({
 
     if (isQwen) {
       if (kind === "speed" || kind === "draft") {
-        const size = kind === "draft" ? 768 : 1024;
         const tae =
           taeSlot?.choices.find((file) => /taeqi2[._-]?1/i.test(file)) ??
           (kind === "draft" ? null : defaultTae);
@@ -723,12 +745,10 @@ export function Generation({
         return {
           available: unavailableReason === null,
           unavailableReason,
-          hint: `${size}² · ${shortTaeLabel(tae)} · ${t("presetSteps", { n: 4 })}`,
+          hint: `${shortTaeLabel(tae)} · ${t("presetSteps", { n: 4 })}`,
           decoderMode: "tae",
           decoderSlot: "tae",
           decoderFile: tae,
-          width: size,
-          height: size,
           steps: 4,
           cfg: 1,
           sampler: pickSampler(["euler"]),
@@ -747,12 +767,10 @@ export function Generation({
       return {
         available: unavailableReason === null,
         unavailableReason,
-        hint: `1024² · ${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: steps })}`,
+        hint: `${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: steps })}`,
         decoderMode: "vae",
         decoderSlot: hasBuiltinVae ? "builtin" : defaultVae ? "vae" : null,
         decoderFile: hasBuiltinVae ? null : defaultVae,
-        width: 1024,
-        height: 1024,
         steps,
         cfg: 1,
         sampler: pickSampler(["euler"]),
@@ -769,8 +787,6 @@ export function Generation({
         decoderMode: "vae",
         decoderSlot: null,
         decoderFile: null,
-        width: s.width,
-        height: s.height,
         steps: s.steps,
         cfg: s.cfg,
         sampler: s.sampler,
@@ -798,8 +814,6 @@ export function Generation({
         decoderMode: "vae",
         decoderSlot: fullDecoderSlot,
         decoderFile: fullDecoderFile,
-        width: 1024,
-        height: 1024,
         steps: 20,
         cfg: 5,
         sampler: pickSampler(["euler_a", "euler"]),
@@ -833,8 +847,6 @@ export function Generation({
         decoderMode: "vae",
         decoderSlot: fullDecoderSlot,
         decoderFile: fullDecoderFile,
-        width: 1024,
-        height: 1024,
         steps: accelSteps,
         cfg: 1,
         sampler,
@@ -855,8 +867,6 @@ export function Generation({
       decoderMode: "tae",
       decoderSlot: "tae",
       decoderFile: defaultTae,
-      width: 1024,
-      height: 1024,
       steps: accelSteps,
       cfg: 1,
       sampler,
@@ -873,9 +883,10 @@ export function Generation({
     six: resolvePreset("six"),
   };
 
+  const [pickedPreset, pickPreset] = useState<Preset>();
   const activePreset: Preset | null = (() => {
     if (!supportsPresets) return null;
-    for (const kind of kinds) {
+    for (const kind of pickedPreset ? [pickedPreset, ...kinds] : kinds) {
       const rp = resolvedPresets[kind];
       if (!rp.available) continue;
       const decoderOk =
@@ -904,8 +915,6 @@ export function Generation({
       if (isZImage || isQwen) {
         if (
           s.steps === rp.steps &&
-          s.width === rp.width &&
-          s.height === rp.height &&
           s.cfg === rp.cfg &&
           s.sampler === rp.sampler &&
           s.scheduler === rp.scheduler
@@ -990,7 +999,8 @@ export function Generation({
         delete next.vae;
       } else if (defaultVae) {
         next.vae =
-          components.vae && (vaeSlot?.choices.includes(components.vae) || showAll)
+          components.vae &&
+          (vaeSlot?.choices.includes(components.vae) || showAll)
             ? components.vae
             : defaultVae;
       }
@@ -1010,10 +1020,15 @@ export function Generation({
         delete next.tae;
       }
     }
-    update({ components: next, settings: nextSettings, decoderMode: modeChoice });
+    update({
+      components: next,
+      settings: nextSettings,
+      decoderMode: modeChoice,
+    });
   }
 
   function applyPreset(kind: Preset) {
+    pickPreset(kind);
     const rp = resolvedPresets[kind];
     if (!rp.available) return;
     const nextComp = { ...components };
@@ -1029,15 +1044,15 @@ export function Generation({
     }
     const nextSettings: Settings = {
       ...s,
-      width: rp.width,
-      height: rp.height,
       steps: rp.steps,
       cfg: rp.cfg,
       sampler: rp.sampler,
       scheduler: rp.scheduler,
     };
     if (p.tiling) {
-      nextSettings.vae_tiling = p.tilingLocked ? true : rp.decoderSlot !== "tae";
+      nextSettings.vae_tiling = p.tilingLocked
+        ? true
+        : rp.decoderSlot !== "tae";
     }
     update({
       components: nextComp,
@@ -1117,7 +1132,9 @@ export function Generation({
 
   const formatOptLabel = (opt: ComponentOption | LoraOption) => {
     const sizeText = formatBytes(opt.sizeBytes, i18n.language);
-    const meta = [opt.name, opt.quantization, sizeText].filter(Boolean).join(" · ");
+    const meta = [opt.name, opt.quantization, sizeText]
+      .filter(Boolean)
+      .join(" · ");
     if (!opt.compatible) {
       const reasonText = opt.reason
         ? t("compatReason_" + opt.reason, { defaultValue: opt.reason })
@@ -1284,7 +1301,13 @@ export function Generation({
         <button
           className="link"
           type="button"
-          onClick={() =>
+          onClick={() => {
+            setBase(
+              bases.includes(initial.settings.width)
+                ? initial.settings.width
+                : bases.at(-1)!,
+            );
+            pickPreset(undefined);
             update({
               ...initial,
               prompt: draft.prompt,
@@ -1292,8 +1315,8 @@ export function Generation({
                 ...initial.settings,
                 negative_prompt: p.negative ? s.negative_prompt : "",
               },
-            })
-          }
+            });
+          }}
           title={t("resetHelp")}
         >
           <RotateCcw />
@@ -1506,6 +1529,35 @@ export function Generation({
             onChange={(e) => settings({ negative_prompt: e.target.value })}
           />
         </div>
+      )}
+      <label className="baseChoice">
+        {t("baseSize")}
+        <select
+          value={base}
+          onChange={(e) => {
+            const n = Number(e.target.value);
+            setBase(n);
+            const closest = aspectPresets.reduce((a, b) =>
+              Math.abs(a.width / a.height - s.width / s.height) <
+              Math.abs(b.width / b.height - s.width / s.height)
+                ? a
+                : b,
+            );
+            const { width, height } = aspectPresetsForTemplate(p, n).find(
+              (a) => a.id === closest.id,
+            )!;
+            settings({ width, height });
+          }}
+        >
+          {bases.map((n) => (
+            <option key={n} value={n}>
+              {n} px
+            </option>
+          ))}
+        </select>
+      </label>
+      {s.width * s.height >= Math.min(1024 ** 2, p.pixels * 0.95) && (
+        <small className="warning">{t("highLoad")}</small>
       )}
       <div className="aspectRow" role="group" aria-label={t("aspectRatios")}>
         <small>{t("aspectRatios")}</small>

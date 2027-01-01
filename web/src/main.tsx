@@ -1,3 +1,4 @@
+import { notify, Toasts } from "./Toast";
 import { api } from "./api";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -10,7 +11,6 @@ import {
   Moon,
   Image as ImageIcon,
   Download,
-  Maximize2,
   X,
   Sparkles,
   LoaderCircle,
@@ -22,7 +22,7 @@ import {
   Clock,
   ChevronDown,
 } from "lucide-react";
-import { Gallery } from "./Gallery";
+import { Gallery, ResultActions } from "./Gallery";
 import { Performance } from "./Performance";
 import { ServerStatus } from "./ServerStatus";
 import { Generation, type Template } from "./Generation";
@@ -143,6 +143,36 @@ function App({ configured }: { configured: boolean }) {
     localStorage.setItem("theme", dark ? "dark" : "light");
   }, [dark]);
 
+  async function apply(data: import("./Generation").Submission, run: boolean) {
+    if (run) {
+      if (!(await queue.send(data))) {
+        void connect();
+        return;
+      }
+    } else {
+      queue.clearError();
+      notify(t("settingsToast"));
+      const { profile: rawProfile, ...draft } = data;
+      const targetProfile = normalizeProfileId(rawProfile, visibleIds);
+      const decoderMode = draft.components.tae
+        ? "tae"
+        : draft.components.vae
+          ? "vae"
+          : "auto";
+      localStorage.setItem(
+        "dh.draft.1." + mode + "." + targetProfile,
+        JSON.stringify({ ...draft, decoderMode }),
+      );
+      localStorage.setItem("model." + mode, targetProfile);
+      select(targetProfile);
+      setDraftRevision((v) => v + 1);
+      void connect();
+    }
+    location.hash = "#generate";
+  }
+  const previous = queue.state?.jobs.find(
+    (j) => j.status === "done" && j.hasImage !== false && !j.trashed,
+  );
   function show() {
     if (window.matchMedia("(max-width: 850px)").matches) {
       result.current?.focus({ preventScroll: true });
@@ -171,8 +201,7 @@ function App({ configured }: { configured: boolean }) {
   }, [active, job?.id]);
 
   const buildLabel = formatBuildLabel(config?.engineBuild);
-  const engineOnline =
-    !offline && !!config?.available && !queue.disconnected;
+  const engineOnline = !offline && !!config?.available && !queue.disconnected;
   const showBanner =
     mode === "mock" ||
     offline ||
@@ -185,7 +214,6 @@ function App({ configured }: { configured: boolean }) {
       ? Math.max(0, Math.floor(tick / 1000 - job.startedAt))
       : null;
 
-
   const timingRows = (timings: JobTimings | null | undefined) => {
     if (!timings) return [];
     const lang = i18n.language;
@@ -193,7 +221,12 @@ function App({ configured }: { configured: boolean }) {
       typeof val === "number" && Number.isFinite(val)
         ? formatDurationMs(val, lang)
         : t("timingNotMeasured");
-    const rows: { key: string; label: string; value: string; muted?: boolean }[] = [];
+    const rows: {
+      key: string;
+      label: string;
+      value: string;
+      muted?: boolean;
+    }[] = [];
     if (timings.queue_wait_ms != null) {
       rows.push({
         key: "queue_wait",
@@ -228,7 +261,10 @@ function App({ configured }: { configured: boolean }) {
         });
       }
     }
-    if (typeof timings.unmeasured_ms === "number" && timings.unmeasured_ms > 50) {
+    if (
+      typeof timings.unmeasured_ms === "number" &&
+      timings.unmeasured_ms > 50
+    ) {
       rows.push({
         key: "unmeasured",
         label: t("timingUnmeasured"),
@@ -268,7 +304,12 @@ function App({ configured }: { configured: boolean }) {
     return parts.join(" · ");
   })();
 
-  const navItems: { id: PageId; href: string; label: string; icon: React.ReactNode }[] = [
+  const navItems: {
+    id: PageId;
+    href: string;
+    label: string;
+    icon: React.ReactNode;
+  }[] = [
     {
       id: "generate",
       href: "#generate",
@@ -297,6 +338,7 @@ function App({ configured }: { configured: boolean }) {
 
   return (
     <>
+      <Toasts />
       <header
         onKeyDown={(e) => {
           if (e.key === "Escape") setPanel("");
@@ -487,35 +529,7 @@ function App({ configured }: { configured: boolean }) {
             profiles={config?.templates ?? []}
             busy={disabled}
             error={queue.error}
-            apply={async (data, run) => {
-              if (run) {
-                if (!(await queue.send(data))) {
-                  void connect();
-                  return;
-                }
-              } else {
-                queue.clearError();
-                const { profile: rawProfile, ...draft } = data;
-                const targetProfile = normalizeProfileId(
-                  rawProfile,
-                  visibleIds,
-                );
-                const decoderMode = draft.components.tae
-                  ? "tae"
-                  : draft.components.vae
-                    ? "vae"
-                    : "auto";
-                localStorage.setItem(
-                  "dh.draft.1." + mode + "." + targetProfile,
-                  JSON.stringify({ ...draft, decoderMode }),
-                );
-                localStorage.setItem("model." + mode, targetProfile);
-                select(targetProfile);
-                setDraftRevision((v) => v + 1);
-                void connect();
-              }
-              location.hash = "#generate";
-            }}
+            apply={apply}
           />
         ) : (
           <div className="panels">
@@ -567,118 +581,119 @@ function App({ configured }: { configured: boolean }) {
                   </h2>
                   <div className="actions">
                     {job && <small>{size?.join(" × ")} · PNG</small>}
-                    {done && (
-                      <button
-                        type="button"
-                        className="icon"
-                        title={t("zoom")}
-                        aria-label={t("zoom")}
-                        onClick={() => viewer.current?.showModal()}
-                      >
-                        <Maximize2 />
-                      </button>
-                    )}
                   </div>
                 </div>
                 <div className="canvas" aria-live="polite">
                   {job && failed === job.id ? (
                     <p role="alert">{t("error")}</p>
                   ) : job && active ? (
-                    <div className="progress">
-                      <LoaderCircle className="animate-spin" />
-                      <div className="progressHeader">
-                        <strong>
-                          {t(
-                            job.status === "running" && job.stage
-                              ? "phase_" + job.stage
-                              : "state_" + job.status,
-                          )}
-                          {job.status === "running" &&
-                            job.substage &&
-                            ` (${t("substage_" + job.substage, { defaultValue: job.substage })})`}
-                        </strong>
-                        {job.progress >= 0 && (
-                          <span className="progressPct">{job.progress}%</span>
-                        )}
-                      </div>
-                      <div
-                        className="progressTrack"
-                        role="progressbar"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={
-                          job.progress >= 0 ? job.progress : undefined
-                        }
-                      >
-                        <div
-                          className={
-                            job.progress < 0
-                              ? "progressFill indeterminate"
-                              : "progressFill"
-                          }
-                          style={
-                            job.progress >= 0
-                              ? {
-                                  width: `${Math.min(100, Math.max(job.progress > 0 ? 3 : 0, job.progress))}%`,
-                                }
-                              : undefined
-                          }
+                    <>
+                      {previous && (
+                        <img
+                          className="prior"
+                          src={"/api/jobs/" + previous.id + "/image"}
+                          alt={t("priorImage")}
                         />
-                      </div>
-                      <div className="progressStats">
-                        {job.pass != null && job.pass > 1 && (
-                          <span className="progressChip">
-                            {t("passLabel", { n: job.pass })}
-                          </span>
-                        )}
-                        {job.step != null && job.totalSteps != null && (
-                          <span className="progressChip">
-                            {t("stepProgress", {
-                              step: job.step,
-                              total: job.totalSteps,
-                            })}
-                          </span>
-                        )}
-                        {job.step == null &&
-                          job.detailCompleted != null &&
-                          job.detailTotal != null &&
-                          job.detailUnit === "tiles" && (
+                      )}
+                      <div className="progress">
+                        <LoaderCircle className="animate-spin" />
+                        <div className="progressHeader">
+                          <strong>
+                            {t(
+                              job.status === "running" && job.stage
+                                ? "phase_" + job.stage
+                                : "state_" + job.status,
+                            )}
+                            {job.status === "running" &&
+                              job.substage &&
+                              ` (${t("substage_" + job.substage, { defaultValue: job.substage })})`}
+                          </strong>
+                          {job.progress >= 0 && (
+                            <span className="progressPct">{job.progress}%</span>
+                          )}
+                        </div>
+                        <div
+                          className="progressTrack"
+                          role="progressbar"
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={
+                            job.progress >= 0 ? job.progress : undefined
+                          }
+                        >
+                          <div
+                            className={
+                              job.progress < 0
+                                ? "progressFill indeterminate"
+                                : "progressFill"
+                            }
+                            style={
+                              job.progress >= 0
+                                ? {
+                                    width: `${Math.min(100, Math.max(job.progress > 0 ? 3 : 0, job.progress))}%`,
+                                  }
+                                : undefined
+                            }
+                          />
+                        </div>
+                        <div className="progressStats">
+                          {job.pass != null && job.pass > 1 && (
                             <span className="progressChip">
-                              {t("tilesProgress", {
-                                done: job.detailCompleted,
-                                total: job.detailTotal,
+                              {t("passLabel", { n: job.pass })}
+                            </span>
+                          )}
+                          {job.step != null && job.totalSteps != null && (
+                            <span className="progressChip">
+                              {t("stepProgress", {
+                                step: job.step,
+                                total: job.totalSteps,
                               })}
                             </span>
                           )}
-                        {job.step == null &&
-                          job.detailCompleted != null &&
-                          job.detailTotal != null &&
-                          job.detailUnit === "tensors" && (
-                            <span className="progressChip">
-                              {t("tensorsProgress", {
-                                done: job.detailCompleted,
-                                total: job.detailTotal,
-                              })}
+                          {job.step == null &&
+                            job.detailCompleted != null &&
+                            job.detailTotal != null &&
+                            job.detailUnit === "tiles" && (
+                              <span className="progressChip">
+                                {t("tilesProgress", {
+                                  done: job.detailCompleted,
+                                  total: job.detailTotal,
+                                })}
+                              </span>
+                            )}
+                          {job.step == null &&
+                            job.detailCompleted != null &&
+                            job.detailTotal != null &&
+                            job.detailUnit === "tensors" && (
+                              <span className="progressChip">
+                                {t("tensorsProgress", {
+                                  done: job.detailCompleted,
+                                  total: job.detailTotal,
+                                })}
+                              </span>
+                            )}
+                          {elapsedSec != null && (
+                            <span>
+                              {t("elapsedTime")}:{" "}
+                              <b>{formatSeconds(elapsedSec, i18n.language)}</b>
                             </span>
                           )}
-                        {elapsedSec != null && (
-                          <span>
-                            {t("elapsedTime")}:{" "}
-                            <b>{formatSeconds(elapsedSec, i18n.language)}</b>
-                          </span>
-                        )}
-                        <Estimates job={job} />
+                          <Estimates job={job} />
+                        </div>
+                        <small>
+                          {job.model} · Seed {job.seed}
+                        </small>
                       </div>
-                      <small>
-                        {job.model} · Seed {job.seed}
-                      </small>
-                    </div>
+                    </>
                   ) : job && done ? (
                     <img
                       key={job.id}
                       src={src}
                       alt={t(job.mode === "mock" ? "alt" : "result")}
-                      onError={() => setFailed(job.id)}
+                      onError={() => {
+                        setFailed(job.id);
+                        notify(t("missingImage"), true);
+                      }}
                     />
                   ) : (
                     <div>
@@ -699,27 +714,6 @@ function App({ configured }: { configured: boolean }) {
                       <div className="resultSummary">
                         <span className="resultMetaLine">{resultSummary}</span>
                         <small className="resultSeed">Seed {job.seed}</small>
-                        {job.keep_latent &&
-                          !!Object.keys(config?.latentProfiles ?? {})
-                            .length && (
-                            <button
-                              type="button"
-                              className="link"
-                              disabled={disabled}
-                              onClick={() =>
-                                queue.send({ action: "decode", id: job.id })
-                              }
-                            >
-                              {t("decodeFull")}
-                            </button>
-                          )}
-                        {job.decode_from && (
-                          <small>
-                            <a href={`/api/jobs/${job.decode_from}/image`} target="_blank" rel="noreferrer">
-                              {t("decodedFrom")} · {job.decode_from.slice(0, 8)}
-                            </a>
-                          </small>
-                        )}
                         {job.timings && (
                           <button
                             type="button"
@@ -749,6 +743,20 @@ function App({ configured }: { configured: boolean }) {
                         {t("save")}
                       </a>
                     </div>
+                    <ResultActions
+                      zoom={() => viewer.current?.showModal()}
+                      id={job.id}
+                      mode={mode}
+                      profiles={config?.templates ?? []}
+                      revision={queue.galleryTick}
+                      apply={apply}
+                      busy={disabled}
+                      decode={
+                        Object.keys(config?.latentProfiles ?? {}).length
+                          ? (id) => void queue.send({ action: "decode", id })
+                          : undefined
+                      }
+                    />
                     {timingOpen && job.timings && (
                       <div
                         className="timingPanel"

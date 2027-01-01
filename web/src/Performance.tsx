@@ -1,3 +1,4 @@
+import { notify } from "./Toast";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -296,6 +297,9 @@ export function Performance() {
   >(null);
   const [plan, setPlan] = useState<Plan | null>(null);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (error) notify(i18n.t(error), true);
+  }, [error, i18n]);
   const [busy, setBusy] = useState(false);
   const [cut, setCut] = useState(50);
   const [cmpA, setCmpA] = useState("");
@@ -511,6 +515,7 @@ export function Performance() {
         return;
       }
       const started = await r.json();
+      notify(t("bench_running"));
       selectedIdRef.current = started.id;
       setSelectedId(started.id);
       await refreshList();
@@ -523,7 +528,16 @@ export function Performance() {
   }
 
   async function cancelRun(id: string) {
-    await api(`/api/benchmarks/${id}/cancel`, { method: "POST" });
+    try {
+      const response = await api(`/api/benchmarks/${id}/cancel`, {
+        method: "POST",
+      });
+      if (!response.ok) throw Error();
+      notify(t("state_cancelling"));
+    } catch {
+      notify(t("commandError"), true);
+      return;
+    }
     await refreshList();
     await loadDetail(id);
   }

@@ -96,12 +96,34 @@ def test_gallery(tmp_path, monkeypatch):
             expect(tiles).to_have_count(12)
             desktop.locator(".enlarge").first.click()
             expect(desktop.locator(".pswp")).to_be_visible()
+            desktop.keyboard.press("ArrowRight")
+            expect(desktop.locator(".pswp__counter")).to_have_text("2 / 12")
+            desktop.locator(".pswp__button--arrow--prev").click()
+            expect(desktop.locator(".pswp__counter")).to_have_text("1 / 12")
             desktop.locator(".pswp__button--zoom").click()
             expect(desktop.locator(".pswp")).to_have_class(
                 re.compile(r".*pswp--zoomed-in.*")
             )
             desktop.keyboard.press("Escape")
             expect(desktop.locator(".pswp")).to_have_count(0)
+            desktop.locator(".panelConfig summary").click()
+            desktop.get_by_label("Технические сведения", exact=True).uncheck()
+            expect(desktop.locator(".techDetails")).to_have_count(0)
+            desktop.get_by_label("Компактный вид").check()
+            desktop.locator(".panelConfig input[type=range]").fill("420")
+            desktop.locator(".panelConfig summary").click()
+            desktop.locator(".markImage").first.check()
+            desktop.locator(".markImage").nth(1).check()
+            with desktop.expect_download() as downloaded:
+                desktop.get_by_text("ZIP", exact=True).click()
+            from zipfile import ZipFile
+
+            with ZipFile(downloaded.value.path()) as archive:
+                assert len(archive.namelist()) == 2
+            desktop.locator(".batchTools").get_by_text("В корзину").click()
+            expect(tiles).to_have_count(10)
+            desktop.locator(".notices").get_by_text("Отменить").click()
+            expect(tiles).to_have_count(12)
             for i in range(2):
                 desktop.locator(".choosePair").nth(i).click()
             slider = desktop.get_by_role("slider")
@@ -144,6 +166,12 @@ def test_gallery(tmp_path, monkeypatch):
             assert sent.value.status == 202
             job = desktop.locator("[data-job]").first.get_attribute("data-job")
             expect(desktop.locator(".canvas img")).to_be_visible(timeout=9000)
+            expect(desktop.locator(".resultTools")).to_contain_text("Новая вариация")
+            desktop.locator(".resultTools").get_by_text("Копировать seed").click()
+            expect(desktop.locator(".notices")).to_contain_text("Seed скопирован")
+            desktop.locator(".resultTools").get_by_text("Увеличить").click()
+            expect(desktop.locator("dialog")).to_be_visible()
+            desktop.keyboard.press("Escape")
             before = desktop.request.get(url + "/api/jobs/" + job + "/image").body()
             desktop.close()
         browser.close()

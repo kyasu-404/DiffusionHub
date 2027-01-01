@@ -1,3 +1,4 @@
+import { notify } from "./Toast";
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Layers, UserRound, LogOut, LockKeyhole, X } from "lucide-react";
@@ -237,6 +238,7 @@ export function Account({
       fail(false);
     } catch {
       fail(true);
+      notify(t("failed"), true);
     }
   }
   async function remove(id?: string) {
@@ -246,13 +248,16 @@ export function Account({
         { method: id ? "DELETE" : "POST" },
       );
       if (!r.ok) throw Error();
-      if (id) await load();
-      else {
+      if (id) {
+        notify(t("updatedToast"));
+        await load();
+      } else {
         sessionStorage.removeItem("dh-tab");
         lock();
       }
     } catch {
       fail(true);
+      notify(t("failed"), true);
     }
   }
   return (
