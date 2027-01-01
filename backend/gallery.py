@@ -221,8 +221,17 @@ def _unlink_single(store, key: str) -> str | None:
     """Delete media/sidecar/thumbnail files for key. Return error string if any file remains."""
     if not ID.fullmatch(key):
         return "Invalid ID"
+    from .latents import paths_for
+    from .sdcpp import EngineError
+
     errors: list[str] = []
+    try:
+        tensors = paths_for(store.path.parent, key)
+    except EngineError:
+        errors.append("unsafe latent directory")
+        tensors = ()
     for path in (
+        *tensors,
         store.image(key),
         store.image(key).with_suffix(".json"),
         store.thumbs / (key + ".webp"),

@@ -231,6 +231,8 @@ class External:
 
     def execute(self, run: Execution):
         request = run.request
+        if (request.keep_latent or request.decode_from) and self.mode != "managed":
+            raise EngineError("latentUnsupported")
         if request.target != self.target:
             raise EngineError("targetChanged", uncertain=True)
         if run.recovering:
@@ -297,7 +299,12 @@ class External:
                 for entry in request.loras
             ]
         deadline = time.time() + self.duration
-        job, created = self.client.submit(body)
+        if request.keep_latent or request.decode_from:
+            from .latent_graph import graph
+
+            job, created = self.client.submit(graph(self, run), dgl=True)
+        else:
+            job, created = self.client.submit(body)
         run.accepted(job, created, deadline)
         return self.poll(run, job, created, deadline)
 
@@ -312,13 +319,28 @@ class External:
             try:
                 reply = pending if pending is not None else self.client.job(job)
                 pending = None
+                dgl = run.request.keep_latent or run.request.decode_from
                 require(
-                    reply.get("kind") == "img_gen"
+                    reply.get("kind") == ("dgl" if dgl else "img_gen")
                     and reply.get("id") == job
                     and reply.get("created") == created
                 )
                 status = reply.get("status")
                 if status == "completed":
+                    if dgl:
+                        media = reply.get("result", {}).get("media", [])
+                        require(
+                            len(media) == 1 and media[0].get("mime_type") == "image/png"
+                        )
+                        reply = {
+                            **reply,
+                            "result": {
+                                "output_format": "png",
+                                "images": [
+                                    {"index": 0, "b64_json": media[0].get("b64_json")}
+                                ],
+                            },
+                        }
                     data = png(reply.get("result"))
                     obs = observations(reply)
                     timings = tracker.finalize(

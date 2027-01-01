@@ -60,11 +60,17 @@ export type Job = {
   timings?: JobTimings | null;
   trashed?: boolean;
   hasImage?: boolean;
+  keep_latent?: boolean;
+  decode_from?: string;
   step?: number;
   totalSteps?: number;
   startedAt?: number;
   stageStartedAt?: number;
   etaSec?: number;
+  stageEndsAt?: number;
+  readyAt?: number;
+  queueWaitSec?: number;
+  serverTime?: number;
   substage?: string | null;
   pass?: number;
   detailCompleted?: number;
@@ -84,6 +90,7 @@ type Command =
         | "resume"
         | "cancel"
         | "retry"
+        | "decode"
         | "up"
         | "down"
         | "remove"
@@ -194,6 +201,7 @@ export function useQueue() {
       if (
         !("action" in command) ||
         command.action === "retry" ||
+        command.action === "decode" ||
         command.action === "clear_history" ||
         (command.action === "remove" && command.id === selected)
       ) {
@@ -233,6 +241,45 @@ export function useQueue() {
     disconnected,
     clearError: () => setError(""),
   };
+}
+
+export function Estimates({ job }: { job: Job }) {
+  const { t, i18n } = useTranslation();
+  const [now, setNow] = useState(job.serverTime ?? Date.now() / 1000);
+  useEffect(() => {
+    const start = performance.now();
+    const base = job.serverTime ?? Date.now() / 1000;
+    setNow(base);
+    const timer = window.setInterval(
+      () => setNow(base + (performance.now() - start) / 1000),
+      1000,
+    );
+    return () => clearInterval(timer);
+  }, [job.serverTime]);
+  if (job.status !== "running") return null;
+  const estimate = (label: string, end?: number) => {
+    if (!end || end <= now) return null;
+    const seconds = Math.ceil((end - now) / 5) * 5;
+    return (
+      <span>
+        {" "}
+        · {label} <b>~{formatSeconds(seconds, i18n.language)}</b>
+      </span>
+    );
+  };
+  return (
+    <>
+      {estimate(t("remainingTime"), job.stageEndsAt)}
+      {estimate(t("untilReady"), job.readyAt)}
+      {!!job.queueWaitSec && job.queueWaitSec >= 1 && (
+        <span>
+          {" "}
+          · {t("waited")}{" "}
+          {formatSeconds(Math.round(job.queueWaitSec), i18n.language)}
+        </span>
+      )}
+    </>
+  );
 }
 
 export function Queue({
@@ -366,6 +413,7 @@ export function Queue({
                   {j.model} · Seed {j.seed}
                 </small>
                 <span>
+                  {j.decode_from && "Full VAE · "}
                   {j.status === "done" && (j.trashed || j.hasImage === false)
                     ? t("imageDeleted")
                     : t(
@@ -389,10 +437,7 @@ export function Queue({
                     j.detailUnit === "tiles" &&
                     ` · ${j.detailCompleted}/${j.detailTotal}`}
                   {running && j.progress >= 0 && ` · ${j.progress}%`}
-                  {running &&
-                    j.etaSec != null &&
-                    j.etaSec > 0 &&
-                    ` · ~${formatSeconds(j.etaSec, i18n.language)}`}
+                  {running && <Estimates job={j} />}
                   {j.error && " · " + t(j.error)}
                 </span>
                 {running && (

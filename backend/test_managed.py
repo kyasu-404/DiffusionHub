@@ -124,6 +124,29 @@ def _install_fake_engine(engines_dir: Path, build_name: str = "vanilla") -> Path
     return binary
 
 
+def test_tiles_isolated_to_verified_build(tmp_path, monkeypatch):
+    engines = tmp_path / "engines"
+    _install_fake_engine(engines, "vega-tiles")
+    for option in ("DH_LAB_LARGE_Q", "DH_LAB_Z3840", "DH_LAB_TRACE_Q"):
+        monkeypatch.setenv(option, "1")
+    engine = managed.Managed(
+        engines_dir=engines,
+        build_name="vega-tiles",
+        models_dir=tmp_path,
+        data_dir=tmp_path,
+        profiles={},
+    )
+    assert not any(k.startswith("DH_LAB_") for k in engine._build_env())
+    engine.build_digest = (
+        "afebd956ed3e1e936eb67cee5202310a131f887e442c7f5f1a1145f3fcca2a68"
+    )
+    env = engine._build_env()
+    assert env["DH_LAB_LARGE_Q"] == env["DH_LAB_Z3840"] == "1"
+    assert "DH_LAB_TRACE_Q" not in env
+    engine.build_name = "vega-current"
+    assert not any(k.startswith("DH_LAB_") for k in engine._build_env())
+
+
 def test_resolve_engine_binary_verification(tmp_path):
     engines = tmp_path / "engines"
     binary = _install_fake_engine(engines, "vanilla")

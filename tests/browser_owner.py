@@ -26,7 +26,9 @@ def exercise(root, url, password):
         def open_device(device, width=1366):
             ctx = pw.chromium.launch_persistent_context(
                 str(root / device),
-                executable_path=shutil.which("chromium"),
+                executable_path=os.getenv("PLAYWRIGHT_EXECUTABLE_PATH")
+                or shutil.which("chromium")
+                or shutil.which("google-chrome-stable"),
                 ignore_https_errors=True,
                 viewport={"width": width, "height": 844},
             )
@@ -106,7 +108,17 @@ def exercise(root, url, password):
           s.onmessage=()=>window.streaming=true}""")
         second.wait_for_function("window.streaming")
         first.locator(".account>button").click()
-        first.get_by_text("Отозвать", exact=True).click()
+        # Closing a session-only browser clears its cookie, leaving the server
+        # record alive. Revoke the device holding the active SSE connection.
+        url_sessions = url + "/api/auth/sessions"
+        phone = next(
+            s["id"] for s in second.request.get(url_sessions).json() if s["current"]
+        )
+        sessions = first.request.get(url_sessions).json()
+        row = next(i for i, s in enumerate(sessions) if s["id"] == phone)
+        first.locator(".sessionList .device").nth(row).get_by_text(
+            "Отозвать", exact=True
+        ).click()
         second.wait_for_function("window.revoked")
         expect(second.locator("input[type=password]")).to_be_visible()
         assert second.request.get(url + "/api/gallery/" + job + "/thumb").status == 401

@@ -131,6 +131,10 @@ class Timings(Fields):
 
 
 class Record(Fields):
+    keep_latent: bool = Field(default=False, exclude_if=lambda value: not value)
+    decode_from: str | None = Field(
+        default=None, pattern="^[a-f0-9]{32}$", exclude_if=lambda value: value is None
+    )
     schema_version: Literal[1] = 1
     id: str = Field(pattern="^[a-f0-9]{32}$")
     mode: Literal["mock", "external", "managed"]
@@ -267,6 +271,8 @@ def prepare(store, job, snap, duration=None, observed=None):
     record = portable(
         Record(
             id=job,
+            keep_latent=snap.keep_latent,
+            decode_from=snap.decode_from,
             mode=snap.mode,
             created=datetime.fromtimestamp(path.stat().st_mtime, UTC),
             sha256=hashlib.sha256(data).hexdigest(),

@@ -14,8 +14,16 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from . import auth, benchmark, gallery, history, monitor, server_info
-from .engine import PROFILES, Engine, Mock, Request, configured_snapshot, snapshot
+from . import auth, benchmark, gallery, history, latents, monitor, server_info
+from .engine import (
+    PROFILES,
+    Engine,
+    Mock,
+    Request,
+    Snapshot,
+    configured_snapshot,
+    snapshot,
+)
 from .external import External
 from .managed import Managed
 from .profiles import demo_templates, validate
@@ -154,6 +162,7 @@ def config():
     response = {
         "mode": MODE if MODE in ("mock", "external", "managed") else "unknown",
         "engineBuild": engine_build,
+        "latentProfiles": latents.capabilities(engine),
         "available": False,
         "profiles": [],
         "templates": [],
@@ -271,6 +280,15 @@ def create(request: Request, key: Key):
                         )
                     }
                 )
+            if effective_request.keep_latent:
+                latents.check(
+                    engine,
+                    Snapshot.model_validate_json(
+                        configured_snapshot(
+                            effective_request, 0, MODE, None, resolved_recipe
+                        )
+                    ),
+                )
             validate(
                 tpl,
                 effective_request.settings,
@@ -325,6 +343,7 @@ class Action(BaseModel):
         "resume",
         "cancel",
         "retry",
+        "decode",
         "up",
         "down",
         "remove",
@@ -347,7 +366,7 @@ def change(request: Action, key: Key):
     # Safe local state operations (pause, reorder queued, cancel queued, history cleanup)
     # remain usable even when the engine is disabled (e.g. wrongMode), while execution
     # commands and cancelling active remote jobs require a running engine.
-    require_engine = action in ("resume", "retry")
+    require_engine = action in ("resume", "retry", "decode")
     if action == "resume":
         blocked = app.state.store.lease.blocked_info()
         if (
@@ -410,6 +429,21 @@ def change(request: Action, key: Key):
             if state == "review":
                 raise HTTPException(409, "unresolvedReview")
             raise HTTPException(409, "Job state changed")
+        if action == "decode":
+            if (
+                state != "done"
+                or not db.execute(
+                    "SELECT id FROM gallery WHERE job_id=? AND trash=0", (job,)
+                ).fetchone()
+            ):
+                raise HTTPException(422, "latentExpired")
+            try:
+                snap = latents.decode_request(
+                    app.state.engine, Snapshot.model_validate_json(row["snapshot"]), job
+                )
+                return enqueue(db, [snap.model_dump_json()])
+            except EngineError as exc:
+                raise HTTPException(422, exc.code) from None
         if action == "retry" and state in ("done", "failed", "cancelled", "review"):
             if json.loads(row["snapshot"])["mode"] != MODE:
                 raise HTTPException(409, "wrongMode")

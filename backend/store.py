@@ -137,6 +137,8 @@ def public(row, compact=False, live=None):
             parsed_timings = None
     elif isinstance(raw_timings, dict):
         parsed_timings = raw_timings
+    if parsed_timings:
+        parsed_timings.pop("cost_key", None)
     raw_dur = data.get("duration_ms")
     if raw_dur is None and isinstance(gallery_duration, (int, float)):
         raw_dur = round(gallery_duration)
@@ -154,6 +156,9 @@ def public(row, compact=False, live=None):
         "startedAt",
         "stageStartedAt",
         "etaSec",
+        "stageEndsAt",
+        "readyAt",
+        "queueWaitSec",
         "substage",
         "pass",
         "detailCompleted",
@@ -165,6 +170,8 @@ def public(row, compact=False, live=None):
         if data["status"] in ("running", "cancelling")
         else {}
     )
+    if live and extra:
+        extra["serverTime"] = time.time()
     if compact:
         return {
             **{
@@ -172,7 +179,9 @@ def public(row, compact=False, live=None):
                 for k in ("id", "status", "progress", "error", "stage", "can_cancel")
             },
             **{k: params[k] for k in ("model", "prompt", "seed", "mode", "size")},
-            "steps": steps,
+            "steps": None if params.get("decode_from") else steps,
+            "keep_latent": params.get("keep_latent", False),
+            "decode_from": params.get("decode_from"),
             "durationMs": raw_dur,
             "timings": parsed_timings,
             "trashed": trashed,

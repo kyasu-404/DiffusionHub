@@ -84,7 +84,7 @@ class Client:
             self.headers["Authorization"] = "Bearer " + key
 
     async def _request(self, path, method="GET", body=None):
-        submitting = path == "img_gen"
+        submitting = path in ("img_gen", "dgl/jobs")
         limit = MAX_REPLY if path.startswith("jobs/") else MAX_CATALOG
         try:
             async with (
@@ -150,12 +150,14 @@ class Client:
         require(isinstance(result.get("errors"), list))
         return result
 
-    def submit(self, body):
+    def submit(self, body, *, dgl=False):
         try:
-            response = asyncio.run(self._request("img_gen", "POST", body))
+            response = asyncio.run(
+                self._request("dgl/jobs" if dgl else "img_gen", "POST", body)
+            )
             require(
                 valid_id(response.get("id"))
-                and response.get("kind") == "img_gen"
+                and response.get("kind") == ("dgl" if dgl else "img_gen")
                 and type(response.get("created")) is int
             )
             return response["id"], response["created"]

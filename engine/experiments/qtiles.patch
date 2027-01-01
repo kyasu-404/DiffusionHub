@@ -1,0 +1,27 @@
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2178,6 +2178,9 @@
+         if (device->driver_id != vk::DriverId::eMesaRadv) {
+             return false;
+         }
++        if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0) {
++            return getenv("DH_LAB_LARGE_Q") != nullptr;
++        }
+         // Select types by net prefill gain on RADV/Vega 20, plus dense F16/F32 tiles for GCN diffusion models.
+         switch (type) {
+             case GGML_TYPE_COUNT: // Shader setup has no source type.
+@@ -8320,6 +8323,14 @@
+         GGML_ASSERT(qy_sz == y_sz);
+     }
+ 
++    static const bool trace_q = getenv("DH_LAB_TRACE_Q") != nullptr;
++    if (trace_q && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q8_0)) {
++        fprintf(stderr, "DHQ %s %u %u %u tile=%ux%u dequant=%d y_tmp=%d quant_y=%d sync_x=%d sync_y=%d split=%u\n",
++                ggml_type_name(src0->type), unsigned(ne01), unsigned(ne11), unsigned(ne10),
++                pipeline->wg_denoms[0], pipeline->wg_denoms[1], int(qx_needs_dequant), int(qy_needs_dequant),
++                int(quantize_y), int(qx_needs_dequant && ctx->prealloc_x_need_sync),
++                int((qy_needs_dequant || quantize_y) && ctx->prealloc_y_need_sync), split_k);
++    }
+     if (qx_needs_dequant) {
+         if (ctx->prealloc_x_need_sync) {
+             ggml_vk_sync_buffers(ctx, subctx);

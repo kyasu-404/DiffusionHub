@@ -208,6 +208,38 @@ def test_ux_tabs_monitor_server_aspect_duration_sse_gallery_and_history(tmp_path
             expect(page.locator(".serverPage")).to_contain_text("Free disk space")
             expect(page.locator(".serverPage")).to_contain_text("Model availability")
 
+            # Inject a long decoder phase with different browser/server clocks.
+            page.set_viewport_size({"width": 375, "height": 844})
+            page.add_init_script("""{
+              const Real = window.EventSource;
+              window.EventSource = class extends EventTarget {
+                constructor(url) {
+                  super();
+                  if (url !== "/api/events") return new Real(url);
+                  window.feed = this;
+                  setTimeout(() => this.emit(), 20);
+                }
+                close() {}
+                emit() {
+                  const job = {id:"00000000000000000000000000000000", seed:42,
+                    mode:"managed", model:"Qwen", prompt:"fixture", size:[1024,1024],
+                    status:"running", progress:45, stage:"decoding", can_cancel:1,
+                    startedAt:500, stageStartedAt:900, serverTime:1000, stageEndsAt:1013,
+                    readyAt:1015, queueWaitSec:7};
+                  this.onmessage({data:JSON.stringify({paused:false,jobs:[job]})});
+                }
+              };
+            }""")
+            page.goto(base + "/?eta=fixture#generate")
+            for selector in (".progressStats", ".queue li"):
+                expect(page.locator(selector)).to_contain_text("Stage remaining")
+                expect(page.locator(selector)).to_contain_text("Until ready")
+                expect(page.locator(selector)).to_contain_text("Queue wait")
+            page.locator(".langs button", has_text="RU").click()
+            expect(page.locator(".progressStats")).to_contain_text("До готовности")
+            expect(page.locator(".queue li")).to_contain_text("До конца этапа")
+            assert page.evaluate("document.body.scrollWidth") <= 375
+
             browser.close()
     finally:
         proc.terminate()

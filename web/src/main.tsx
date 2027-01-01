@@ -26,7 +26,7 @@ import { Gallery } from "./Gallery";
 import { Performance } from "./Performance";
 import { ServerStatus } from "./ServerStatus";
 import { Generation, type Template } from "./Generation";
-import { Queue, useQueue, type JobTimings } from "./Queue";
+import { Estimates, Queue, useQueue, type JobTimings } from "./Queue";
 import { Art } from "./Art";
 import {
   formatBuildLabel,
@@ -45,6 +45,7 @@ import { Monitor } from "./Monitor";
 import "./owner.css";
 
 type Config = {
+  latentProfiles?: Record<string, import("./Generation").LatentProfile>;
   mode: string;
   engineBuild?: string | null;
   templates: Template[];
@@ -183,10 +184,7 @@ function App({ configured }: { configured: boolean }) {
     active && job?.startedAt
       ? Math.max(0, Math.floor(tick / 1000 - job.startedAt))
       : null;
-  const estEtaSec =
-    active && job?.etaSec != null && Number.isFinite(job.etaSec)
-      ? Math.max(0, job.etaSec)
-      : null;
+
 
   const timingRows = (timings: JobTimings | null | undefined) => {
     if (!timings) return [];
@@ -474,6 +472,14 @@ function App({ configured }: { configured: boolean }) {
           <Performance />
         ) : gallery ? (
           <Gallery
+            decode={
+              Object.keys(config?.latentProfiles ?? {}).length
+                ? async (id) => {
+                    if (await queue.send({ action: "decode", id }))
+                      location.hash = "#generate";
+                  }
+                : undefined
+            }
             onSelect={setGalleryJob}
             refreshSignal={queue.galleryTick}
             key={mode}
@@ -490,7 +496,10 @@ function App({ configured }: { configured: boolean }) {
               } else {
                 queue.clearError();
                 const { profile: rawProfile, ...draft } = data;
-                const targetProfile = normalizeProfileId(rawProfile, visibleIds);
+                const targetProfile = normalizeProfileId(
+                  rawProfile,
+                  visibleIds,
+                );
                 const decoderMode = draft.components.tae
                   ? "tae"
                   : draft.components.vae
@@ -512,6 +521,7 @@ function App({ configured }: { configured: boolean }) {
           <div className="panels">
             {config && profile ? (
               <Generation
+                latent={config.latentProfiles?.[profile.recipe]}
                 key={mode + "." + profile.id + "." + draftRevision}
                 mode={mode}
                 profile={profile}
@@ -657,12 +667,7 @@ function App({ configured }: { configured: boolean }) {
                             <b>{formatSeconds(elapsedSec, i18n.language)}</b>
                           </span>
                         )}
-                        {estEtaSec != null && estEtaSec > 0 && (
-                          <span>
-                            {t("remainingTime")}:{" "}
-                            <b>~{formatSeconds(estEtaSec, i18n.language)}</b>
-                          </span>
-                        )}
+                        <Estimates job={job} />
                       </div>
                       <small>
                         {job.model} · Seed {job.seed}
@@ -694,6 +699,27 @@ function App({ configured }: { configured: boolean }) {
                       <div className="resultSummary">
                         <span className="resultMetaLine">{resultSummary}</span>
                         <small className="resultSeed">Seed {job.seed}</small>
+                        {job.keep_latent &&
+                          !!Object.keys(config?.latentProfiles ?? {})
+                            .length && (
+                            <button
+                              type="button"
+                              className="link"
+                              disabled={disabled}
+                              onClick={() =>
+                                queue.send({ action: "decode", id: job.id })
+                              }
+                            >
+                              {t("decodeFull")}
+                            </button>
+                          )}
+                        {job.decode_from && (
+                          <small>
+                            <a href={`/api/jobs/${job.decode_from}/image`} target="_blank" rel="noreferrer">
+                              {t("decodedFrom")} · {job.decode_from.slice(0, 8)}
+                            </a>
+                          </small>
+                        )}
                         {job.timings && (
                           <button
                             type="button"
@@ -724,12 +750,18 @@ function App({ configured }: { configured: boolean }) {
                       </a>
                     </div>
                     {timingOpen && job.timings && (
-                      <div className="timingPanel" role="region" aria-label={t("timingBreakdown")}>
+                      <div
+                        className="timingPanel"
+                        role="region"
+                        aria-label={t("timingBreakdown")}
+                      >
                         <div className="timingGrid">
                           {timingRows(job.timings).map((row) => (
                             <div
                               key={row.key}
-                              className={row.muted ? "timingCell muted" : "timingCell"}
+                              className={
+                                row.muted ? "timingCell muted" : "timingCell"
+                              }
                             >
                               <span>{row.label}</span>
                               <b>{row.value}</b>
@@ -737,7 +769,9 @@ function App({ configured }: { configured: boolean }) {
                           ))}
                         </div>
                         <small className="timingSourceNote">
-                          {t("timingSource_" + (job.timings.source ?? "polled"))}
+                          {t(
+                            "timingSource_" + (job.timings.source ?? "polled"),
+                          )}
                           {(job.timings.nested_loading_ms != null ||
                             job.timings.nested_preparing_ms != null) &&
                             " · " +

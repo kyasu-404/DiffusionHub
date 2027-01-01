@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from PIL import Image
 
-from . import history
+from . import eta, history, latents
 from .engine import Cancelled, Engine, Execution, Snapshot, Suspended
 from .sdcpp import EngineError
 from .store import Store, finish
@@ -63,8 +63,17 @@ class Worker:
         self.thread = Thread(target=self.loop, name="diffusion-worker")
 
     def loop(self):
+        sweep = 0
         while not self.stop.is_set():
             try:
+                if time.monotonic() >= sweep and latents.enabled(self.engine):
+                    sweep = time.monotonic() + 600
+                    with self.store.connect() as db:
+                        active = db.execute(
+                            "SELECT 1 FROM jobs WHERE status IN ('running','cancelling')"
+                        ).fetchone()
+                    if not active:
+                        latents.cleanup(self.engine.data_dir)
                 if not self.step():
                     self.stop.wait(0.15)
             except Exception:
@@ -149,8 +158,15 @@ class Worker:
             total_steps = (
                 request.settings.steps if request.settings else request.steps
             ) or None
+            cost_key = None if recovering else eta.signature(self.engine, request)
+            if request.decode_from:
+                total_steps = cost_key = None
             self.store.set_live(
                 job,
+                _costs=eta.forecast(self.store, cost_key, total_steps),
+                queueWaitSec=queue_wait_ms / 1000
+                if queue_wait_ms is not None
+                else None,
                 startedAt=started_wall,
                 stageStartedAt=started_wall,
                 step=None,
@@ -183,6 +199,7 @@ class Worker:
                     lambda *args, **kwargs: self.progress(job, *args, **kwargs),
                     lambda *args: self.accepted(job, *args),
                 )
+                run.job_id = job
                 png = self.engine.execute(run)
                 if png is None:
                     status = "review"
@@ -275,7 +292,7 @@ class Worker:
             if timings_payload is not None:
                 db.execute(
                     "UPDATE jobs SET timings=? WHERE id=?",
-                    (json.dumps(timings_payload), job),
+                    (json.dumps({**timings_payload, "cost_key": cost_key}), job),
                 )
             if record:
                 history.index(db, record, local_snap=request)
@@ -379,6 +396,16 @@ class Worker:
         )
         self.store.set_live(
             job,
+            **eta.deadlines(
+                live,
+                stage,
+                stage_started_at,
+                resolved_step,
+                resolved_total,
+                next_eta,
+                time.time(),
+                sample_pass,
+            ),
             _stage=stage,
             stageStartedAt=stage_started_at,
             step=resolved_step,

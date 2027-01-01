@@ -33,10 +33,13 @@ class Request(BaseModel):
     count: int = Field(default=1, ge=1, le=16, strict=True)
     allow_incompatible: bool = False
 
+    keep_latent: bool = False
+
     @model_validator(mode="after")
     def check_options(self):
         if not self.settings and (
-            self.components
+            self.keep_latent
+            or self.components
             or self.loras
             or self.profile in ("dmd2", "wai_dmd2", "janku_dmd2")
         ):
@@ -48,6 +51,8 @@ class Snapshot(BaseModel):
     settings: Settings | None = None
     loras: tuple[Adapter, ...] = ()
     model_config = ConfigDict(frozen=True)
+    keep_latent: bool = False
+    decode_from: str | None = Field(default=None, pattern="^[a-f0-9]{32}$")
     mode: str
     model: str
     format: str
@@ -116,6 +121,7 @@ def configured_snapshot(
         settings=settings,
         loras=request.loras,
         allow_incompatible=request.allow_incompatible,
+        keep_latent=request.keep_latent,
     ).model_dump_json()
 
 
@@ -142,6 +148,7 @@ class Execution:
     progress: Callable[..., None]
     accepted: Callable[[str, int, float], None]
     observed: dict = field(default_factory=dict)
+    job_id: str = ""
 
 
 class Engine(Protocol):

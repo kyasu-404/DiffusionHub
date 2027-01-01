@@ -95,7 +95,21 @@ def test_acceptance_login_queue_close_gallery_restore_repeat(tmp_path):
             page.locator("#decoder-mode").select_option("vae")
             expect(page.locator("#decoder-mode")).to_have_value("vae")
             page.locator("#decoder-mode").select_option("auto")
-            expect(page.locator(".presetBtn")).to_have_count(3)
+            expect(page.locator(".presetBtn")).to_have_count(4)
+            page.locator(".presetBtn").last.click()
+            expect(page.locator(".presetBtn").last).to_have_attribute(
+                "aria-pressed", "true"
+            )
+            expect(page.locator("#steps")).to_have_value("4")
+            expect(page.locator("#decoder-mode")).to_have_value("tae")
+            page.locator("#model").select_option("zimage")
+            for idx, n in enumerate((8, 8, 6, 4)):
+                page.locator(".presetBtn").nth(idx).click()
+                expect(page.locator("#steps")).to_have_value(str(n))
+                expect(page.locator(".presetBtn").nth(idx)).to_have_attribute(
+                    "aria-pressed", "true"
+                )
+            page.locator("#model").select_option("qwen")
             page.locator(".presetBtn").nth(2).click()
             expect(page.locator(".presetBtn").nth(2)).to_have_attribute(
                 "aria-pressed", "true"

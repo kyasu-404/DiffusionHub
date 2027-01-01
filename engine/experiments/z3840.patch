@@ -1,0 +1,11 @@
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3667,6 +3667,8 @@
+                 const auto & l = configs[last].unaligned->wg_denoms;
+                 const uint32_t tiles_l = CEIL_DIV(m, l[0]) * CEIL_DIV(n, l[1]);
+                 if (m % l[0] == 0 && n % l[1] == 0 && tiles_l <= 6 * std::max(shader_core_count, 1u)) return last;
++                if (k == 3840 && n == 2336 && (m == 10240 || m == 11520 || m == 3840) &&
++                    getenv("DH_LAB_Z3840") != nullptr) return last;
+                 if (k >= 4096 && m >= l[0] && n >= l[1]) return last;
+                 return 1;
+             };

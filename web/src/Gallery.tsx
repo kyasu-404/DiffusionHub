@@ -33,6 +33,8 @@ import {
 import "./gallery.css";
 
 type Item = {
+  keep_latent?: boolean;
+  decode_from?: string;
   id: string;
   mode: string;
   created: string;
@@ -132,6 +134,7 @@ function Compare({ pair, close }: { pair: Item[]; close: () => void }) {
 }
 
 export function Gallery({
+  decode,
   onSelect,
   refreshSignal = 0,
   mode,
@@ -144,6 +147,7 @@ export function Gallery({
   onSelect: (id?: string) => void;
   refreshSignal?: number;
   profiles: Template[];
+  decode?: (id: string) => void;
   apply: (data: Submission, run: boolean) => Promise<void>;
   busy: boolean;
   error: string;
@@ -407,6 +411,18 @@ export function Gallery({
         {remap && (
           <small className="warning">
             {t("remap")} {missing.join(", ")}
+          </small>
+        )}
+        {r.keep_latent && !r.imported && !trash && decode && (
+          <button type="button" disabled={busy} onClick={() => decode(r.id)}>
+            {t("decodeFull")}
+          </button>
+        )}
+        {r.decode_from && (
+          <small>
+            <a href={`/api/jobs/${r.decode_from}/image`} target="_blank" rel="noreferrer">
+              {t("decodedFrom")} · {r.decode_from.slice(0, 8)}
+            </a>
           </small>
         )}
         {!r.requested && <small>{t("legacy")}</small>}

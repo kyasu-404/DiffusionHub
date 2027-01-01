@@ -27,6 +27,17 @@ from .sdcpp import Client, EngineError
 
 log = logging.getLogger(__name__)
 
+TILES_DIGEST = "afebd956ed3e1e936eb67cee5202310a131f887e442c7f5f1a1145f3fcca2a68"
+
+
+def verified_tiles(engine):
+    return (
+        getattr(engine, "build_name", None) == "vega-tiles"
+        and getattr(engine, "build_digest", None) == TILES_DIGEST
+        and engine.backend == "vulkan0"
+    )
+
+
 BUILD_NAME = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 MAX_RESTARTS = 3
 RESTART_WINDOW = 300.0
@@ -138,6 +149,7 @@ class Managed(External):
     ):
         self.build_dir, self.binary = resolve_engine_binary(engines_dir, build_name)
         self.build_name = build_name
+        self.build_digest = _sha256(self.binary)
         self.models_dir = models_dir.resolve()
         if not self.models_dir.is_dir():
             raise ValueError("Models directory missing")
@@ -266,6 +278,11 @@ class Managed(External):
 
     def _build_env(self) -> dict[str, str]:
         env = dict(os.environ)
+        # These switches are presence-based, including when set to "0".
+        for key in ("DH_LAB_LARGE_Q", "DH_LAB_Z3840", "DH_LAB_TRACE_Q"):
+            env.pop(key, None)
+        if verified_tiles(self):
+            env.update(DH_LAB_LARGE_Q="1", DH_LAB_Z3840="1")
         env.pop("SD_VK_TILE", None)
         env.pop("SD_VK_F16_ACT", None)
         env.pop("DIFFUSIONHUB_KEY", None)
@@ -485,4 +502,20 @@ class Managed(External):
             raise EngineError(self.failed_reason, uncertain=run.recovering)
         if not self.healthy():
             raise EngineError("unavailableEngine", uncertain=run.recovering)
-        return super().execute(run)
+        from . import latents
+
+        if not (run.request.keep_latent or run.request.decode_from):
+            return super().execute(run)
+        latents.check(self, run.request)
+        if not run.recovering:
+            latents.cleanup(
+                self.data_dir, 2 * 1024**2 if run.request.keep_latent else 0
+            )
+        data = super().execute(run)
+        if data and run.request.keep_latent:
+            try:
+                latents.publish(self, run.request, run.job_id)
+            except (OSError, ValueError, TypeError, SyntaxError, KeyError):
+                # The image remains useful when the optional cache cannot be committed.
+                log.warning("Could not cache latent for %s", run.job_id)
+        return data

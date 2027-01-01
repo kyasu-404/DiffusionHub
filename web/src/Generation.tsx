@@ -48,7 +48,15 @@ type Draft = Parameters & {
   decoderMode?: DecoderChoice;
   showAllComponents?: boolean;
 };
+export type LatentProfile = {
+  models: Record<string, string>;
+  lora: string;
+  sizes: number[];
+  sampler: string;
+  scheduler: string;
+};
 export type Submission = Parameters & {
+  keep_latent?: boolean;
   prompt: string;
   count: number;
   seed: number | null;
@@ -412,6 +420,7 @@ function readDraft(key: string, p: Template, initial: Draft): Draft {
 }
 
 export function Generation({
+  latent,
   profiles,
   profile: p,
   mode,
@@ -423,6 +432,7 @@ export function Generation({
   error,
 }: {
   profiles: Template[];
+  latent?: LatentProfile;
   profile: Template;
   mode: string;
   choose: (id: string) => void;
@@ -619,6 +629,28 @@ export function Generation({
       ? "lightning"
       : "none";
   const usingTae = !!components.tae && !components.vae;
+  const [keepLatent, setKeepLatent] = useState(false);
+  const localId = (id = "") => id.replace(/^@[0-9a-f]{16}\//, "");
+  const canKeep =
+    latent &&
+    usingTae &&
+    effectiveTiling &&
+    latent.sizes.includes(s.width) &&
+    s.width === s.height &&
+    s.steps === 4 &&
+    s.cfg === 1 &&
+    s.sampler === latent.sampler &&
+    s.scheduler === latent.scheduler &&
+    !s.negative_prompt &&
+    s.clip_skip == null &&
+    s.flow_shift == null &&
+    loras.length === 1 &&
+    loras[0].multiplier === 1 &&
+    localId(loras[0].path).replace(/^loras\//, "") === latent.lora &&
+    Object.entries(latent.models).every(
+      ([k, v]) => localId(components[k]) === v,
+    ) &&
+    Object.entries(components).every(([k, v]) => !v || !!latent.models[k]);
 
   const aspectPresets = useMemo(() => aspectPresetsForTemplate(p), [p]);
 
@@ -638,42 +670,35 @@ export function Generation({
     loras: Adapter[];
   };
 
-  function resolvePreset(
-    kind: "quality" | "balanced" | "speed",
-  ): ResolvedPreset {
+  type Preset = "quality" | "balanced" | "speed" | "draft" | "six";
+  const kinds: Preset[] = ["quality", "balanced"];
+  if (isZImage) kinds.push("six");
+  kinds.push("speed");
+  if (isQwen) kinds.push("draft");
+
+  function resolvePreset(kind: Preset): ResolvedPreset {
     const pickSampler = (pref: string[]) =>
       pref.find((x) => p.samplers.includes(x)) ?? s.sampler;
     const pickScheduler = (pref: string[]) =>
       pref.find((x) => p.schedulers.includes(x)) ?? s.scheduler;
 
     if (isZImage) {
-      const useTae = kind === "speed" && !!defaultTae;
-      const decoderSlot: "builtin" | "vae" | "tae" | null = useTae
-        ? "tae"
-        : hasBuiltinVae
-          ? "builtin"
-          : defaultVae
-            ? "vae"
-            : null;
-      const decoderFile = useTae ? defaultTae : hasBuiltinVae ? null : defaultVae;
+      const flux =
+        vaeSlot?.choices.find((file) => /flux/i.test(file)) ?? defaultVae;
+      const decoderSlot = flux ? "vae" : hasBuiltinVae ? "builtin" : null;
       const unavailableReason =
-        showDecoder && !useTae && !hasFullVae ? t("presetNeedsFullVae") : null;
+        showDecoder && !decoderSlot ? t("presetNeedsFullVae") : null;
       const width = kind === "quality" ? 1024 : 768;
-      const height = kind === "quality" ? 1024 : 768;
-      const steps = kind === "speed" ? 4 : 8;
-      const decoderPrefix =
-        decoderSlot === "tae"
-          ? `${shortTaeLabel(defaultTae)} · `
-          : showDecoder && kind !== "speed"
-            ? "Full VAE · "
-            : "";
+      const height = width;
+      const steps = kind === "speed" ? 4 : kind === "six" ? 6 : 8;
+      const decoderPrefix = showDecoder ? "Full VAE · " : "";
       return {
         available: unavailableReason === null,
         unavailableReason,
         hint: `${decoderPrefix}${width}×${height} · ${t("presetSteps", { n: steps })}`,
-        decoderMode: useTae ? "tae" : "vae",
+        decoderMode: "vae",
         decoderSlot,
-        decoderFile,
+        decoderFile: flux,
         width,
         height,
         steps,
@@ -685,25 +710,29 @@ export function Generation({
     }
 
     if (isQwen) {
-      if (kind === "speed") {
+      if (kind === "speed" || kind === "draft") {
+        const size = kind === "draft" ? 768 : 1024;
+        const tae =
+          taeSlot?.choices.find((file) => /taeqi2[._-]?1/i.test(file)) ??
+          (kind === "draft" ? null : defaultTae);
         const unavailableReason = !qwen4Lora
           ? t("presetNeedsQwen4")
-          : !defaultTae
+          : !tae
             ? t("decoderNoTae")
             : null;
         return {
           available: unavailableReason === null,
           unavailableReason,
-          hint: `${shortTaeLabel(defaultTae)} · ${t("presetSteps", { n: 4 })}`,
+          hint: `${size}² · ${shortTaeLabel(tae)} · ${t("presetSteps", { n: 4 })}`,
           decoderMode: "tae",
           decoderSlot: "tae",
-          decoderFile: defaultTae,
-          width: 1024,
-          height: 1024,
+          decoderFile: tae,
+          width: size,
+          height: size,
           steps: 4,
           cfg: 1,
           sampler: pickSampler(["euler"]),
-          scheduler: s.scheduler,
+          scheduler: pickScheduler(["simple"]),
           loras: qwen4Lora ? [{ path: qwen4Lora, multiplier: 1 }] : [],
         };
       }
@@ -718,7 +747,7 @@ export function Generation({
       return {
         available: unavailableReason === null,
         unavailableReason,
-        hint: `${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: steps })}`,
+        hint: `1024² · ${showDecoder ? "Full VAE · " : ""}${t("presetSteps", { n: steps })}`,
         decoderMode: "vae",
         decoderSlot: hasBuiltinVae ? "builtin" : defaultVae ? "vae" : null,
         decoderFile: hasBuiltinVae ? null : defaultVae,
@@ -727,7 +756,7 @@ export function Generation({
         steps,
         cfg: 1,
         sampler: pickSampler(["euler"]),
-        scheduler: s.scheduler,
+        scheduler: pickScheduler(["simple"]),
         loras: needLora ? [{ path: needLora, multiplier: 1 }] : [],
       };
     }
@@ -840,11 +869,13 @@ export function Generation({
     quality: resolvePreset("quality"),
     balanced: resolvePreset("balanced"),
     speed: resolvePreset("speed"),
+    draft: resolvePreset("draft"),
+    six: resolvePreset("six"),
   };
 
-  const activePreset: "quality" | "balanced" | "speed" | null = (() => {
+  const activePreset: Preset | null = (() => {
     if (!supportsPresets) return null;
-    for (const kind of ["speed", "balanced", "quality"] as const) {
+    for (const kind of kinds) {
       const rp = resolvedPresets[kind];
       if (!rp.available) continue;
       const decoderOk =
@@ -856,27 +887,32 @@ export function Generation({
               ? !usingTae && (!showDecoder || !!components.vae)
               : true;
       if (!decoderOk) continue;
-      const loraOk =
-        rp.loras.length === 0
-          ? loras.length === 0
-          : loras.some((l) => l.path === rp.loras[0].path);
-      if (!loraOk) continue;
-      if (isZImage) {
-        if (kind === "speed" && s.steps <= 5) return "speed";
-        if (kind === "quality" && (s.width >= 1024 || s.height >= 1024))
-          return "quality";
-        if (
-          kind === "balanced" &&
-          s.steps >= 6 &&
-          s.steps <= 10 &&
-          s.cfg <= 2 &&
-          s.width < 1024 &&
-          s.height < 1024
+      if (
+        rp.decoderSlot &&
+        rp.decoderFile &&
+        components[rp.decoderSlot] !== rp.decoderFile
+      )
+        continue;
+      if (
+        rp.loras.length !== loras.length ||
+        rp.loras.some(
+          (l, i) =>
+            l.path !== loras[i].path || l.multiplier !== loras[i].multiplier,
         )
-          return "balanced";
+      )
+        continue;
+      if (isZImage || isQwen) {
+        if (
+          s.steps === rp.steps &&
+          s.width === rp.width &&
+          s.height === rp.height &&
+          s.cfg === rp.cfg &&
+          s.sampler === rp.sampler &&
+          s.scheduler === rp.scheduler
+        )
+          return kind;
         continue;
       }
-      if (isQwen) return kind;
       if (kind === "quality") {
         if (s.cfg >= 3 && s.steps >= 16) return "quality";
       } else if (s.steps === rp.steps && s.cfg <= 2) {
@@ -977,7 +1013,7 @@ export function Generation({
     update({ components: next, settings: nextSettings, decoderMode: modeChoice });
   }
 
-  function applyPreset(kind: "quality" | "balanced" | "speed") {
+  function applyPreset(kind: Preset) {
     const rp = resolvedPresets[kind];
     if (!rp.available) return;
     const nextComp = { ...components };
@@ -1224,6 +1260,7 @@ export function Generation({
           const allowIncompat = showAll && incompatibleSelections.length > 0;
           submit({
             ...cleanDraft,
+            ...(canKeep && keepLatent ? { keep_latent: true } : {}),
             settings: p.tilingLocked
               ? { ...cleanDraft.settings, vae_tiling: true }
               : cleanDraft.settings,
@@ -1361,9 +1398,7 @@ export function Generation({
             )}
           </div>
         )}
-        {isExperimental && (
-          <small className="warning">{t("dmdWarning")}</small>
-        )}
+        {isExperimental && <small className="warning">{t("dmdWarning")}</small>}
       </div>
       {supportsPresets && (
         <div className="presetRow">
@@ -1372,7 +1407,7 @@ export function Generation({
             <Hint text={t("presetNote")} />
           </div>
           <div className="presetButtons">
-            {(["quality", "balanced", "speed"] as const).map((kind) => {
+            {kinds.map((kind) => {
               const isSelected = activePreset === kind;
               const rp = resolvedPresets[kind];
               return (
@@ -1564,6 +1599,18 @@ export function Generation({
               {formatComponentName(components.tae ?? defaultTae)})
             </small>
           )}
+          {latent && usingTae && (
+            <label>
+              <input
+                type="checkbox"
+                disabled={!canKeep}
+                checked={!!canKeep && keepLatent}
+                onChange={(event) => setKeepLatent(event.target.checked)}
+              />
+              {t("keepLatent")}
+              {!canKeep && <small>{t("latentUnsupported")}</small>}
+            </label>
+          )}
           {!defaultTae && <small>{t("decoderNoTae")}</small>}
         </div>
       )}
@@ -1704,7 +1751,9 @@ export function Generation({
                   <select
                     id={"slot-" + slot.id}
                     value={current}
-                    className={currentIncompat ? "selectIncompatible" : undefined}
+                    className={
+                      currentIncompat ? "selectIncompatible" : undefined
+                    }
                     onChange={(e) => changeComponent(slot.id, e.target.value)}
                   >
                     <option value="">
@@ -1820,7 +1869,11 @@ export function Generation({
                           </option>
                         )}
                         {compatLoras.map((opt) => (
-                          <option key={opt.path} value={opt.path} title={opt.path}>
+                          <option
+                            key={opt.path}
+                            value={opt.path}
+                            title={opt.path}
+                          >
                             {formatOptLabel(opt)}
                           </option>
                         ))}

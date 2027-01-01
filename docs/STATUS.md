@@ -1,5 +1,43 @@
 # Состояние DiffusionHub
 
+## 01.01.2027 • Развёртывание 0.1.10-tiles на hs
+
+**Проверено.** В отдельном каталоге /opt/diffusionhub/engines/vega-tiles установлен сервер варианта D и собранный из того же дерева sd-cli. Управляемый сервер получает DH_LAB_LARGE_Q=1 и DH_LAB_Z3840=1 при совпадении сборки, хеша и vulkan0. Проверены процесс и окружение после запуска. FP16, disk, tiling и рабочие пресеты по умолчанию сохранены. [Результаты UI](PRIORITY.md#ui-tiles) и [откат движка](../engine/experiments/README.md#установка-на-hs).
+
+На hs два новых теста воспроизвели отсутствие активации и допуска латентов до исправления. Затем uvx ruff check backend tests engine, uvx ruff format --check backend tests engine, uv run --locked pytest -q (121 passed), npm --prefix web run typecheck и npm --prefix web run build успешны. В ~/dh-lab/tuning выполнено cmake --build build -j 3 --target sd-cli. Из ~/dh-work выполнено sudo bash deploy/install.sh --source /home/kyasu/dh-work --version 0.1.10-tiles. Сохранены версия 0.1.9-benchmarks, резервная копия БД pre-migrate-0.1.10-tiles-20270101T105625Z-277898 и конфигурация /var/backups/diffusionhub/pre-tiles.env (0600).
+
+Через systemd-run и ~/dh-work/.venv/bin/python -u test_ui.py в ~/dh-lab/ui-tiles выполнено семь заданий на GPU из Chrome. Сверены через SQLite, PIL, журнал sd-server и выборки /proc/PID/io. На временном экземпляре проверен запуск с DIFFUSIONHUB_ENGINE=vega-current без DH_LAB_*, затем восстановлен рабочий vega-tiles. В 14:09 МСК systemctl is-active и is-enabled показали active/enabled у diffusionhub и inactive/disabled у stable-diffusion. Временные службы остановлены. В рабочей БД 24 завершённых задания. sha256sum -c SHA256SUMS успешен для всех трёх сборок. Один sd-server на 127.0.0.1:8370, capabilities доступны, /api/auth вернул 200, /api/config без сессии — 401.
+
+**Пропущено.** Повторный замер медиан, изменение штатных весов, замена vanilla и vega-current, откат БД.
+
+По отдельной команде владельца изменения подготовлены для main. Команды публикации и сверки — git commit, git push origin main, git ls-remote origin refs/heads/main и git status -sb. В qtiles.patch сохранён пробел, обозначающий пустую строку контекста unified diff.
+
+**Заблокировано.** В Chrome на hs нет сессии владельца. Проверен установленный релиз через loopback с отдельной БД и реальным движком. Авторизованная рабочая галерея не использовалась.
+
+**Следующий шаг.** При расширении оптимизаций сверить дополнительные формы тензоров и разрешения с vega-current. При регрессии вернуть vega-current по инструкции выше.
+
+## 01.01.2027 • Серверные замеры, прогноз и повторное декодирование
+
+[Подробный отчёт и ограничения](PRIORITY.md) · [Изолированные эксперименты Vulkan](../engine/experiments/README.md)
+
+**Проверено.** На hs через sd-server vega-current проведены 60 контрольных запросов, визуальная серия из 24 кадров WAI v17 (17 новых), 18 проверок LoRA, 24 запроса со сменой моделей и два профиля Vulkan. Дополнительно получен граф v17. Qwen 768 TAE — 164,29 с, Full — 222,05 с. Размещение auto-fit на Z ускоряет прогретые повторы на 6,25–7,75%, но смешанная очередь с перезапусками занимает 512,63 против 511,26 с у disk. После контролируемого отказа проверки готовности тестовый контроллер вернул disk. На WAI v8 merge сократил медиану с 97,14 до 86,23 с при изменении изображения. После отключения LoRA хеш исходника восстановился.
+
+В рабочей копии добавлены Qwen «Черновик», варианты Z 4/6/8 при 768² с сохранением 1024², отдельные прогнозы этапа и готовности и время в очереди. Добавлен опциональный кэш FP32 до 64 МиБ на 24 ч и отдельное задание Full VAE по ID. Проверены реальные задания с временной БД на hs через create → Worker → decode → Worker для Qwen 768, WAI v8 и v17 1024. По одному прямому контролю на каждый. Тензоры совпали побайтно, различий RGB нет, текст и семплирование в дочерних заданиях отсутствуют. Отдельный Full занял 59,19 / 40,99 / 45,62 с.
+
+Команды в ~/dh-work на hs — uvx ruff check backend tests engine, uvx ruff format --check backend tests engine, uv run --locked pytest -q (119 passed, включая миграции, откат, очередь, отмену и очистку), npm --prefix web run typecheck, npm --prefix web run build, node --test tests/perf_chart.test.mjs (4 passed). С PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/google-chrome-stable — uv run --locked python -m pytest -q tests/browser_*.py (8 passed), uv run --locked python tests/browser.py и uv run --locked python tests/browser_owner.py /usr/sbin/nginx. Проверены external, RU/EN, ширина 375, разрыв SSE и повтор, TLS и отзыв активной сессии. У Vite осталось предупреждение о размере чанка.
+
+Стендовые команды запускались через одноразовые systemd-run с проверкой очереди и восстановлением DiffusionHub. В приватном каталоге /var/lib/diffusionhub/benchmarks/priority-20270101 остались bench.py, lab.py, latent_trial.py, tuning.py, tuning_z.py и обработчики summary.py, audit.py, lab_report.py, vk_report.py, lat_metrics.py, tiles_report.py, render.py и report.py. Сборка экспериментов — cmake --build build -j 3 --target sd-server в ~/dh-lab/tuning после применения патчей к отдельной копии. Рабочие движки и веса не менялись.
+
+Ещё 24 запроса в изолированных A/B с disk и четырьмя шагами при 768². Увеличение матричного блока до 128×128 дало 164,40 → 145,90 с на Qwen TAE и 169,08 → 151,98 с на Z. RGB совпали во всех 24 случаях. 10:41 МСК — после завершения тестов systemctl is-active и is-enabled подтвердили active/enabled у diffusionhub и inactive/disabled у stable-diffusion, sha256sum -c SHA256SUMS успешен у vega-current и vanilla. Один sd-server на 127.0.0.1:8370, capabilities доступны, /api/auth вернул 200, /api/config без авторизации — 401. Тестовые наблюдатели остановлены.
+
+**Пропущено.** Автоматическая смена размещения, глобальный auto-fit, замена дефолтов LoRA, декодера и движка, установка новой версии приложения, commit и push. Схема БД остаётся 010. Откат приложения при последующей установке — дождаться пустой очереди, сохранить БД и данные, выбрать предыдущий релиз штатным механизмом. Старый код не поддерживает decode_from. Не оставлять такие задания в очереди при откате.
+
+**Заблокировано.** Штатная телеметрия не разделяет время встроенной деквантизации, передачи весов, аллокаций и ожиданий. Доли этих затрат отдельно не измерены.
+
+**Следующий шаг.** Перед возможным расширением эксперимента проверить дополнительные разрешения и семена. Отложенное декодирование включено в исходниках только для проверенного бинарника и комплектов файлов. Данные и сырые логи остаются вне Git.
+
+## Предыдущие этапы
+
 Все этапы **01–11** и настройка доступа по домашней локальной сети (HTTP без Nginx и HTTPS) выполнены и проверены на целевом мини-ПК `hs` (Ubuntu 26.04.1 LTS, Ryzen 5 5500U, Vega 7 `RADV RENOIR`, Mesa 26.2.4, 14 GiB RAM + 32 GiB swap, LAN `192.168.0.100/24`). Рабочие установки `/opt/stable-diffusion`, `/var/lib/stable-diffusion/models` и `/opt/diffusionhub/engines/vanilla` сохранены без изменений. Публикация релиза не выполнялась.
 
 | Этап | Задача | Статус |
